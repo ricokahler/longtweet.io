@@ -1,0 +1,114 @@
+# Load testing
+
+Long Tweet is built so that reads never touch Lambda or DynamoDB: a post is rendered once, stored in S3, and every reader gets it from CloudFront. The load tests check that claim on a real stack, and check that publishing stays fast and correct at a steady rate.
+
+The scripts are in [load/](../load/) and use [k6](https://grafana.com/docs/k6/latest/).
+
+## Safety rules
+
+- **Staging only.** The scripts refuse `longtweet.io`, `www.longtweet.io` and `api.longtweet.io` before sending a single request, and they never follow redirects, so every request stays on the host you named. They cannot tell that a bare `*.cloudfront.net` name belongs to production, so always take the URL from the staging stack's `SiteUrl` output.
+- **Only posts the test made.** Posts are unlisted: there is no feed or sitemap to crawl. The read test publishes its own posts and reads only those.
+- **Throwaway accounts, always cleaned up.** Accounts are named `lt_load_<random>`. When the test ends (or you stop it with Ctrl+C), teardown deletes every post and then the account. If a run is killed hard, use `load/cleanup.js` (below).
+- **Inside the app's own limits.** The app allows 30 posts per account per hour and 10 sign-in or sign-up attempts per IP per 10 minutes. The write test spreads posts over enough accounts and refuses to start if it would need more sign-ups than that.
+
+## Before you start
+
+1. A deployed staging stack (`LongTweet-staging`). See [runbook.md](runbook.md#deploy).
+2. Sign-ups open on staging (`SIGNUPS` is open by default).
+3. k6 installed: `brew install k6`, or see the [install guide](https://grafana.com/docs/k6/latest/set-up/install-k6/). The scripts were written for k6 v2.
+4. The staging site URL:
+
+   ```sh
+   aws cloudformation describe-stacks --stack-name LongTweet-staging \
+     --query "Stacks[0].Outputs[?OutputKey=='SiteUrl'].OutputValue" --output text
+   ```
+
+5. Open the `LongTweet-staging` CloudWatch dashboard so you can watch the run (see [runbook.md](runbook.md#where-to-look)).
+
+Run k6 from a machine with a steady connection. Latency depends on where the runner is: a laptop at home measures your home network as much as CloudFront. A small VM in a cloud region gives steadier numbers. Write the runner's location down with the results.
+
+## Read test
+
+```sh
+k6 run -e TARGET_URL=https://<staging>.cloudfront.net load/read.js
+```
+
+What it does:
+
+1. Setup: signs up one throwaway account, publishes 5 posts (about 1.5 to 12 thousand characters), waits until each is served by CloudFront, and finds the home page's `/assets/` files.
+2. Ramps requests: from 10 to a quarter of the peak over 1 minute, up to `PEAK_RPS` over 2 minutes, holds it for 5 minutes, then ramps down. The mix is 85% post pages, 10% the home page and 5% home page assets.
+3. Teardown: deletes the posts and the account, then checks that a few deleted post links stop being served.
+
+With the defaults that is about 120,000 requests over 8.5 minutes (1 + 2 + 5 + 0.5), plus setup and cleanup.
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `PEAK_RPS` | 300 | Requests per second at the peak |
+| `WARMUP_MINUTES` | 1 | Time to reach a quarter of the peak |
+| `RAMP_MINUTES` | 2 | Time from a quarter of the peak to the peak |
+| `HOLD_MINUTES` | 5 | Time at the peak |
+| `POSTS` | 5 | Posts to publish and read (25 at most) |
+| `P95_POST_MS` | 300 | Pass mark for post page p95 latency |
+| `P95_HOME_MS` | 500 | Pass mark for home page p95 latency |
+
+Pass marks (k6 thresholds; the run fails if any is missed):
+
+| Threshold | Why |
+| --- | --- |
+| Post page p95 under 300 ms | Post pages are cached at the edge, so nearly every read is a cache hit. 300 ms leaves room for the runner's own network. |
+| Home page p95 under 500 ms | The app shell may be revalidated with S3 more often than post pages. |
+| Errors under 1% | Any steady error rate on static pages is a bug. |
+| Checks over 99% | Each response must be a 200 with a content type. |
+| Dropped iterations under 1% of the hold phase | If k6 could not keep up, the run did not test the planned rate. |
+
+## Write test
+
+```sh
+k6 run -e TARGET_URL=https://<staging>.cloudfront.net load/write.js
+```
+
+What it does:
+
+1. Setup: signs up as many throwaway accounts as the rate needs (one at the defaults).
+2. Publishes `PUBLISH_PER_MINUTE` posts a minute for `DURATION_MINUTES`, each about `POST_CHARS` characters. After each publish it reads the new page back through CloudFront and records how long that took (`publish_to_readable`).
+3. Teardown: deletes every post through the normal delete path (which also clears the CDN copy), then deletes the accounts.
+
+With the defaults that is 20 posts in 10 minutes. That is a realistic, low rate on purpose: the write path is one Lambda and a few DynamoDB and S3 calls per post, and the point is to check it is quick and correct, not to flood it.
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `PUBLISH_PER_MINUTE` | 2 | Publishes per minute |
+| `DURATION_MINUTES` | 10 | Length of the test |
+| `POST_CHARS` | 2000 | Size of each post in characters |
+| `P95_PUBLISH_MS` | 1500 | Pass mark for publish request p95 latency |
+
+Pass marks:
+
+| Threshold | Why |
+| --- | --- |
+| Publish p95 under 1.5 s | Rendering and storing one page is quick when healthy; cold starts at a low rate are included. |
+| Publish errors under 1% | A failed publish loses a writer's work. |
+| Publish to readable p95 under 5 s | Readers should be able to open the link right after it is shared. |
+| Checks over 99% | Publish returned a 9-character id and the page was readable within 30 s. |
+
+## If a run is killed
+
+Both tests print each throwaway account's handle and password when they create it. To remove one by hand:
+
+```sh
+k6 run -e TARGET_URL=https://<staging>.cloudfront.net \
+  -e HANDLE=lt_load_xxxxxxxxxxxx -e PASSWORD='...' load/cleanup.js
+```
+
+`cleanup.js` only accepts `lt_load_` handles, so it cannot be pointed at a real person's account.
+
+## Saving results
+
+Add `--summary-export=load-results/<test>-<date>.json` to keep the numbers, and record each run in the table below: the date, the commit, where k6 ran, the settings and the numbers k6 printed. Copy them from the k6 summary; never round in your favour or fill in a run that did not happen.
+
+## Results
+
+Not run yet: needs a staging stack.
+
+| Date | Commit | Test | Runner location | Settings | Result |
+| --- | --- | --- | --- | --- | --- |
