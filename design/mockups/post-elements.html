@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>A formatting sample with a deliberately long title and one Donaudampfschifffahrtsgesellschaftskapitän</title>
+<meta name="description" property="og:description" content="Every kind of formatting a Long Tweet post can use, on one page.">
+<meta property="og:title" content="A formatting sample with a deliberately long title and one Donaudampfschifffahrtsgesellschaftskapitän">
+<meta name="twitter:card" content="summary">
+<link rel="icon" href="favicon.svg">
+<style>:root{color-scheme:light dark;--paper:#fbfaf7;--paper-tint:#f1eee7;--ink:#1d1b17;--ink-2:#4f4b43;--rule:#ddd9cf;--line:#8a8578;--rubric:#b4271b;--font-sans:system-ui,sans-serif;--font-mono:ui-monospace,Menlo,Consolas,monospace}@media (prefers-color-scheme:dark){:root{--paper:#171613;--paper-tint:#262420;--ink:#ede9e0;--ink-2:#c6c1b5;--rule:#36332e;--line:#7c776c;--rubric:#ff9a85}}html{-webkit-text-size-adjust:100%}body{max-inline-size:33em;margin:0 auto;padding:0 1.25rem;background:var(--paper);color:var(--ink);font:clamp(1.125rem,1.05rem + .32vw,1.25rem)/1.6 'Iowan Old Style','Palatino Linotype','Noto Serif',P052,serif;overflow-wrap:break-word}a{color:inherit;text-decoration-color:var(--rubric);text-decoration-thickness:.08em;text-underline-offset:.2em}a:hover{color:var(--rubric)}:focus-visible{outline:2px solid var(--ink);outline-offset:2px}header{display:flex;align-items:center;justify-content:space-between;gap:1rem;padding-block:.75rem;border-block-end:1px solid var(--ink)}.w{padding-block:.5rem;font-weight:700;font-size:1.125rem;text-decoration:none}.w b{color:var(--rubric)}.b{display:inline-flex;align-items:center;min-block-size:2.75rem;padding:0 1rem;border:1px solid var(--line);border-radius:4px;font:600 .9375rem var(--font-sans);text-decoration:none}main{padding-block-start:2.5rem}h1{margin:0 0 .75rem;font-size:clamp(1.75rem,1.4rem + 1.6vw,2.5rem);line-height:1.12;letter-spacing:-.01em;text-wrap:balance}.by,footer{color:var(--ink-2);font:.9375rem/1.5 var(--font-sans)}.by{margin:0 0 2rem}article>:first-child{margin-block-start:0}p,ul,ol,pre,table,blockquote{margin:0 0 1.25em}h2,h3,h4{margin:2em 0 .5em;line-height:1.25}h2{font-size:1.4em}h3{font-size:1.15em}h4{font-size:1em}ul,ol{padding-inline-start:1.4em}li{margin-block:.35em}li>ul,li>ol{margin:0}blockquote{margin-inline:0;padding-inline-start:1.1em;border-inline-start:2px solid var(--rubric)}blockquote>:last-child{margin-block-end:0}code,pre{border-radius:4px;background:var(--paper-tint);font-family:var(--font-mono);font-size:.85em}code{padding:.1em .3em}pre{padding:1em;overflow:auto;line-height:1.5}pre code{padding:0;font-size:1em}img{display:block;max-inline-size:100%;block-size:auto;margin:auto;border-radius:4px}table{display:block;overflow:auto;border-collapse:collapse;font-size:.9em}th,td{padding:.4em .8em;border-block-end:1px solid var(--rule);text-align:start}th{border-color:var(--ink)}hr{margin:2em 0;border:0;overflow:visible;color:var(--ink-2);text-align:center;word-spacing:.6em}hr::before{content:'* * *';content:'* * *' / ''}footer{margin-block:3.5rem 2rem;padding-block-start:1.25rem;border-block-start:1px solid var(--rule)}footer p{margin:0}.s{display:flex;flex-wrap:wrap;gap:.5rem;margin-block-end:1rem}footer p:last-child a{display:inline-block;min-inline-size:2.75rem;margin-inline-end:1rem;padding-block:.75rem}@media print{header,footer{display:none}}</style>
+<header><a class="w" href="home.html" aria-label="Long Tweet"><b>¶</b> Long Tweet</a><a class="b" href="compose-write.html">Write</a></header>
+<main>
+<h1>A formatting sample with a deliberately long title and one Donaudampfschifffahrtsgesellschaftskapitän</h1>
+<p class="by">By maria-fernanda.gonzalez-rodriguez_de_la_torre · <time datetime="2026-11-29">November 29, 2026</time></p>
+<article><p>This post exists to show every kind of formatting a writer can use, and to prove the page holds up when the title, the handle and the words get long. The measure stays between 65 and 72 characters, so the eye never has to travel far.</p>
+<p>Links look like <a href="#">this link to somewhere useful</a>. You can use <strong>bold</strong> for weight, <em>italic</em> for voice, and <code>inline code</code> for anything a reader might type. A very long address such as https://example.com/a/very/long/path/that-keeps-going/and-going/until-it-has-to-wrap wraps instead of pushing the page sideways.</p>
+<h2>A second-level heading that is long enough to wrap onto two lines on a phone</h2>
+<p>Paragraphs sit a comfortable distance apart. Headings sit closer to the text they introduce than to the text they follow.</p>
+<blockquote><p>A quotation gets a thin red rule and nothing else. No giant quote marks, no gray box.</p><p>It can run to more than one paragraph.</p></blockquote>
+<h3>A third-level heading</h3>
+<ul>
+<li>A short item.</li>
+<li>A longer item that runs past the end of the line so you can see how the second line aligns under the first.</li>
+<li>An item with a nested list:
+<ul><li>Nested once.</li><li>Still easy to follow.</li></ul></li>
+</ul>
+<ol>
+<li>Sign in.</li>
+<li>Write.</li>
+<li>Publish and share.</li>
+</ol>
+<pre><code>// Code keeps its spacing and scrolls sideways instead of wrapping.
+export async function publish(post) {
+  const page = render(post);            // one small static page
+  await bucket.put(post.id, page);
+  return 'https://longtweet.io/' + post.id;
+}</code></pre>
+<hr>
+<p>A section break is three asterisks, the way a printed book does it.</p>
+<table>
+<thead><tr><th>Language</th><th>Write</th><th>Preview</th><th>Publish</th></tr></thead>
+<tbody>
+<tr><td>English</td><td>Write</td><td>Preview</td><td>Publish</td></tr>
+<tr><td>Español</td><td>Escribir</td><td>Vista previa</td><td>Publicar</td></tr>
+<tr><td>Français</td><td>Écrire</td><td>Aperçu</td><td>Publier</td></tr>
+<tr><td>Português</td><td>Escrever</td><td>Pré-visualização</td><td>Publicar</td></tr>
+</tbody>
+</table>
+<h4>A fourth-level heading</h4>
+<p>Anything deeper than this is set the same way. A post is a letter, not a manual.</p></article>
+</main>
+<footer>
+<p class="s"><a class="b" href="https://x.com/intent/post?url=https%3A%2F%2Flongtweet.io%2Fx9d2kfm7q">Share on X</a><a class="b" href="https://bsky.app/intent/compose?text=https%3A%2F%2Flongtweet.io%2Fx9d2kfm7q">Share on Bluesky</a></p>
+<p>Published with Long Tweet. Free, with no ads, no cookies and no trackers.</p>
+<p><a href="#">About</a><a href="#">Privacy</a></p>
+</footer>
+<script>try{localStorage.token&&import("/author.js")}catch(e){}</script>

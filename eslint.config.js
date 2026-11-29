@@ -7,6 +7,8 @@ export default tseslint.config(
   {
     ignores: [
       'legacy/**',
+      // The design reference and its tools, which run outside this package.
+      'design/**',
       'dist/**',
       'cdk.out/**',
       'data/**',

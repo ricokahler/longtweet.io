@@ -4,6 +4,8 @@
 //  - user-facing copy says "X", never "Twitter": the translation catalogs,
 //    the web app, the post renderer and the seeded sample posts. The
 //    `twitter:` Open Graph meta tag names are allowed.
+// The one exception to both is Rico's 2020 post, which the design mockups
+// quote word for word (design/DESIGN.md, "Copy").
 import { execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 
@@ -15,10 +17,18 @@ const COPY_FILES = [
   /^scripts\/seed-posts\.ts$/,
 ];
 const TWITTER = /twitter(?!:)/i;
+const QUOTES_RICOS_POST = new Set([
+  'design/mockups/my-posts.html',
+  'design/mockups/post-author.html',
+  'design/mockups/post.html',
+  'design/tools/build.mjs',
+  'design/tools/sample-post.html',
+]);
 
 const files = execFileSync('git', ['ls-files', '-co', '--exclude-standard'], { encoding: 'utf8' })
   .split('\n')
-  .filter((file) => file && !file.startsWith('legacy/') && !file.endsWith('package-lock.json'));
+  .filter((file) => file && !file.startsWith('legacy/') && !file.endsWith('package-lock.json'))
+  .filter((file) => !QUOTES_RICOS_POST.has(file));
 
 const problems = [];
 for (const file of files) {
