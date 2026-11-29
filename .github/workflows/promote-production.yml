@@ -120,6 +120,9 @@ jobs:
       contents: read
     outputs:
       cdk_version: ${{ steps.cdk.outputs.version }}
+      # Named by the attempt that built it, so re-running only the deploy
+      # job still finds it.
+      artifact: cdk-out-production-${{ needs.verify.outputs.sha }}-attempt-${{ github.run_attempt }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -149,8 +152,10 @@ jobs:
         with:
           name: cdk-out-production-${{ needs.verify.outputs.sha }}-attempt-${{ github.run_attempt }}
           path: cdk.out/
+          # Bundled assets are deployed exactly as synthesized.
+          include-hidden-files: true
           if-no-files-found: error
-          retention-days: 1
+          retention-days: 7
 
   deploy:
     name: Deploy to production
@@ -200,11 +205,19 @@ jobs:
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: cdk-out-production-${{ needs.verify.outputs.sha }}-attempt-${{ github.run_attempt }}
+          name: ${{ needs.build.outputs.artifact }}
           path: cdk.out
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: ${{ env.NODE_VERSION }}
+      # The same CDK CLI version the build used, installed before any AWS
+      # credentials exist. No repository code runs in this job.
+      - name: Install the CDK CLI
+        env:
+          CDK_VERSION: ${{ needs.build.outputs.cdk_version }}
+        run: |
+          [[ "$CDK_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::Unexpected CDK version"; exit 1; }
+          npm install --global --ignore-scripts "aws-cdk@${CDK_VERSION}"
 
       - name: Get short-lived AWS credentials (OIDC)
         uses: aws-actions/configure-aws-credentials@45666896f5d8e0f10ae255413f3a4cdd03bdc8f5 # v6.3.1
@@ -213,14 +226,11 @@ jobs:
           role-session-name: longtweet-production-${{ github.run_id }}
           aws-region: ${{ env.AWS_REGION }}
 
-      # The same CDK CLI version the build used, from the npm registry; no
-      # repository code runs in this job.
       - name: Deploy ${{ env.STACK }}
         env:
-          CDK_VERSION: ${{ needs.build.outputs.cdk_version }}
           ALARM_EMAIL: ${{ secrets.LONGTWEET_ALARM_EMAIL }}
         run: |
-          npx --yes "aws-cdk@${CDK_VERSION}" deploy "$STACK" --app cdk.out \
+          cdk deploy "$STACK" --app cdk.out \
             --require-approval never \
             --parameters "AlarmEmail=${ALARM_EMAIL}" \
             --outputs-file cdk-outputs.json
