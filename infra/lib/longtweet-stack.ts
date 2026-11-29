@@ -1,12 +1,15 @@
+import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { Aws, CfnOutput, Duration, RemovalPolicy, Stack, type StackProps } from 'aws-cdk-lib';
+import { Aws, CfnOutput, Duration, RemovalPolicy, Stack, Tags, type StackProps } from 'aws-cdk-lib';
 import * as apigw from 'aws-cdk-lib/aws-apigatewayv2';
 import { HttpLambdaIntegration } from 'aws-cdk-lib/aws-apigatewayv2-integrations';
 import * as acm from 'aws-cdk-lib/aws-certificatemanager';
 import * as cloudfront from 'aws-cdk-lib/aws-cloudfront';
 import * as origins from 'aws-cdk-lib/aws-cloudfront-origins';
 import * as dynamodb from 'aws-cdk-lib/aws-dynamodb';
+import * as events from 'aws-cdk-lib/aws-events';
+import * as eventTargets from 'aws-cdk-lib/aws-events-targets';
 import * as iam from 'aws-cdk-lib/aws-iam';
 import * as lambda from 'aws-cdk-lib/aws-lambda';
 import { NodejsFunction } from 'aws-cdk-lib/aws-lambda-nodejs';
@@ -18,20 +21,28 @@ import * as s3assets from 'aws-cdk-lib/aws-s3-assets';
 import * as s3deploy from 'aws-cdk-lib/aws-s3-deployment';
 import * as secretsmanager from 'aws-cdk-lib/aws-secretsmanager';
 import * as ssm from 'aws-cdk-lib/aws-ssm';
+import * as cr from 'aws-cdk-lib/custom-resources';
 import type { Construct } from 'constructs';
 import { PRODUCTION_STAGE, type StageConfig } from '../config';
+import { renderHealthFixture } from '../../src/shared/render/health-fixture';
+import { renderNotFoundPage } from '../../src/shared/render/not-found-page';
+import { HEALTH_FIXTURE_KEY } from '../../src/shared/routing';
 import { viewerRequestCode, viewerResponseCode } from './edge-functions';
 import {
   APP_PREFIX,
   CONTENT_PREFIX,
   EXPORTS_PREFIX,
   ORIGIN_SECRET_HEADER,
+  POST_CACHE_CONTROL,
   POSTS_PREFIX,
   RESPONSE_SECURITY_HEADERS,
   ssmPrefix,
 } from '../../src/shared/constants';
 
 const REPO_ROOT = fileURLToPath(new URL('../../', import.meta.url));
+
+/** Tag key on every resource, with the stage name as value. */
+export const STAGE_TAG = 'longtweet:stage';
 
 export interface LongTweetStackProps extends StackProps {
   readonly config: StageConfig;
@@ -68,6 +79,8 @@ export class LongTweetStack extends Stack {
   readonly logGroup: logs.LogGroup;
   /** The role the site deployment runs with (writes under app/ only). */
   readonly siteDeployRole: iam.Role;
+  /** The role that writes the uptime fixture (posts/healthchk only). */
+  readonly healthFixtureRole: iam.Role;
 
   constructor(scope: Construct, id: string, props: LongTweetStackProps) {
     // Production cannot be deleted by accident: CloudFormation refuses to
@@ -79,6 +92,9 @@ export class LongTweetStack extends Stack {
     const { config } = props;
     this.config = config;
     const stage = config.stage;
+    // On the stack and every taggable resource in it. IAM policies outside
+    // this stack (the deploy roles) scope resources by this tag.
+    Tags.of(this).add(STAGE_TAG, stage);
     const destroy = config.removalPolicy === 'destroy' && stage !== PRODUCTION_STAGE;
     const removalPolicy = destroy ? RemovalPolicy.DESTROY : RemovalPolicy.RETAIN;
     const webAssetsDir = props.webAssetsDir ?? `${REPO_ROOT}dist/client`;
@@ -142,6 +158,14 @@ export class LongTweetStack extends Stack {
       removalPolicy: destroy ? RemovalPolicy.DESTROY : RemovalPolicy.RETAIN,
     });
 
+    // Seals the X sign-in state in the browser (AES-256-GCM), so OAuth request
+    // token secrets never touch the database or its backups.
+    const stateSecret = new secretsmanager.Secret(this, 'StateSecret', {
+      description: `Long Tweet ${stage}: key material for sealed sign-in state`,
+      generateSecretString: { passwordLength: 64, excludePunctuation: true },
+      removalPolicy: destroy ? RemovalPolicy.DESTROY : RemovalPolicy.RETAIN,
+    });
+
     // An explicit role: no AWS managed policies, logs only to its own group.
     const apiRole = new iam.Role(this, 'ApiRole', {
       assumedBy: new iam.ServicePrincipal('lambda.amazonaws.com'),
@@ -175,6 +199,7 @@ export class LongTweetStack extends Stack {
         BUCKET_NAME: this.bucket.bucketName,
         SSM_PREFIX: prefix,
         ORIGIN_SECRET_ARN: originSecret.secretArn,
+        STATE_SECRET_ARN: stateSecret.secretArn,
         SITE_NAME: config.siteName,
         SIGNUPS: config.signups,
         ...(knownSiteUrl ? { SITE_URL: knownSiteUrl } : {}),
@@ -224,9 +249,9 @@ export class LongTweetStack extends Stack {
     );
     this.fn.addToRolePolicy(
       new iam.PolicyStatement({
-        sid: 'OriginSecret',
+        sid: 'StageSecrets',
         actions: ['secretsmanager:GetSecretValue'],
-        resources: [originSecret.secretArn],
+        resources: [originSecret.secretArn, stateSecret.secretArn],
       }),
     );
     this.fn.addToRolePolicy(
@@ -238,6 +263,14 @@ export class LongTweetStack extends Stack {
         ],
       }),
     );
+
+    // Finishes account deletions whose owner never came back (the work runs
+    // from the deletion record, not from a session).
+    new events.Rule(this, 'DeletionSweeper', {
+      description: `Long Tweet ${stage}: finish pending account deletions`,
+      schedule: events.Schedule.rate(Duration.minutes(15)),
+      targets: [new eventTargets.LambdaFunction(this.fn, { retryAttempts: 2 })],
+    });
 
     this.api = new apigw.HttpApi(this, 'HttpApi', {
       apiName: `longtweet-${stage}`,
@@ -258,7 +291,9 @@ export class LongTweetStack extends Stack {
     const routerFunction = new cloudfront.Function(this, 'RouterFunction', {
       runtime: cloudfront.FunctionRuntime.JS_2_0,
       comment: 'Routes SPA paths, assets and post ids to S3 keys',
-      code: cloudfront.FunctionCode.fromInline(viewerRequestCode()),
+      code: cloudfront.FunctionCode.fromInline(
+        viewerRequestCode(renderNotFoundPage(config.siteName)),
+      ),
     });
     const postHeadersFunction = new cloudfront.Function(this, 'PostHeadersFunction', {
       runtime: cloudfront.FunctionRuntime.JS_2_0,
@@ -543,6 +578,67 @@ export class LongTweetStack extends Stack {
         notResources: [this.bucket.arnForObjects(`${APP_PREFIX}*`)],
       }),
     );
+
+    // Uptime fixture ----------------------------------------------------------
+    // A fixed post page at posts/healthchk, written at deploy time by a custom
+    // resource whose role may write that one key and nothing else. Health
+    // checks that load /healthchk exercise the same path as every post.
+
+    const fixtureHtml = renderHealthFixture(
+      knownSiteUrl ?? 'https://longtweet.invalid',
+      config.siteName,
+    );
+    const fixtureLogs = new logs.LogGroup(this, 'HealthFixtureLogs', {
+      retention: logs.RetentionDays.ONE_MONTH,
+      removalPolicy: destroy ? RemovalPolicy.DESTROY : RemovalPolicy.RETAIN,
+    });
+    const fixtureRole = new iam.Role(this, 'HealthFixtureRole', {
+      assumedBy: new iam.ServicePrincipal('lambda.amazonaws.com'),
+      description: `Long Tweet ${stage}: writes the uptime fixture posts/healthchk only`,
+    });
+    fixtureRole.addToPolicy(
+      new iam.PolicyStatement({
+        sid: 'OwnLogs',
+        actions: ['logs:CreateLogStream', 'logs:PutLogEvents'],
+        resources: [fixtureLogs.logGroupArn, `${fixtureLogs.logGroupArn}:*`],
+      }),
+    );
+    fixtureRole.addToPolicy(
+      new iam.PolicyStatement({
+        sid: 'FixtureOnly',
+        actions: ['s3:PutObject', 's3:DeleteObject'],
+        resources: [this.bucket.arnForObjects(HEALTH_FIXTURE_KEY)],
+      }),
+    );
+    this.healthFixtureRole = fixtureRole;
+    const putFixture: cr.AwsSdkCall = {
+      service: 'S3',
+      action: 'putObject',
+      parameters: {
+        Bucket: this.bucket.bucketName,
+        Key: HEALTH_FIXTURE_KEY,
+        Body: fixtureHtml,
+        ContentType: 'text/html; charset=utf-8',
+        CacheControl: POST_CACHE_CONTROL,
+      },
+      physicalResourceId: cr.PhysicalResourceId.of(
+        `healthchk-${createHash('sha256').update(fixtureHtml).digest('hex').slice(0, 16)}`,
+      ),
+      logging: cr.Logging.withDataHidden(),
+    };
+    new cr.AwsCustomResource(this, 'HealthFixture', {
+      onCreate: putFixture,
+      onUpdate: putFixture,
+      onDelete: {
+        service: 'S3',
+        action: 'deleteObject',
+        parameters: { Bucket: this.bucket.bucketName, Key: HEALTH_FIXTURE_KEY },
+        logging: cr.Logging.withDataHidden(),
+      },
+      role: fixtureRole.withoutPolicyUpdates(),
+      logGroup: fixtureLogs,
+      installLatestAwsSdk: false,
+    });
 
     // Optional DNS ----------------------------------------------------------
 

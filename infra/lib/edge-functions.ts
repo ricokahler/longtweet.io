@@ -41,22 +41,16 @@ function rawQuery(querystring) {
  * Viewer request: rewrite the URI to the S3 object to serve.
  *   SPA routes        -> /app/index.html
  *   /assets/*         -> /app/assets/*
- *   post ids          -> /posts/{id}
- *   everything else, including direct requests for internal keys
- *   (/app/..., /posts/..., /content/...): a key that never exists, so S3
- *   answers 403 and the distribution's error response serves the 404 page
- *   with status 404 (the same path a deleted post takes).
- * The error page itself (/app/404.html) passes through so CloudFront can
- * fetch it; the viewer-response function gives direct requests status 404.
+ *   post ids          -> /posts/{id} (a missing one makes S3 answer 403,
+ *                        which the distribution turns into the 404 page)
+ *   everything else, including every internal path (/app/..., /posts/...,
+ *   /content/...): a 404 generated right here, so S3 is never asked.
  */
-export function viewerRequestCode(): string {
+export function viewerRequestCode(notFoundHtml: string): string {
   return `${routingModuleJs()}${QUERYSTRING_JS}
-var MISSING_URI = '/app/__not_found__';
+var NOT_FOUND_HTML = ${JSON.stringify(notFoundHtml)};
 function handler(event) {
   var request = event.request;
-  if (isNotFoundPage(request.uri)) {
-    return request;
-  }
   var route = routeRequest(request.uri);
   if (route.kind === 'redirect') {
     return {
@@ -67,35 +61,33 @@ function handler(event) {
   }
   if (route.kind === 'app' || route.kind === 'file' || route.kind === 'post') {
     request.uri = '/' + route.key;
-  } else {
-    request.uri = MISSING_URI;
+    return request;
   }
-  return request;
+  return {
+    statusCode: 404,
+    statusDescription: 'Not Found',
+    headers: {
+      'content-type': { value: 'text/html; charset=utf-8' },
+      'cache-control': { value: 'public, max-age=300' }
+    },
+    body: { encoding: 'text', data: NOT_FOUND_HTML }
+  };
 }
 `;
 }
 
 /**
- * Viewer response (runs only for responses below 400):
- *  - post pages are unlisted, so tell crawlers not to index them. The request
- *    URI may be the one the viewer sent (/{id}) or the rewritten one
- *    (/posts/{id}), so both forms are recognised.
- *  - a direct request for the 404 page gets status 404, not 200.
+ * Viewer response (runs only for responses below 400): post pages are
+ * unlisted, so tell crawlers not to index them. The request URI may be the
+ * one the viewer sent (/{id}) or the rewritten one (/posts/{id}), so both
+ * forms are recognised.
  */
 export function viewerResponseCode(): string {
   return `${routingModuleJs()}
 function handler(event) {
   var response = event.response;
   var uri = event.request.uri;
-  if (isNotFoundPage(uri)) {
-    response.statusCode = 404;
-    response.statusDescription = 'Not Found';
-    return response;
-  }
-  var isPost =
-    uri.indexOf('/' + POSTS_PREFIX) === 0 ||
-    uri === '/' + HEALTH_FIXTURE_KEY ||
-    routeRequest(uri).kind === 'post';
+  var isPost = uri.indexOf('/' + POSTS_PREFIX) === 0 || routeRequest(uri).kind === 'post';
   if (isPost) {
     response.headers['x-robots-tag'] = { value: 'noindex, nofollow' };
   }

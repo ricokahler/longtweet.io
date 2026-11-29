@@ -60,6 +60,13 @@ function json(value: unknown): string {
   return JSON.stringify(value);
 }
 
+/** The logical id of the one resource of `type` whose id starts with `prefix`. */
+function logicalIdOf(template: Template, type: string, prefix: string): string {
+  const ids = Object.keys(resourcesOfType(template, type)).filter((id) => id.startsWith(prefix));
+  expect(ids, `${type} ${prefix}`).toHaveLength(1);
+  return ids[0] ?? '';
+}
+
 let template: Template;
 let stack: LongTweetStack;
 let monitoringCalledWith: LongTweetStack | undefined;
@@ -251,7 +258,7 @@ describe('effective IAM grants', () => {
     expect(role(id)?.Properties.ManagedPolicyArns).toBeUndefined();
   });
 
-  it('the API can touch only posts/, content/ and exports/, its own logs and its own secret', () => {
+  it('the API can touch only posts/, content/ and exports/, its own logs and its own secrets', () => {
     const id = stack.getLogicalId(stack.fn.role?.node.defaultChild as never);
     const grants = grantsFor(id);
     const can = (action: string, resource: string) => isAllowed(grants, { action, resource });
@@ -273,8 +280,11 @@ describe('effective IAM grants', () => {
       false,
     );
     expect(can('logs:CreateLogGroup', '*')).toBe(false);
-    const secretId = Object.keys(resourcesOfType(template, 'AWS::SecretsManager::Secret'))[0] ?? '';
-    expect(can('secretsmanager:GetSecretValue', `{${secretId}}`)).toBe(true);
+    const secrets = Object.keys(resourcesOfType(template, 'AWS::SecretsManager::Secret'));
+    expect(secrets).toHaveLength(2);
+    for (const secretId of secrets) {
+      expect(can('secretsmanager:GetSecretValue', `{${secretId}}`), secretId).toBe(true);
+    }
     expect(
       can(
         'secretsmanager:GetSecretValue',
@@ -284,12 +294,86 @@ describe('effective IAM grants', () => {
     expect(role(id)?.Properties.ManagedPolicyArns).toBeUndefined();
   });
 
+  it('the health fixture writer can write and delete exactly posts/healthchk, nothing else', () => {
+    const id = stack.getLogicalId(stack.healthFixtureRole.node.defaultChild as never);
+    const grants = grantsFor(id);
+    const can = (action: string, resource: string) => isAllowed(grants, { action, resource });
+    expect(can('s3:PutObject', object('posts/healthchk'))).toBe(true);
+    expect(can('s3:DeleteObject', object('posts/healthchk'))).toBe(true);
+    for (const key of [
+      'posts/healthchk2',
+      'posts/abc123xyz',
+      'posts/',
+      'content/healthchk.json',
+      'app/index.html',
+      'exports/a.zip',
+    ]) {
+      for (const action of ['s3:PutObject', 's3:DeleteObject', 's3:GetObject']) {
+        expect(can(action, object(key)), `${action} ${key}`).toBe(false);
+      }
+    }
+    expect(can('s3:DeleteObjectVersion', object('posts/healthchk'))).toBe(false);
+    expect(can('s3:PutObject', 'arn:aws:s3:::other-bucket/posts/healthchk')).toBe(false);
+    expect(can('s3:ListBucket', bucketArn())).toBe(false);
+    expect(can('dynamodb:GetItem', '*')).toBe(false);
+    expect(can('logs:CreateLogGroup', '*')).toBe(false);
+    expect(can('logs:PutLogEvents', 'arn:aws:logs:us-east-1:123456789012:log-group:other:*')).toBe(
+      false,
+    );
+    expect(role(id)?.Properties.ManagedPolicyArns).toBeUndefined();
+  });
+
   it('attaches no AWS managed policies to any role this stack defines for its own code', () => {
     const roles = resourcesOfType(template, 'AWS::IAM::Role');
-    const apiId = stack.getLogicalId(stack.fn.role?.node.defaultChild as never);
-    const deployId = stack.getLogicalId(stack.siteDeployRole.node.defaultChild as never);
-    expect(roles[apiId]?.Properties.ManagedPolicyArns).toBeUndefined();
-    expect(roles[deployId]?.Properties.ManagedPolicyArns).toBeUndefined();
+    for (const construct of [stack.fn.role, stack.siteDeployRole, stack.healthFixtureRole]) {
+      const id = stack.getLogicalId(construct?.node.defaultChild as never);
+      expect(roles[id], id).toBeDefined();
+      expect(roles[id]?.Properties.ManagedPolicyArns, id).toBeUndefined();
+    }
+  });
+});
+
+describe('health fixture', () => {
+  it('writes the fixture page to posts/healthchk at deploy time, like a published post', () => {
+    const [, resource] = only(resourcesOfType(template, 'Custom::AWS'));
+    const create = json(resource.Properties.Create);
+    expect(create).toContain('\\"action\\":\\"putObject\\"');
+    expect(create).toContain('\\"Key\\":\\"posts/healthchk\\"');
+    expect(create).toContain('longtweet-health-fixture');
+    expect(create).toContain('noindex');
+    expect(create).toContain('text/html; charset=utf-8');
+    expect(create).toContain('s-maxage=31536000');
+    expect(json(resource.Properties.Update)).toBe(create);
+    expect(json(resource.Properties.Delete)).toContain('deleteObject');
+    // Redeploying the same page is a no-op; a changed page gets a new id.
+    expect(create).toMatch(/healthchk-[0-9a-f]{16}/);
+  });
+
+  it('runs the custom resource as the one-key fixture role, with its own log group', () => {
+    const roleId = stack.getLogicalId(stack.healthFixtureRole.node.defaultChild as never);
+    const providers = Object.values(resourcesOfType(template, 'AWS::Lambda::Function')).filter(
+      (fn) => json(fn.Properties.Role).includes(`"${roleId}"`),
+    );
+    expect(providers).toHaveLength(1);
+    expect(json(providers[0]?.Properties.LoggingConfig)).toContain('HealthFixtureLogs');
+  });
+});
+
+describe('deletion sweeper', () => {
+  it('runs the API function every 15 minutes to finish pending deletions', () => {
+    const fnId = stack.getLogicalId(stack.fn.node.defaultChild as never);
+    const [, rule] = only(resourcesOfType(template, 'AWS::Events::Rule'));
+    expect(rule.Properties.ScheduleExpression).toBe('rate(15 minutes)');
+    expect(rule.Properties.State).toBe('ENABLED');
+    const targets = rule.Properties.Targets as Array<Record<string, unknown>>;
+    expect(targets).toHaveLength(1);
+    expect(json(targets[0]?.Arn)).toContain(`"${fnId}"`);
+    expect(targets[0]?.Input).toBeUndefined();
+    template.hasResourceProperties('AWS::Lambda::Permission', {
+      Action: 'lambda:InvokeFunction',
+      Principal: 'events.amazonaws.com',
+      FunctionName: Match.objectLike({ 'Fn::GetAtt': [fnId, 'Arn'] }),
+    });
   });
 });
 
@@ -441,7 +525,19 @@ describe('CloudFront', () => {
       expect(code).toContain('function routeRequest(uri)');
       expect(code).toContain('function handler(event)');
       expect(code).not.toMatch(/^\s*(export|import)\s/m);
+      // CloudFront Functions allow 10 KB of code.
+      expect(new TextEncoder().encode(code).length).toBeLessThan(10_240);
     }
+    const codes = functions.map((fn) => String(fn.Properties.FunctionCode));
+    // The viewer-request function answers unknown and internal paths itself,
+    // so S3 is never asked for app/404.html, content/ or exports/ directly.
+    const request = codes.find((code) => code.includes('NOT_FOUND_HTML'));
+    expect(request).toContain('statusCode: 404');
+    expect(request).toContain('noindex');
+    // The viewer-response function only adds X-Robots-Tag; it never rewrites a status.
+    const response = codes.find((code) => !code.includes('NOT_FOUND_HTML'));
+    expect(response).toContain('x-robots-tag');
+    expect(response).not.toMatch(/statusCode|status:/);
   });
 
   it('sends /api/* to API Gateway with caching off and all methods', () => {
@@ -500,12 +596,52 @@ describe('CloudFront', () => {
     ).find((h) => h.HeaderName === 'x-origin-verify');
     // A CloudFormation dynamic reference: the value never appears in the template.
     expect(json(header?.HeaderValue)).toContain('{{resolve:secretsmanager:');
-    const [secretId, secret] = only(resourcesOfType(template, 'AWS::SecretsManager::Secret'));
+    const secretId = logicalIdOf(template, 'AWS::SecretsManager::Secret', 'OriginSecret');
+    const secret = resourcesOfType(template, 'AWS::SecretsManager::Secret')[secretId];
     expect(json(header?.HeaderValue)).toContain(secretId);
-    expect(secret.Properties.GenerateSecretString).toMatchObject({ PasswordLength: 48 });
+    expect(secret?.Properties.GenerateSecretString).toMatchObject({ PasswordLength: 48 });
     template.hasResourceProperties('AWS::Lambda::Function', {
       Environment: { Variables: Match.objectLike({ ORIGIN_SECRET_ARN: { Ref: secretId } }) },
     });
+  });
+
+  it('keeps CloudFormation-generated secret names and tags them with the stage', () => {
+    const secrets = Object.values(resourcesOfType(template, 'AWS::SecretsManager::Secret'));
+    expect(secrets).toHaveLength(2);
+    for (const secret of secrets) {
+      expect(secret.Properties.Name).toBeUndefined();
+      expect(secret.Properties.Tags).toContainEqual({ Key: 'longtweet:stage', Value: 'staging' });
+    }
+    const production = synth(stageConfig('production')).template;
+    for (const secret of Object.values(
+      resourcesOfType(production, 'AWS::SecretsManager::Secret'),
+    )) {
+      expect(secret.Properties.Tags).toContainEqual({
+        Key: 'longtweet:stage',
+        Value: 'production',
+      });
+    }
+    // Every other taggable resource too, for example the bucket and the table.
+    for (const type of ['AWS::S3::Bucket', 'AWS::DynamoDB::Table', 'AWS::Lambda::Function']) {
+      for (const resource of Object.values(resourcesOfType(template, type))) {
+        expect(resource.Properties.Tags, type).toContainEqual({
+          Key: 'longtweet:stage',
+          Value: 'staging',
+        });
+      }
+    }
+  });
+
+  it('gives the API a separate secret for sealing sign-in state, kept out of the template', () => {
+    const stateId = logicalIdOf(template, 'AWS::SecretsManager::Secret', 'StateSecret');
+    const secret = resourcesOfType(template, 'AWS::SecretsManager::Secret')[stateId];
+    expect(secret?.Properties.GenerateSecretString).toMatchObject({ PasswordLength: 64 });
+    expect(secret?.DeletionPolicy).toBe('Retain');
+    template.hasResourceProperties('AWS::Lambda::Function', {
+      Environment: { Variables: Match.objectLike({ STATE_SECRET_ARN: { Ref: stateId } }) },
+    });
+    // The only dynamic reference in the template is CloudFront's origin header.
+    expect(json(template.toJSON()).split('resolve:secretsmanager:')).toHaveLength(2);
   });
 
   it('turns S3 403s (missing keys) into the 404 page with status 404', () => {
