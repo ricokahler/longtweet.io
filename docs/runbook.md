@@ -25,7 +25,7 @@ aws cloudformation describe-stacks --stack-name LongTweet-<stage> --query "Stack
 - **No access logs, on purpose.** CloudFront access logging is off and there is no per-post view tracking. Reads are visible only as totals on the dashboard.
 - **Deploy history:** GitHub Actions, workflows "Deploy staging" and "Promote to production". CloudFormation, stack `LongTweet-<stage>`, Events tab, for what changed.
 - **Live eval traces:** each "Deploy staging" run uploads `eval-staging-<sha>-attempt-<n>` (kept 30 days) with every step, URL, status code and the cleanup result.
-- **Health checks:** Route 53, Health checks, `LongTweet-<stage>-site-health-check` (a synthetic page, `/lt-health`, stored under `posts/` and read through CloudFront) and `LongTweet-<stage>-api-health-check` (`/api/health` through CloudFront, API Gateway and the Lambda). They run every 30 seconds from 3 regions whatever the traffic. The fixture page is not a post: no account owns it and it says so.
+- **Health checks:** Route 53, Health checks, `LongTweet-<stage>-site-health-check` (the app's health fixture page, `/healthchk`, served from `app/healthchk.html` through the same CloudFront function and S3 path as post pages; the body must contain `longtweet-health-fixture`) and `LongTweet-<stage>-api-health-check` (`/api/health?deep=1` through CloudFront, API Gateway and the Lambda, which reads DynamoDB and S3; the body must contain `"ok":true`). They run every 30 seconds from 3 regions whatever the traffic. They are on for production and off by default for staging and dev stages (`healthChecks` in `infra/config.ts`), because they are the largest fixed cost of a small stage ([cost.md](cost.md)); staging is checked by the live eval on every deploy instead. The fixture page ships with every site deploy. It is not a post: no account owns it and it says so.
 
 Useful Logs Insights queries (pick the Lambda's log group):
 
@@ -124,7 +124,7 @@ Once for the repository:
 1. Find the commit on `master` whose "Deploy staging" run is green (deploy and eval both passed).
 2. Actions, "Promote to production", Run workflow from `master`, paste the full 40-character SHA.
 3. The workflow checks that the commit is on `master` and passed staging, then waits for a required reviewer to approve the `production` environment.
-4. After approval it deploys that exact commit to `LongTweet-production` and runs a read-only smoke check (GET only, fixed paths, fixed labels in the log): the home page and its HSTS header, `/api/config` reporting `production`, `/api/health`, the synthetic fixture page `/lt-health`, and a 404 for an unknown post id. It never reads a real post.
+4. After approval it deploys that exact commit to `LongTweet-production` and runs a read-only smoke check (GET only, fixed paths, fixed labels in the log): the home page and its HSTS header, `/api/config` reporting `production`, `/api/health?deep=1`, the health fixture page `/healthchk`, and a 404 for an unknown post id. It never reads a real post.
 
 ## Roll back
 
@@ -270,21 +270,21 @@ The Lambda reads the X consumer key and secret from SSM Parameter Store (SecureS
 
 ## Alarms
 
-Every alarm emails `LongTweet-<stage>-alarms` when it fires and again when it clears. For the traffic alarms, missing data (no traffic) never fires an alarm; for the two health checks, missing data counts as failing.
+Every alarm emails `LongTweet-<stage>-alarms` when it fires and again when it clears. For the traffic alarms, missing data (no traffic) never fires an alarm; for the two health checks (stages with `healthChecks` on, production by default), missing data counts as failing.
 
 ### site-health-check
 
-Route 53 could not read the synthetic page `/lt-health` through CloudFront for 2 minutes. Readers cannot read posts.
+Route 53 could not read the health fixture page `/healthchk` (with its text `longtweet-health-fixture`) through CloudFront for 2 minutes. Readers cannot read posts.
 
-1. `curl -sI "$SITE_URL/lt-health" | head -1`. A 404 means S3 refused the read (the 403 is shown to readers as 404): check the bucket policy and origin access control from the last deploy, and that `posts/lt-health` exists (the monitoring stack writes it on every deploy).
+1. `curl -s "$SITE_URL/healthchk" | grep -c longtweet-health-fixture`. A 404 means S3 refused the read (the 403 is shown to readers as 404): check the bucket policy and origin access control from the last deploy, and that `app/healthchk.html` exists (every site deploy writes it).
 2. A 5xx or timeout: CloudFront or S3 trouble; check the AWS Health Dashboard. Right after a deploy, the routing function may be broken: roll back.
 3. Route 53, Health checks, the check's "Monitoring" tab shows which regions fail. One region alone is usually that region's network, and the alarm needs all of them to agree before it fires.
 
 ### api-health-check
 
-Route 53 could not get a 2xx from `/api/health` through CloudFront, API Gateway and the Lambda for 2 minutes. Sign-in and publishing are down, even if nobody is trying right now.
+Route 53 could not get `"ok":true` from `/api/health?deep=1` through CloudFront, API Gateway and the Lambda for 2 minutes. The deep check reads DynamoDB and S3 (cached for 10 seconds), so a storage problem fails it too. Sign-in and publishing are down, even if nobody is trying right now.
 
-1. `curl -s "$SITE_URL/api/health"`, then the "Recent failures" query above.
+1. `curl -s "$SITE_URL/api/health?deep=1"` (a 503 with `"ok":false` means DynamoDB or S3 failed), then the "Recent failures" query above.
 2. Right after a deploy: roll back.
 3. Throttling or errors: follow lambda-throttles or lambda-errors.
 

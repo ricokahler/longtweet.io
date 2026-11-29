@@ -88,25 +88,6 @@ jobs:
           done
           [ -n "$staging_run" ] || fail "Commit $SHA has no \"Deploy staging\" run where the deploy and live eval succeeded."
 
-          # The approval below is only real if the production environment
-          # still has its protection. If it was deleted, GitHub would recreate
-          # it without any, so every rule is checked and anything missing fails.
-          setup="docs/runbook.md#one-time-setup"
-          env_json="$(gh api "repos/${GITHUB_REPOSITORY}/environments/production")" \
-            || fail "Could not read the production environment. It must exist with its protection rules: $setup"
-          reviewers="$(jq '[.protection_rules[]? | select(.type == "required_reviewers") | .reviewers[]?] | length' <<<"$env_json")"
-          [ "$reviewers" -gt 0 ] || fail "The production environment has no required reviewers: $setup"
-          [ "$(jq -r '.can_admins_bypass' <<<"$env_json")" = "false" ] \
-            || fail "Admins can bypass the production approval. Turn off \"Allow administrators to bypass\": $setup"
-          jq -e '.deployment_branch_policy.custom_branch_policies == true and .deployment_branch_policy.protected_branches == false' \
-            <<<"$env_json" > /dev/null \
-            || fail "The production environment must deploy from selected branches only: $setup"
-          branches_json="$(gh api "repos/${GITHUB_REPOSITORY}/environments/production/deployment-branch-policies")" \
-            || fail "Could not read the production deployment branch policies. Try again later."
-          jq -e '[.branch_policies[] | {name, type: (.type // "branch")}] == [{"name": "master", "type": "branch"}]' \
-            <<<"$branches_json" > /dev/null \
-            || fail "The production environment must allow exactly one branch, master (no patterns, no tags): $setup"
-
           echo "sha=$SHA" >> "$GITHUB_OUTPUT"
           echo "staging_run=$staging_run" >> "$GITHUB_OUTPUT"
           {
@@ -114,6 +95,14 @@ jobs:
             echo ""
             echo "Passed staging in ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${staging_run}"
           } >> "$GITHUB_STEP_SUMMARY"
+
+      # The approval below is only real if the production environment still
+      # has its protection. If it was deleted, GitHub would recreate it
+      # without any, so every rule is checked and anything missing fails.
+      - name: Check the production environment protection
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: .github/scripts/check-production-environment.sh
 
   deploy:
     name: Deploy to production and smoke check
@@ -126,8 +115,23 @@ jobs:
       url: ${{ steps.outputs.outputs.site_url }}
     permissions:
       contents: read
+      actions: read # to read the environment protection rules again
       id-token: write # to request the GitHub OIDC token for AWS
     steps:
+      # The protection check comes from master, not from the commit being
+      # promoted, so a rollback to an older commit still runs today's check.
+      - name: Get the protection check from master
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: master
+          path: master-scripts
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+      - name: Keep the check outside the workspace
+        run: |
+          cp master-scripts/.github/scripts/check-production-environment.sh "$RUNNER_TEMP/"
+          rm -rf master-scripts
+
       - name: Check the production role and alarm email are configured
         env:
           # Both live in the production environment, so they disappear with it.
@@ -158,6 +162,15 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm run build
+
+      # Checked again here, on every attempt: re-running only this job must
+      # not rely on the verify job's earlier answer. The script comes from
+      # the master checkout made in this job's first steps, not the promoted
+      # commit.
+      - name: Check the production environment protection again
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash "$RUNNER_TEMP/check-production-environment.sh"
 
       - name: Get short-lived AWS credentials (OIDC)
         uses: aws-actions/configure-aws-credentials@45666896f5d8e0f10ae255413f3a4cdd03bdc8f5 # v6.3.1
@@ -216,10 +229,10 @@ jobs:
           grep -qi '^strict-transport-security:' headers.txt || { echo "::error::home page is missing Strict-Transport-Security"; failures=$((failures + 1)); }
           check "API config" /api/config 200
           jq -e '.stage == "production"' body.txt > /dev/null || { echo "::error::API config does not report stage production"; failures=$((failures + 1)); }
-          check "API health" /api/health 200
-          # The synthetic page the monitoring stack keeps under posts/ (not a
-          # post): proves CloudFront, the router and S3 serve post pages.
-          check "fixture post page" /lt-health 200 'Long Tweet health check'
+          check "API health (deep)" "/api/health?deep=1" 200 '"ok":true'
+          # The app's health fixture (not a post), served like a post page:
+          # proves CloudFront, the router and S3 serve post pages.
+          check "health fixture page" /healthchk 200 'longtweet-health-fixture'
           # A well-formed post id that does not exist must be a clean 404.
           check "unknown post id" /smoke-404 404
 

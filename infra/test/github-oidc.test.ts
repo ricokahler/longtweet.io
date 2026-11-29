@@ -339,8 +339,8 @@ describe('stage stacks deployed through GitHub Actions', () => {
   it('puts the permissions boundary on every role in the stack, helper Lambdas included', () => {
     const { template } = stageStack('staging');
     const all = roles(template);
-    // API Lambda, site deploy helper, health fixture helper at least.
-    expect(all.length).toBeGreaterThanOrEqual(3);
+    // The API Lambda's role and the site deploy role at least.
+    expect(all.length).toBeGreaterThanOrEqual(2);
     for (const r of all) {
       expect(json(r.PermissionsBoundary)).toContain(`policy/${PERMISSIONS_BOUNDARY_NAME}`);
     }

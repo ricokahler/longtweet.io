@@ -31,7 +31,6 @@ import * as route53 from 'aws-cdk-lib/aws-route53';
 import * as s3 from 'aws-cdk-lib/aws-s3';
 import * as sns from 'aws-cdk-lib/aws-sns';
 import * as subscriptions from 'aws-cdk-lib/aws-sns-subscriptions';
-import * as cr from 'aws-cdk-lib/custom-resources';
 import { Construct } from 'constructs';
 
 /** CloudFront publishes metrics only here, with the dimension Region=Global. */
@@ -67,20 +66,21 @@ export const DEFAULT_PUBLISH_FILTER_PATTERN: logs.IFilterPattern = logs.FilterPa
 );
 
 /**
- * A synthetic page stored where post pages live (posts/<id>) and read through
- * CloudFront by a Route 53 health check. It is not a post: no account owns
- * it, it has no record in the table, and it says so. The id has the shape of
- * a post id, so the request takes the same path a reader's does.
+ * The app's health fixture: a fixed page from the real post renderer, shipped
+ * with every site deploy (app/healthchk.html) and served at /healthchk
+ * through the same CloudFront function and S3 path as post pages. It is not a
+ * post. The check must find this exact text in the body, so a redirect or the
+ * 404 page can never pass.
  */
-export const HEALTH_FIXTURE_ID = 'lt-health';
-export const HEALTH_FIXTURE_TEXT = 'Long Tweet health check. This page is not a post.';
-const HEALTH_FIXTURE_HTML =
-  '<!doctype html><html lang="en"><head><meta charset="utf-8">' +
-  '<meta name="robots" content="noindex, nofollow"><title>Long Tweet health check</title>' +
-  `</head><body><p>${HEALTH_FIXTURE_TEXT}</p></body></html>`;
+export const HEALTH_FIXTURE_PATH = '/healthchk';
+export const HEALTH_FIXTURE_TEXT = 'longtweet-health-fixture';
 
-/** The API route the API health check calls (no auth, no storage). */
-export const API_HEALTH_PATH = '/api/health';
+/**
+ * The API's deep health route: one DynamoDB read and one S3 HEAD (cached for
+ * 10 seconds per Lambda instance), so storage problems fail the check too.
+ */
+export const API_HEALTH_PATH = '/api/health?deep=1';
+export const API_HEALTH_TEXT = '"ok":true';
 
 /**
  * Route 53 health checkers in three regions: enough to tell an outage from
@@ -131,8 +131,9 @@ export interface MonitoringProps {
   readonly siteDomainName?: string;
   /**
    * Route 53 health checks on the fixture page and the API health route,
-   * with alarms that treat missing data as failing. They cost a little each
-   * month (docs/cost.md).
+   * with alarms that treat missing data as failing. They are the largest
+   * fixed cost of a small stage (docs/cost.md), so the stage config turns
+   * them on for production only.
    * @default true
    */
   readonly healthChecks?: boolean;
@@ -329,45 +330,14 @@ export class Monitoring extends Construct {
    * green. These checks call the site every 30 seconds from three regions.
    */
   private createHealthChecks(props: MonitoringProps): AlarmSpec[] {
-    const fixtureKey = `posts/${HEALTH_FIXTURE_ID}`;
-    // Writes the fixture page on every deploy and removes it with the stack.
-    const object = {
-      service: 'S3',
-      action: 'putObject',
-      parameters: {
-        Bucket: props.bucket.bucketName,
-        Key: fixtureKey,
-        Body: HEALTH_FIXTURE_HTML,
-        ContentType: 'text/html; charset=utf-8',
-        CacheControl: 'public, max-age=60',
-      },
-      physicalResourceId: cr.PhysicalResourceId.of(fixtureKey),
-    };
-    new cr.AwsCustomResource(this, 'HealthFixture', {
-      onCreate: object,
-      onUpdate: object,
-      onDelete: {
-        service: 'S3',
-        action: 'deleteObject',
-        parameters: { Bucket: props.bucket.bucketName, Key: fixtureKey },
-      },
-      policy: cr.AwsCustomResourcePolicy.fromStatements([
-        new iam.PolicyStatement({
-          actions: ['s3:PutObject', 's3:DeleteObject'],
-          resources: [props.bucket.arnForObjects(fixtureKey)],
-        }),
-      ]),
-      installLatestAwsSdk: false,
-      logGroup: new logs.LogGroup(this, 'HealthFixtureLogs', {
-        retention: logs.RetentionDays.ONE_MONTH,
-      }),
-    });
-
     const host = props.siteDomainName ?? props.distribution.distributionDomainName;
-    const check = (id: string, path: string) => {
+    const check = (id: string, path: string, searchString: string) => {
       const healthCheck = new route53.CfnHealthCheck(this, `HealthCheck-${id}`, {
         healthCheckConfig: {
-          type: 'HTTPS',
+          // HTTPS and a 2xx or 3xx is not enough: the body must contain the
+          // expected text, so a redirect or an error page fails the check.
+          type: 'HTTPS_STR_MATCH',
+          searchString,
           fullyQualifiedDomainName: host,
           port: 443,
           resourcePath: path,
@@ -393,27 +363,27 @@ export class Monitoring extends Construct {
     return [
       {
         id: 'site-health-check',
-        title: 'Reads: the synthetic page is failing through CloudFront for 2 minutes',
-        metric: check('site-health-check', `/${HEALTH_FIXTURE_ID}`),
+        title: 'Reads: the health fixture page is failing through CloudFront for 2 minutes',
+        metric: check('site-health-check', HEALTH_FIXTURE_PATH, HEALTH_FIXTURE_TEXT),
         threshold: 1,
         comparisonOperator: LT,
         evaluationPeriods: 2,
         datapointsToAlarm: 2,
         treatMissingData: BREACHING,
         reason:
-          'Route 53 reads a synthetic page under posts/ through CloudFront, the routing function and S3 every 30 seconds from 3 regions; it must return 2xx. This fires on a full outage or a broken bucket policy at any traffic level, which the rate alarms cannot. Missing data counts as failing.',
+          'Route 53 reads the health fixture page through CloudFront, the routing function and S3 (the path post pages take) every 30 seconds from 3 regions; the body must contain the fixture text. This fires on a full outage or a broken bucket policy at any traffic level, which the rate alarms cannot. Missing data counts as failing.',
       },
       {
         id: 'api-health-check',
-        title: 'Writes: GET /api/health is failing through CloudFront for 2 minutes',
-        metric: check('api-health-check', API_HEALTH_PATH),
+        title: 'Writes: the deep API health check is failing through CloudFront for 2 minutes',
+        metric: check('api-health-check', API_HEALTH_PATH, API_HEALTH_TEXT),
         threshold: 1,
         comparisonOperator: LT,
         evaluationPeriods: 2,
         datapointsToAlarm: 2,
         treatMissingData: BREACHING,
         reason:
-          'Route 53 calls GET /api/health through CloudFront, API Gateway and the Lambda every 30 seconds from 3 regions; it must return 2xx. Sign-in and publishing are down when this fails, even if nobody is trying. Missing data counts as failing.',
+          'Route 53 calls GET /api/health?deep=1 through CloudFront, API Gateway and the Lambda every 30 seconds from 3 regions; the Lambda reads DynamoDB and S3 and must answer "ok":true. Sign-in and publishing are down when this fails, even if nobody is trying. Missing data counts as failing.',
       },
     ];
   }
@@ -904,6 +874,7 @@ export interface MonitoredStack extends Construct {
     readonly stage: string;
     readonly monthlyBudgetUsd?: number;
     readonly cloudFrontAdditionalMetrics?: boolean;
+    readonly healthChecks?: boolean;
     readonly domain?: { readonly name: string };
   };
   readonly fn: lambda.IFunction;
@@ -976,6 +947,8 @@ export function monitorStack(stack: MonitoredStack): Monitoring {
     alarmEmail: resolveAlarmEmail(stack, config.stage),
     monthlyBudgetUsd: config.monthlyBudgetUsd,
     cloudFrontAdditionalMetrics: config.cloudFrontAdditionalMetrics ?? false,
+    // Off unless the stage turns them on (production does).
+    healthChecks: config.healthChecks ?? false,
     siteDomainName: config.domain?.name,
   });
 }

@@ -16,9 +16,11 @@ import { DEPLOY_REGION, stackName, stageConfig } from '../config';
 import { LongTweetStack } from '../lib/longtweet-stack';
 import {
   API_HEALTH_PATH,
+  API_HEALTH_TEXT,
   DYNAMODB_OPERATIONS,
   HEALTH_CHECK_REGIONS,
-  HEALTH_FIXTURE_ID,
+  HEALTH_FIXTURE_PATH,
+  HEALTH_FIXTURE_TEXT,
   Monitoring,
   type MonitoringProps,
   monitorStack,
@@ -386,8 +388,8 @@ describe('Monitoring', () => {
     expect(dashboardBody(template)).toContain('CacheHitRate');
   });
 
-  it('checks a synthetic post page and the API through CloudFront, whatever the traffic', () => {
-    const { template, stack } = synth();
+  it('checks the health fixture page and the deep API route through CloudFront, whatever the traffic', () => {
+    const { template } = synth();
     template.resourceCountIs('AWS::Route53::HealthCheck', 2);
     const checks = Object.values(
       template.findResources('AWS::Route53::HealthCheck') as Record<
@@ -395,12 +397,17 @@ describe('Monitoring', () => {
         { Properties: { HealthCheckConfig: Record<string, unknown> } }
       >,
     ).map((r) => r.Properties.HealthCheckConfig);
-    expect(checks.map((c) => c.ResourcePath).sort()).toEqual(
-      [API_HEALTH_PATH, `/${HEALTH_FIXTURE_ID}`].sort(),
+    expect(checks.map((c) => [c.ResourcePath, c.SearchString]).sort()).toEqual(
+      [
+        [API_HEALTH_PATH, API_HEALTH_TEXT],
+        [HEALTH_FIXTURE_PATH, HEALTH_FIXTURE_TEXT],
+      ].sort(),
     );
+    expect(API_HEALTH_PATH).toBe('/api/health?deep=1');
     for (const c of checks) {
       expect(c).toMatchObject({
-        Type: 'HTTPS',
+        // A redirect or an error page must not pass: the body has to match.
+        Type: 'HTTPS_STR_MATCH',
         Port: 443,
         EnableSNI: true,
         RequestInterval: 30,
@@ -424,14 +431,8 @@ describe('Monitoring', () => {
         TreatMissingData: 'breaching',
       });
     }
-    // The fixture is written where post pages live, by a role that can write
-    // that one key and nothing else.
-    const fixture = JSON.stringify(template.findResources('Custom::AWS'));
-    expect(fixture).toContain(`posts/${HEALTH_FIXTURE_ID}`);
-    expect(fixture).toContain('putObject');
-    const policies = JSON.stringify(template.findResources('AWS::IAM::Policy'));
-    expect(policies).toContain(`/posts/${HEALTH_FIXTURE_ID}`);
-    expect(stack.node.tryFindChild('Monitoring')).toBeDefined();
+    // The fixture ships with the site deploy; monitoring writes nothing.
+    template.resourceCountIs('Custom::AWS', 0);
   });
 
   it('points the health checks at the custom domain when there is one', () => {
@@ -482,7 +483,9 @@ describe('monitorStack on the real app stack', () => {
     });
     const template = Template.fromStack(stack);
 
-    template.resourceCountIs('AWS::CloudWatch::Alarm', ALARM_IDS.length);
+    // Staging leaves the Route 53 health checks off to stay nearly free.
+    template.resourceCountIs('AWS::CloudWatch::Alarm', ALARM_IDS.length - HEALTH_ALARM_IDS.length);
+    template.resourceCountIs('AWS::Route53::HealthCheck', 0);
     // The real function's 15 s timeout drives the duration alarm.
     const timeout = stack.fn.timeout?.toMilliseconds() ?? 0;
     expect(timeout).toBeGreaterThan(0);
@@ -499,6 +502,22 @@ describe('monitorStack on the real app stack', () => {
     });
     template.hasResourceProperties('AWS::SNS::Subscription', { Endpoint: 'ops@example.com' });
     template.resourceCountIs('AWS::CloudFront::MonitoringSubscription', 0);
+  });
+
+  it('turns the health checks on for production from its stage config', () => {
+    expect(stageConfig('production').healthChecks).toBe(true);
+    expect(stageConfig('staging').healthChecks).toBeFalsy();
+    expect(stageConfig('dev-rico').healthChecks).toBeFalsy();
+    const app = new App({ context: { alarmEmail: 'ops@example.com' } });
+    const stack = new LongTweetStack(app, stackName('production'), {
+      config: stageConfig('production'),
+      webAssetsDir,
+      env: { account: '123456789012', region: DEPLOY_REGION },
+      monitoring: monitorStack,
+    });
+    const template = Template.fromStack(stack);
+    template.resourceCountIs('AWS::Route53::HealthCheck', 2);
+    template.resourceCountIs('AWS::CloudWatch::Alarm', ALARM_IDS.length);
   });
 });
 
