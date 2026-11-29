@@ -13,11 +13,10 @@ import {
   POST_SCRIPT,
   POST_SCRIPT_HASH,
   postChromeLocale,
-  renderPostBody,
   renderPostPage,
 } from './post-page';
 import { sanitizeBodyHtml } from './sanitize';
-import { excerptFromHtml, htmlToText, textDirection, truncate, truncateBytes } from './text';
+import { escapeHtml, htmlToText, textDirection, truncate, truncateEscaped } from './text';
 
 const basePost: PostRecord = {
   id: 'abc123XYZ',
@@ -259,12 +258,16 @@ describe('renderPostPage', () => {
   const PREVIEW_TITLE = /property=og:title content="([^"]*)"/;
   const utf8 = (text: string | undefined) => new TextEncoder().encode(text ?? '').length;
 
-  it('keeps the description short: 160 bytes in any script', () => {
+  it('keeps the description short: 160 bytes as written, in any script', () => {
     const english = DESCRIPTION.exec(page({ excerpt: 'word '.repeat(60).trim() }))?.[1];
     expect(Array.from(english ?? '').length).toBeLessThanOrEqual(160);
     expect(english?.endsWith('…')).toBe(true);
     const japanese = page({ lang: 'ja', excerpt: '静的なページは小さくて速い。'.repeat(20) });
     expect(utf8(DESCRIPTION.exec(japanese)?.[1])).toBeLessThanOrEqual(160);
+    // Quotes grow sixfold when escaped; the cap is on what is written.
+    const quotes = DESCRIPTION.exec(page({ excerpt: '"'.repeat(200) }))?.[1];
+    expect(utf8(quotes)).toBeLessThanOrEqual(160);
+    expect(quotes).toMatch(/^(&quot;)+…$/);
   });
 
   it('shortens a long title for the preview only: 70 characters and 120 bytes', () => {
@@ -285,6 +288,10 @@ describe('renderPostPage', () => {
     expect(page({ title: 'Hello world' })).toContain(
       '<meta property=og:title content="Hello world">',
     );
+    // A title of quotes and ampersands is capped on its escaped bytes.
+    const escaping = page({ title: '"&"'.repeat(40) });
+    expect(utf8(PREVIEW_TITLE.exec(escaping)?.[1])).toBeLessThanOrEqual(120);
+    expect(escaping).toContain(`<h1>${escapeHtml('"&"'.repeat(40))}</h1>`);
   });
 
   it('shares only the link: X and Bluesky build the card from the page', () => {
@@ -390,210 +397,6 @@ describe('renderPostPage', () => {
       expect(html).not.toContain('<img src=x');
     });
   });
-
-  // The contract (design/DESIGN.md, "The post page budget"):
-  //
-  // 1. Fixed overhead is what Long Tweet adds to a post: the bytes of the
-  //    whole page, minus the bytes of the article's HTML, minus the bytes of
-  //    the title for each place the whole title has to be (the <title> and
-  //    the <h1>; the preview title, og:title, is capped, so it counts as
-  //    overhead). It is at most 4,096 bytes for a plain post in every
-  //    supported language at every title length, and at most 5,120 bytes
-  //    with the styles a page carries only for formatting its post uses.
-  // 2. An English post of 2,000 characters with a title of up to 100
-  //    characters is at most 10,240 bytes in all.
-  //
-  // A cap on the whole page cannot hold for every title: 500 Japanese
-  // characters are 1,500 bytes, and the page needs them twice.
-  describe('the page budget (design/DESIGN.md, "The post page budget")', () => {
-    const FIXED_OVERHEAD_MAX = 4096;
-    const FIXED_OVERHEAD_WITH_FORMATTING_MAX = 5120;
-    const ENGLISH_TOTAL_MAX = 10240;
-    const TITLE_LENGTHS = [0, 65, 91, 200, 500];
-
-    const bytes = (text: string) => new TextEncoder().encode(text).length;
-
-    /** `length` characters of Markdown: `paragraph` repeated, cut to size. */
-    function fill(paragraph: string, length: number): string {
-      let markdown = '';
-      while (Array.from(markdown).length < length) markdown += `${paragraph}\n\n`;
-      return Array.from(markdown).slice(0, length).join('');
-    }
-
-    /** A title of exactly `length` characters: `seed` repeated, cut to size. */
-    function titleOf(seed: string, length: number): string {
-      let title = '';
-      while (Array.from(title).length < length) title += seed;
-      const characters = Array.from(title).slice(0, length);
-      // A title never ends in a space (it would be trimmed, and be shorter).
-      if (characters.at(-1) === ' ') characters[characters.length - 1] = seed.charAt(0);
-      return characters.join('');
-    }
-
-    // The four interface languages, and two a post can be written in whose
-    // characters take three bytes (Japanese) and two, right to left (Arabic).
-    const languages: { lang: string; name: string; titleSeed: string; paragraph: string }[] = [
-      {
-        lang: 'en',
-        name: 'English',
-        titleSeed:
-          'A long title about static pages and small budgets, and why they matter to readers. ',
-        paragraph:
-          'Long Tweet renders each post once into a small static page. Readers get it from the CDN, with [a link](https://example.com/some/path) or two.',
-      },
-      {
-        lang: 'es',
-        name: 'Spanish',
-        titleSeed:
-          'Un título largo sobre páginas estáticas y presupuestos pequeños, y por qué importan a quien lee. ',
-        paragraph:
-          'Long Tweet convierte cada publicación una sola vez en una página estática pequeña. Quien lee la recibe de la red de distribución, con [un enlace](https://example.com/some/path) o dos.',
-      },
-      {
-        lang: 'fr',
-        name: 'French',
-        titleSeed:
-          'Un long titre sur les pages statiques et les petits budgets, et pourquoi ils comptent pour les lecteurs. ',
-        paragraph:
-          'Long Tweet transforme chaque publication une seule fois en une petite page statique. Les lecteurs la reçoivent du réseau de diffusion, avec [un lien](https://example.com/some/path) ou deux.',
-      },
-      {
-        lang: 'pt-BR',
-        name: 'Portuguese',
-        titleSeed:
-          'Um título longo sobre páginas estáticas e orçamentos pequenos, e por que eles importam para quem lê. ',
-        paragraph:
-          'O Long Tweet transforma cada publicação uma única vez em uma página estática pequena. Quem lê a recebe da rede de distribuição, com [um link](https://example.com/some/path) ou dois.',
-      },
-      {
-        lang: 'ja',
-        name: 'Japanese',
-        titleSeed:
-          '静的なページと小さな予算について考えたこと、そしてそれがなぜ読者にとって大切なのかを、できるだけ短くまとめました。',
-        paragraph:
-          'ロングツイートは、それぞれの投稿を一度だけ小さな静的ページにします。読者はその小さなページを配信ネットワークから直接受け取るので、とても速く開きます。',
-      },
-      {
-        lang: 'ar',
-        name: 'Arabic',
-        titleSeed:
-          'عنوان طويل عن الصفحات الثابتة والميزانيات الصغيرة ولماذا تهم القراء في كل مكان. ',
-        paragraph:
-          'يحوّل لونغ تويت كل منشور مرة واحدة إلى صفحة ثابتة صغيرة. يحصل القراء عليها من شبكة التوزيع، مع [رابط](https://example.com/some/path) أو اثنين.',
-      },
-    ];
-
-    const formattingHeavy = fill(
-      [
-        '# A heading',
-        '## A section with **bold**, _italic_ and `code`',
-        '> A quotation that runs on.\n> And on.',
-        '- one\n- two\n  - nested\n1. first\n2. second',
-        '```\nconst page = render(post);\nawait bucket.put(post.id, page);\n```',
-        '| a | b |\n|---|---|\n| 1 | 2 |',
-        '---',
-        '![Load test](/load-test-result.png) and [a link](https://example.com).',
-      ].join('\n\n'),
-      2000,
-    );
-
-    /** Renders the full page and measures it the way the contract counts. */
-    function measure(lang: string, title: string, markdown: string) {
-      const html = page(
-        {
-          title,
-          lang,
-          excerpt: excerptFromHtml(renderMarkdown(markdown)),
-          provider: 'x',
-          authorHandle: 'rico_kahler',
-          authorId: 'x-987520772',
-        },
-        { markdown },
-      );
-      const article = renderPostBody({ markdown });
-      // The article and the whole title are in the page as counted.
-      expect(html).toContain(`<article>${article}</article>`);
-      if (title) {
-        expect(html).toContain(`<title>${title}</title>`);
-        expect(html).toContain(`<h1>${title}</h1>`);
-      } else {
-        expect(html).not.toContain('<h1>');
-      }
-      const fullTitles = title ? 2 : 0;
-      return {
-        total: bytes(html),
-        fixed: bytes(html) - bytes(article) - fullTitles * bytes(title),
-        formattingCss: bytes(postCss(article)) - bytes(postCss('')),
-        article,
-      };
-    }
-
-    const plainCases = languages.flatMap((language) =>
-      TITLE_LENGTHS.map((length) => ({ ...language, length })),
-    );
-
-    it.each(plainCases)(
-      'fixed overhead is at most 4,096 bytes: $name, a plain post, title of $length characters',
-      ({ lang, titleSeed, paragraph, length }) => {
-        const title = titleOf(titleSeed, length);
-        const markdown = fill(paragraph, 2000);
-        expect(Array.from(title)).toHaveLength(length);
-        expect(Array.from(markdown)).toHaveLength(2000);
-        const measured = measure(lang, title, markdown);
-        // A plain post carries none of the formatting styles.
-        expect(measured.formattingCss).toBe(0);
-        expect(measured.fixed).toBeLessThanOrEqual(FIXED_OVERHEAD_MAX);
-      },
-    );
-
-    it('has a Japanese fixture with no one-byte characters, the hardest case for bytes', () => {
-      const japanese = languages.find((language) => language.lang === 'ja');
-      const text = `${titleOf(japanese?.titleSeed ?? '', 500)}${japanese?.paragraph ?? ''}`;
-      expect(bytes(text)).toBe(Array.from(text).length * 3);
-    });
-
-    it.each([0, 65, 91, 100])(
-      'an English post of 2,000 characters is at most 10,240 bytes in all: title of %i characters',
-      (length) => {
-        const english = languages[0];
-        if (!english) throw new Error('missing fixture');
-        const measured = measure(
-          'en',
-          titleOf(english.titleSeed, length),
-          fill(english.paragraph, 2000),
-        );
-        expect(measured.total).toBeLessThanOrEqual(ENGLISH_TOTAL_MAX);
-      },
-    );
-
-    it('a post using every kind of formatting: fixed overhead at most 5,120 bytes, 10,240 in all', () => {
-      expect(Array.from(formattingHeavy)).toHaveLength(2000);
-      const measured = measure('en', 'Every kind of formatting, in one post', formattingHeavy);
-      for (const tag of ['<h2', '<ul', '<ol', '<blockquote', '<pre', '<code', '<img', '<table']) {
-        expect(measured.article, tag).toContain(tag);
-      }
-      expect(measured.article).toContain('<hr');
-      // Every conditional style is in use: this is the most a page can carry.
-      expect(postCss(measured.article)).toBe(POST_CSS);
-      expect(measured.formattingCss).toBeGreaterThan(0);
-      expect(measured.fixed).toBeLessThanOrEqual(FIXED_OVERHEAD_WITH_FORMATTING_MAX);
-      // Without those styles it is a plain page, inside the plain budget.
-      expect(measured.fixed - measured.formattingCss).toBeLessThanOrEqual(FIXED_OVERHEAD_MAX);
-      expect(measured.total).toBeLessThanOrEqual(ENGLISH_TOTAL_MAX);
-    });
-
-    it.each(TITLE_LENGTHS)(
-      'the formatting-heavy post stays inside 5,120 bytes of fixed overhead in Japanese and Arabic: title of %i characters',
-      (length) => {
-        for (const lang of ['ja', 'ar']) {
-          const language = languages.find((candidate) => candidate.lang === lang);
-          if (!language) throw new Error('missing fixture');
-          const measured = measure(lang, titleOf(language.titleSeed, length), formattingHeavy);
-          expect(measured.fixed, lang).toBeLessThanOrEqual(FIXED_OVERHEAD_WITH_FORMATTING_MAX);
-        }
-      },
-    );
-  });
 });
 
 describe('POST_CSS', () => {
@@ -663,12 +466,21 @@ describe('text helpers', () => {
     expect(htmlToText('<h1>Hi &amp; bye</h1><p>One<br>two</p>')).toBe('Hi & bye One two');
   });
 
-  it('truncates by bytes as well as characters', () => {
-    expect(truncateBytes('short', 160, 256)).toBe('short');
-    const japanese = truncateBytes('静的なページは小さくて速い。'.repeat(20), 160, 256);
-    expect(new TextEncoder().encode(japanese).length).toBeLessThanOrEqual(256);
+  it('truncates for an attribute by the bytes written, after escaping', () => {
+    expect(truncateEscaped('short & sweet', 160, 160)).toBe('short &amp; sweet');
+    const japanese = truncateEscaped('静的なページは小さくて速い。'.repeat(20), 160, 160);
+    expect(new TextEncoder().encode(japanese).length).toBeLessThanOrEqual(160);
     expect(japanese.endsWith('…')).toBe(true);
-    expect(Array.from(truncateBytes('word '.repeat(60), 160, 256)).length).toBeLessThanOrEqual(160);
+    // A quote is six bytes once escaped: 160 bytes hold at most 26 of them.
+    const quotes = truncateEscaped('"'.repeat(200), 160, 160);
+    expect(new TextEncoder().encode(quotes).length).toBeLessThanOrEqual(160);
+    expect(quotes).toMatch(/^(&quot;)+…$/);
+    // Never a broken entity: the cut is made before escaping.
+    expect(truncateEscaped('a&b'.repeat(80), 160, 40)).not.toMatch(/&(?!amp;|quot;|lt;|gt;|#39;)/);
+    expect(Array.from(truncateEscaped('word '.repeat(60), 70, 1000)).length).toBeLessThanOrEqual(
+      70,
+    );
+    expect(truncateEscaped('<b>', 10, 10)).toBe(escapeHtml('<b>'));
   });
 
   it('truncates on a word boundary', () => {

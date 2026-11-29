@@ -33,7 +33,12 @@ export interface AppState {
   siteName: string;
   session: StoredSession | null;
   saveSession: (session: SessionResponse) => void;
-  clearSession: () => void;
+  /**
+   * Signs this tab out of a session. With a token, only that session: it is
+   * removed from storage only if storage still holds it, and from this tab
+   * only if it is still this tab's. Returns true when it was this tab's.
+   */
+  clearSession: (token?: string) => boolean;
   toast: Toast | null;
   showToast: (message: string) => void;
   dismissToast: () => void;
@@ -97,12 +102,18 @@ export function AppProvider({ children }: { children: ComponentChildren }) {
   const sessionRef = useRef(session);
   sessionRef.current = session;
 
-  const clearSession = useCallback(() => {
-    // Only remove the stored session if it is still this tab's one.
-    if (readJson<StoredSession>(STORAGE_KEYS.session)?.token === sessionRef.current?.token) {
+  const clearSession = useCallback((token?: string) => {
+    const target = token ?? sessionRef.current?.token;
+    if (!target) return false;
+    // A late answer for one account never signs out another: only the
+    // session with this token is touched, wherever it still is.
+    if (readJson<StoredSession>(STORAGE_KEYS.session)?.token === target) {
       remove(STORAGE_KEYS.session);
     }
+    if (sessionRef.current?.token !== target) return false;
+    sessionRef.current = null;
     setSession(null);
+    return true;
   }, []);
 
   // Signing in or out in another tab updates this one.
@@ -129,8 +140,9 @@ export function AppProvider({ children }: { children: ComponentChildren }) {
   // effects run before this provider's, already send the token.
   configureApi({
     getToken: () => sessionRef.current?.token ?? null,
+    getUserId: () => sessionRef.current?.user.id ?? null,
     onUnauthorized: (token) => {
-      if (token === sessionRef.current?.token) clearSession();
+      clearSession(token);
     },
   });
 

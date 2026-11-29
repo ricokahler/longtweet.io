@@ -9,14 +9,15 @@ import type { PostContent, PostRecord } from '../types';
 import { renderMarkdown } from './markdown';
 import { sanitizeBodyHtml } from './sanitize';
 import { postCss } from './post-css';
-import { escapeHtml, textDirection, truncateBytes } from './text';
+import { escapeHtml, textDirection, truncateEscaped } from './text';
 
 /**
  * Link previews show about two lines of description and one of title (X
  * cuts a card title at 70 characters), so the two tags written for them are
- * capped. The caps are in bytes as well as characters, so a post in Japanese
- * or Arabic does not pay three times as much for the same preview. The
- * page's own <title> and <h1> always carry the whole title.
+ * capped. The caps are on the bytes actually written, after HTML escaping,
+ * so neither a script of three bytes a character nor a run of quotes (six
+ * bytes each, escaped) makes a preview cost more. The page's own <title>
+ * and <h1> always carry the whole title.
  */
 export const DESCRIPTION_BYTES = 160;
 export const PREVIEW_TITLE_CHARS = 70;
@@ -176,8 +177,6 @@ export function renderPostPage({ post, content, siteUrl, siteName }: RenderPostP
   const date = `<time datetime=${iso.slice(0, 10)}${dateLang}>${escapeHtml(formatPostDate(post.lang, locale, iso))}</time>`;
   // Only the post's link is shared. ":" and "/" may stay as they are in a query.
   const share = encodeURIComponent(url).replace(/%3A/g, ':').replace(/%2F/g, '/');
-  const meta = (attributes: string, value: string) =>
-    `<meta ${attributes} content="${escapeHtml(value)}">`;
   const body = renderPostBody(content);
 
   return [
@@ -190,11 +189,8 @@ export function renderPostPage({ post, content, siteUrl, siteName }: RenderPostP
     // Link previews need only a title, a description and the card type (X
     // reads the og: tags when there is no twitter: one). One tag serves both
     // readers of the description.
-    meta(
-      'name=description property=og:description',
-      truncateBytes(post.excerpt, DESCRIPTION_BYTES, DESCRIPTION_BYTES),
-    ),
-    meta('property=og:title', truncateBytes(pageTitle, PREVIEW_TITLE_CHARS, PREVIEW_TITLE_BYTES)),
+    `<meta name=description property=og:description content="${truncateEscaped(post.excerpt, DESCRIPTION_BYTES, DESCRIPTION_BYTES)}">`,
+    `<meta property=og:title content="${truncateEscaped(pageTitle, PREVIEW_TITLE_CHARS, PREVIEW_TITLE_BYTES)}">`,
     '<meta name=twitter:card content=summary>',
     `<link rel=icon href="${FAVICON_DATA_URI}">`,
     // Only the prose rules this post's formatting needs.

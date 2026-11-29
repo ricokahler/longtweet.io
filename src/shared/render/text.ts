@@ -57,22 +57,34 @@ export function truncate(text: string, max: number): string {
 }
 
 /**
- * Shortens text to at most `maxChars` characters and `maxBytes` bytes of
- * UTF-8, on a word boundary where there is one, adding "…". Text in scripts
- * that take two or three bytes a character gets fewer characters.
+ * Shortens text for an HTML attribute so that, once escaped, it is at most
+ * `maxBytes` bytes of UTF-8 and the text at most `maxChars` characters, on a
+ * word boundary where there is one, with "…" when cut. Returns the escaped
+ * value. Escaping can grow text a lot (a quote becomes six bytes), so the
+ * cap is checked on what is actually written.
  */
-export function truncateBytes(text: string, maxChars: number, maxBytes: number): string {
+export function truncateEscaped(text: string, maxChars: number, maxBytes: number): string {
   const encoder = new TextEncoder();
-  if (encoder.encode(text).length <= maxBytes && Array.from(text).length <= maxChars) return text;
-  // Leave room for the ellipsis (3 bytes).
-  let chars = 0;
-  let bytes = 0;
-  for (const char of text) {
-    bytes += encoder.encode(char).length;
-    if (bytes > maxBytes - 3 || chars >= maxChars - 1) break;
-    chars += 1;
+  const escaped = (value: string) => escapeHtml(value);
+  const fits = (value: string) => encoder.encode(escaped(value)).length <= maxBytes;
+  const length = Array.from(text).length;
+  if (length <= maxChars && fits(text)) return escaped(text);
+  // The longest cut that fits. A longer cut never takes fewer bytes, so
+  // the search can halve.
+  let low = 1;
+  let high = Math.min(length, maxChars);
+  let best = '';
+  while (low <= high) {
+    const middle = (low + high) >> 1;
+    const candidate = truncate(text, middle);
+    if (fits(candidate)) {
+      best = candidate;
+      low = middle + 1;
+    } else {
+      high = middle - 1;
+    }
   }
-  return truncate(text, chars + 1);
+  return escaped(best);
 }
 
 export const EXCERPT_LENGTH = 200;

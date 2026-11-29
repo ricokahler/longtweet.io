@@ -180,6 +180,7 @@ export const ptBR: Catalog = {
   'posts.deleteAccountConfirm': 'Excluir conta',
   'posts.deleting': 'Excluindo…',
   'posts.deletingAccount': 'Excluindo sua conta. Isso pode levar até um minuto…',
+  'posts.deleteContinues': 'A conta que você escolheu excluir continua sendo excluída.',
   'posts.accountDeleted': 'Conta excluída',
 
   'deleted.title': 'Sua publicação foi excluída',
@@ -298,5 +299,6 @@ export const ptBR: Catalog = {
   'errors.internal': 'Algo deu errado do nosso lado. Tente de novo daqui a pouco.',
   'errors.account_deleting': 'Esta conta está sendo excluída. Tente de novo daqui a pouco.',
   'errors.forbidden': 'Esta requisição não é permitida.',
+  'errors.account_switched': 'Outra conta entrou, então esta aba parou.',
   'errors.network': 'Não conseguimos falar com o servidor. Confira sua conexão e tente de novo.',
 };

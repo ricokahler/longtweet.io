@@ -126,6 +126,124 @@ test('a loaded list is never shown under another account, not even for a moment'
   await context.close();
 });
 
+/** The session this page's tab holds right now, from its storage. */
+async function storedToken(page: Page): Promise<string | null> {
+  return page.evaluate(() => {
+    const raw = localStorage.getItem('longtweet.session');
+    return raw ? ((JSON.parse(raw) as { token?: string }).token ?? null) : null;
+  });
+}
+
+test('account deletion stops when another account signs in between retries', async ({
+  browser,
+  request,
+}) => {
+  const first = await createAccount(request);
+  const second = await createAccount(request);
+  const context = await browser.newContext();
+  const page = await context.newPage();
+  await signedIn(page, first);
+  await page.goto('/posts');
+  await expect(page.getByText(`Signed in as ${first.user.handle}.`)).toBeVisible();
+
+  // The other tab is open already, so switching accounts is one storage write.
+  const other = await context.newPage();
+  await other.goto('/');
+
+  // Every DELETE /api/me, with the token it carried. The server deletes the
+  // first account at once; the page is told "more to do, ask again in five
+  // seconds", as a deletion done in slices would answer.
+  const deletes: string[] = [];
+  await page.route('**/api/me', async (route) => {
+    if (route.request().method() !== 'DELETE') return route.continue();
+    deletes.push(route.request().headers().authorization ?? '');
+    await route.fetch();
+    await route.fulfill({ status: 202, json: { retryAfterSeconds: 5 } });
+  });
+  await page.getByRole('button', { name: 'Delete my account' }).click();
+  await page
+    .getByRole('dialog', { name: 'Delete your account?' })
+    .getByRole('button', { name: 'Delete account' })
+    .click();
+  await expect.poll(() => deletes.length).toBe(1);
+
+  // Before the retry is due, the other tab signs in to the second account.
+  await signIn(other, second);
+  await expect(page.getByText(`Signed in as ${second.user.handle}.`)).toBeVisible();
+
+  // The page says it stopped, and no retry went out, least of all with the
+  // second account's token.
+  await expect(page.getByRole('status').getByText('Another account signed in')).toContainText(
+    'The account you chose to delete is still being deleted.',
+  );
+  // It stopped at once, not when the retry was due. Wait past that time too.
+  await page.waitForTimeout(6000);
+  expect(deletes).toEqual([`Bearer ${first.token}`]);
+
+  // The second account is untouched and still signed in.
+  expect(await storedToken(page)).toBe(second.token);
+  const me = await request.get('/api/me', {
+    headers: { Authorization: `Bearer ${second.token}` },
+  });
+  expect(me.status()).toBe(200);
+  // The first account is gone.
+  const firstMe = await request.get('/api/me', {
+    headers: { Authorization: `Bearer ${first.token}` },
+  });
+  expect(firstMe.status()).toBe(401);
+  await context.close();
+});
+
+test('a late end of the first account’s deletion never signs out the second', async ({
+  browser,
+  request,
+}) => {
+  const first = await createAccount(request);
+  const second = await createAccount(request);
+  const context = await browser.newContext();
+  const page = await context.newPage();
+  await signedIn(page, first);
+  await page.goto('/posts');
+  await expect(page.getByText(`Signed in as ${first.user.handle}.`)).toBeVisible();
+
+  // The deletion request is held until the second account has signed in.
+  const gate: { release?: () => void } = {};
+  const held = new Promise<void>((resolve) => {
+    gate.release = resolve;
+  });
+  const deletes: string[] = [];
+  await page.route('**/api/me', async (route) => {
+    if (route.request().method() !== 'DELETE') return route.continue();
+    deletes.push(route.request().headers().authorization ?? '');
+    await held;
+    await route.continue();
+  });
+  await page.getByRole('button', { name: 'Delete my account' }).click();
+  await page
+    .getByRole('dialog', { name: 'Delete your account?' })
+    .getByRole('button', { name: 'Delete account' })
+    .click();
+  await expect.poll(() => deletes.length).toBe(1);
+
+  const other = await context.newPage();
+  await signedIn(other, second);
+  await expect(page.getByText(`Signed in as ${second.user.handle}.`)).toBeVisible();
+
+  // Now the first account's deletion finishes.
+  gate.release?.();
+  await expect(page.getByRole('status').getByText('Account deleted')).toBeVisible();
+  // The second account stays signed in, on this page, in this tab.
+  expect(await storedToken(page)).toBe(second.token);
+  await expect(page).toHaveURL(/\/posts$/);
+  await expect(page.getByText(`Signed in as ${second.user.handle}.`)).toBeVisible();
+  expect(deletes).toEqual([`Bearer ${first.token}`]);
+  const me = await request.get('/api/me', {
+    headers: { Authorization: `Bearer ${second.token}` },
+  });
+  expect(me.status()).toBe(200);
+  await context.close();
+});
+
 test('the author controls leave the page when the author signs out in another tab', async ({
   browser,
   request,

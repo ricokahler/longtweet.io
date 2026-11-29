@@ -353,31 +353,28 @@ footer   share links, one sentence, About and Privacy
 
 One request, with the CSS inlined. No web fonts, no images of ours, no script that readers need.
 
-**The contract.** The tests in `src/shared/render/render.test.ts` render whole pages and hold them to these two rules.
+**The contract.** The tests in `src/shared/render/budget.test.ts` render whole pages and hold them to these two rules.
 
-1. **Fixed overhead is at most 4,096 bytes.** Fixed overhead is what Long Tweet adds to a post: the bytes of the whole page, minus the bytes of the article's HTML, minus the bytes of the title for each place the whole title has to appear. The whole title appears twice, in the `<title>` and in the `h1`. Everything else is overhead: the stylesheet, the markup, the metadata, the description (capped at 160 bytes) and the preview title (`og:title`, capped at 70 characters and 120 bytes). The limit holds for a plain post in every supported language and at every title length. A post whose formatting needs the conditional styles (see below) may reach 5,120 bytes.
-2. **An English post of 2,000 characters with a title of up to 100 characters is at most 10,240 bytes in all.**
+1. **Fixed overhead is at most 4,096 bytes.** Fixed overhead is what Long Tweet adds to a post: the bytes of the whole page, minus the bytes of the article's HTML, minus the bytes of the title as written in the page (escaped) for each place the whole title has to appear. The whole title appears twice, in the `<title>` and in the `h1`. Everything else is overhead: the stylesheet, the markup, the metadata, the description and the preview title (`og:title`). Those two are capped on the bytes actually written, after HTML escaping: 160 bytes for the description, 70 characters and 120 bytes for the preview title. The limit holds for a post that needs none of the conditional styles (see below), in every language the compose page offers, at every title length, whatever characters the title and text use (quotes, ampersands and angle brackets grow when escaped). A post whose formatting needs the conditional styles may reach 5,120 bytes.
+2. **2,000 characters of plain English prose, with a title of up to 100 characters, make a page of at most 10,240 bytes.** Plain prose means sentences with no Markdown.
 
-There is no cap on the whole page for every language and every title, because it could not hold. A title of 500 Japanese characters is 1,500 bytes on its own, and the page needs it in both the `<title>` and the `h1`. The budget is about what Long Tweet adds, not about what the author wrote.
+Markdown that expands when it is rendered (links, emphasis) adds bytes to the article, and rule 1 already leaves the article out. So a post full of links is held to rule 1, not rule 2. There is no cap on the whole page for every language and every title, because it could not hold: a title of 500 Japanese characters is 1,500 bytes on its own, and the page needs it in both the `<title>` and the `h1`. The budget is about what Long Tweet adds, not about what the author wrote.
 
-Measured on 2,000-character posts of plain paragraphs, in bytes, by the length of the title in characters:
+Measured in bytes, on 2,000-character posts in all 39 languages of the compose page, with titles of 0, 65, 91, 200 and 500 characters:
 
-| Fixed overhead | No title | 65 | 91 | 200 | 500 |
-| --- | --- | --- | --- | --- | --- |
-| English | 3,637 | 3,671 | 3,672 | 3,672 | 3,672 |
-| Español | 3,684 | 3,706 | 3,710 | 3,710 | 3,710 |
-| Français | 3,680 | 3,700 | 3,701 | 3,701 | 3,701 |
-| Português | 3,695 | 3,717 | 3,723 | 3,723 | 3,723 |
-| Japanese | 3,672 | 3,761 | 3,761 | 3,761 | 3,761 |
-| Arabic | 3,699 | 3,783 | 3,783 | 3,783 | 3,783 |
+| Fixed overhead | Lowest | Highest |
+| --- | --- | --- |
+| Plain paragraphs | 3,638 | 3,796 (Hebrew) |
+| Quotes, ampersands and angle brackets, in the title and the text | 3,629 | 3,784 |
+| Nothing but quotes | 3,638 | 3,795 |
+| Links and emphasis on every line | 3,636 | 3,794 |
+| Every kind of formatting (with all the conditional styles) | 4,619 | 4,777 |
 
-| Whole page | No title | 65 | 91 | 200 | 500 |
-| --- | --- | --- | --- | --- | --- |
-| English | 6,269 | 6,433 | 6,486 | 6,704 | 7,304 |
-| Japanese (three bytes a character) | 9,730 | 10,209 | 10,365 | 11,019 | 12,819 |
-| Arabic (two bytes a character) | 7,572 | 7,898 | 7,990 | 8,390 | 9,482 |
+The overhead stops growing once a title is longer than the preview title's cap. It is highest in right-to-left languages, whose fixed words carry their own language and direction.
 
-An English post with a 100-character title is 6,504 bytes. A 2,000-character English post that uses every kind of formatting has 4,625 bytes of fixed overhead and is 8,742 bytes in all. With a Japanese or Arabic title of any length, its fixed overhead stays under 4,800 bytes.
+| 2,000 characters of plain English prose | No title | 65 | 91 | 100 |
+| --- | --- | --- | --- | --- |
+| Whole page | 5,719 | 5,883 | 5,936 | 5,954 |
 
 The static mockups in this folder are smaller, because they carry no security, robots or preview tags. `node design/tools/build.mjs` measures them:
 

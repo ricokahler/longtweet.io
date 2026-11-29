@@ -182,6 +182,7 @@ export const es: Catalog = {
   'posts.deleteAccountConfirm': 'Eliminar cuenta',
   'posts.deleting': 'Eliminando…',
   'posts.deletingAccount': 'Eliminando tu cuenta. Puede tardar hasta un minuto…',
+  'posts.deleteContinues': 'La cuenta que elegiste eliminar se sigue eliminando.',
   'posts.accountDeleted': 'Cuenta eliminada',
 
   'deleted.title': 'Tu publicación está eliminada',
@@ -300,5 +301,6 @@ export const es: Catalog = {
   'errors.internal': 'Algo falló por nuestra parte. Inténtalo de nuevo en un momento.',
   'errors.account_deleting': 'Esta cuenta se está eliminando. Inténtalo de nuevo en un momento.',
   'errors.forbidden': 'Esta petición no está permitida.',
+  'errors.account_switched': 'Se inició sesión con otra cuenta, así que esta pestaña se detuvo.',
   'errors.network': 'No pudimos conectar con el servidor. Revisa tu conexión e inténtalo de nuevo.',
 };

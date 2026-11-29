@@ -184,6 +184,8 @@ export const fr: Catalog = {
   'posts.deleteAccountConfirm': 'Supprimer le compte',
   'posts.deleting': 'Suppression…',
   'posts.deletingAccount': 'Suppression de votre compte. Cela peut prendre jusqu’à une minute…',
+  'posts.deleteContinues':
+    'Le compte que vous avez choisi de supprimer est toujours en cours de suppression.',
   'posts.accountDeleted': 'Compte supprimé',
 
   'deleted.title': 'Votre publication est supprimée',
@@ -305,5 +307,6 @@ export const fr: Catalog = {
   'errors.internal': 'Un problème est survenu de notre côté. Réessayez dans un instant.',
   'errors.account_deleting': 'Ce compte est en cours de suppression. Réessayez dans un instant.',
   'errors.forbidden': "Cette requête n'est pas autorisée.",
+  'errors.account_switched': 'Un autre compte s’est connecté, cet onglet s’est donc arrêté.',
   'errors.network': 'Impossible de joindre le serveur. Vérifiez votre connexion et réessayez.',
 };

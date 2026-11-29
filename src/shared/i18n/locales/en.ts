@@ -183,6 +183,7 @@ export const en = {
   'posts.deleteAccountConfirm': 'Delete account',
   'posts.deleting': 'Deleting…',
   'posts.deletingAccount': 'Deleting your account. This can take up to a minute…',
+  'posts.deleteContinues': 'The account you chose to delete is still being deleted.',
   'posts.accountDeleted': 'Account deleted',
 
   // After deleting a post
@@ -309,5 +310,6 @@ export const en = {
   'errors.internal': 'Something went wrong on our side. Try again in a moment.',
   'errors.account_deleting': 'This account is being deleted. Try again in a moment.',
   'errors.forbidden': 'This request is not allowed.',
+  'errors.account_switched': 'Another account signed in, so this tab stopped.',
   'errors.network': 'We could not reach the server. Check your connection and try again.',
 } satisfies Record<string, Message>;

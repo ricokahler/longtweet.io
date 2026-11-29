@@ -5,7 +5,7 @@ import { autonym } from '../../shared/languages';
 import { textDirection, truncate } from '../../shared/render/text';
 import type { PostSummary } from '../../shared/types';
 import { ConfirmDialog } from '../components/dialog';
-import { api, ApiError, isAbortError } from '../lib/api';
+import { api, ApiError, isAbortError, type PinnedSession } from '../lib/api';
 import { useApp } from '../lib/context';
 import { useDocumentTitle, useRequireSession } from '../lib/hooks';
 import { readDraft, remove, STORAGE_KEYS, type Draft } from '../lib/storage';
@@ -104,13 +104,29 @@ function MyPosts() {
     }
   }, [deleteId, posts, route]);
 
+  /**
+   * The session an action is confirmed with. This page belongs to one account
+   * (see Posts), so it is that account's; the action keeps it even if the
+   * tab moves on to another account before it finishes.
+   */
+  const pin = (): PinnedSession | null =>
+    session ? { token: session.token, userId: session.user.id } : null;
+  const isSwitch = (caught: unknown) =>
+    caught instanceof ApiError && caught.code === 'account_switched';
+
   const deletePost = async (id: string) => {
+    const pinned = pin();
+    if (!pinned) return;
     setDeletingPost(true);
     setPostDeleteError(null);
     try {
-      await api.deletePost(id);
+      await api.deletePost(id, pinned);
       route('/posts?deleted');
     } catch (caught) {
+      if (isSwitch(caught)) {
+        showToast(t('errors.account_switched'));
+        return;
+      }
       setPostDeleteError(errorKey(caught));
       setDeletingPost(false);
       // Show the failure in the dialog, even if the browser closed it meanwhile.
@@ -119,7 +135,8 @@ function MyPosts() {
   };
 
   const download = async () => {
-    if (downloading) return;
+    const pinned = pin();
+    if (downloading || !pinned) return;
     setDownloading(true);
     setAccountError(null);
     try {
@@ -127,7 +144,7 @@ function MyPosts() {
       // attachment, so the browser saves it without leaving the page.
       let after: string | null = null;
       do {
-        const part = await api.exportPart(locale, after);
+        const part = await api.exportPart(locale, after, pinned);
         if (part.url !== null) {
           const anchor = document.createElement('a');
           anchor.href = part.url;
@@ -144,6 +161,10 @@ function MyPosts() {
         }
       } while (after !== null);
     } catch (caught) {
+      if (isSwitch(caught)) {
+        showToast(t('errors.account_switched'));
+        return;
+      }
       setAccountError(errorKey(caught));
     } finally {
       setDownloading(false);
@@ -152,26 +173,39 @@ function MyPosts() {
   };
 
   const signOut = async () => {
+    const pinned = pin();
+    if (!pinned) return;
     try {
-      await api.signOut();
+      await api.signOut(pinned.token);
     } catch {
       // The session is dropped on this device either way.
     }
-    clearSession();
-    showToast(t('posts.signedOut'));
-    route('/');
+    // Only this session: if another account signed in meanwhile, it stays.
+    if (clearSession(pinned.token)) {
+      showToast(t('posts.signedOut'));
+      route('/');
+    }
   };
 
   const deleteAccount = async () => {
+    const pinned = pin();
+    if (!pinned) return;
     setDeletingAccount(true);
     setDeleteError(null);
     try {
       // The server can ask to wait while a publish settles; say so.
-      await api.deleteAccount(() => setDeletePending(true));
-      clearSession();
+      await api.deleteAccount(pinned, () => setDeletePending(true));
       showToast(t('posts.accountDeleted'));
-      route('/');
+      // A late answer never signs out an account that signed in meanwhile:
+      // only the deleted account's session is cleared, and only then home.
+      if (clearSession(pinned.token)) route('/');
     } catch (caught) {
+      if (isSwitch(caught)) {
+        // Another account signed in between two requests. Nothing is sent
+        // for it; the server finishes the deletion it has recorded.
+        showToast(`${t('errors.account_switched')} ${t('posts.deleteContinues')}`);
+        return;
+      }
       setDeleteError(errorKey(caught));
       setDeletingAccount(false);
       setDeletePending(false);
