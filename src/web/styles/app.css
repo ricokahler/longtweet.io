@@ -88,6 +88,11 @@
   transform: none;
 }
 
+/* A link turns rubric on hover; on the ink fill that would be unreadable. */
+.skip-link:hover {
+  color: var(--on-ink);
+}
+
 /* ---- Links ------------------------------------------------------------- */
 
 /* Longhand properties on purpose: older Safari drops the shorthand. */

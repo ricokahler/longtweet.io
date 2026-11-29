@@ -8,8 +8,16 @@ import {
 import type { PostContent, PostRecord } from '../types';
 import { renderMarkdown } from './markdown';
 import { sanitizeBodyHtml } from './sanitize';
-import { POST_CSS } from './post-css';
-import { escapeHtml, textDirection } from './text';
+import { postCss } from './post-css';
+import { escapeHtml, textDirection, truncateBytes } from './text';
+
+/**
+ * The description for link previews: they show about two lines, and search
+ * engines cut at about 160 characters. Bytes are capped too, so a post in
+ * Japanese or Arabic does not pay three times as much for the same preview.
+ */
+export const DESCRIPTION_CHARS = 160;
+export const DESCRIPTION_BYTES = 200;
 
 // Renders a post into one complete, self-contained HTML document (see
 // design/DESIGN.md, "Post page"). This runs once, when the post is published
@@ -30,26 +38,34 @@ export const AUTHOR_SCRIPT_PATH = '/author.js';
  * the tests fail if the two drift apart.
  */
 export const POST_SCRIPT =
-  'try{var s=JSON.parse(localStorage["longtweet.session"]);' +
-  's.user.id===document.querySelector("main").dataset.author&&Date.parse(s.expiresAt)>Date.now()&&' +
+  'try{JSON.parse(localStorage["longtweet.session"]).user.id==' +
+  'document.querySelector("main").dataset.author&&' +
   `import("${AUTHOR_SCRIPT_PATH}")}catch(e){}`;
 
-export const POST_SCRIPT_HASH = 'sha256-hDWmUt7YeHXyR0cRD0QPi6TTIiljnMJjbUyeZ+Mvmo4=';
+export const POST_SCRIPT_HASH = 'sha256-OrHomo5oIt9qHP4M8Y9S/ExnjzL19/aQcr2SfzT75ys=';
 
 /**
  * The page CSP, delivered in a meta tag because S3 cannot send per-object
  * headers. 'self' lets the author's browser load /author.js and call the API
- * to delete the post; nothing on the page itself can add a script.
+ * to delete the post; nothing on the page itself can add a script. Images:
+ * the site's own (post images) and data: (the favicon, inlined so a reader
+ * makes one request). The Markdown renderer and the sanitizer never emit a
+ * data: URL.
  */
 export const POST_CSP = [
   "default-src 'none'",
   "style-src 'unsafe-inline'",
   `script-src '${POST_SCRIPT_HASH}' 'self'`,
   "connect-src 'self'",
-  "img-src 'self'",
+  "img-src 'self' data:",
   "base-uri 'none'",
   "form-action 'none'",
-].join('; ');
+].join(';');
+
+/** The favicon, the red pilcrow, inlined so a cold load is one request. */
+export const FAVICON_DATA_URI =
+  "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E" +
+  "%3Cpath fill='%23b4271b' d='M13 4h13v3h-1v21h-3V7h-3v21h-3V18h-3a7 7 0 0 1 0-14z'/%3E%3C/svg%3E";
 
 export interface RenderPostPageInput {
   post: PostRecord;
@@ -140,34 +156,37 @@ export function renderPostPage({ post, content, siteUrl, siteName }: RenderPostP
   const sameLanguage = primaryLanguage(locale) === primaryLanguage(post.lang);
   const chromeLang = sameLanguage ? '' : ` lang="${locale}"${dir === 'rtl' ? ' dir="ltr"' : ''}`;
   const dateLang = sameLanguage ? '' : ` lang="${escapeHtml(post.lang)}"`;
-  const date = `<time datetime="${iso}"${dateLang}>${escapeHtml(formatPostDate(post.lang, locale, iso))}</time>`;
-  const share = encodeURIComponent(url);
+  const date = `<time datetime="${iso.slice(0, 10)}"${dateLang}>${escapeHtml(formatPostDate(post.lang, locale, iso))}</time>`;
+  // Only the post's link is shared. ":" and "/" may stay as they are in a query.
+  const share = encodeURIComponent(url).replace(/%3A/g, ':').replace(/%2F/g, '/');
   const meta = (attributes: string, value: string) =>
     `<meta ${attributes} content="${escapeHtml(value)}">`;
+  const body = renderPostBody(content);
 
   return [
-    `<!doctype html><html lang="${escapeHtml(post.lang)}" dir="${dir}"><meta charset="utf-8">`,
+    `<!doctype html><html lang="${escapeHtml(post.lang)}"${dir === 'rtl' ? ' dir="rtl"' : ''}><meta charset="utf-8">`,
     `<meta http-equiv="Content-Security-Policy" content="${POST_CSP}">`,
     '<meta name="viewport" content="width=device-width,initial-scale=1">',
+    // Referrer-Policy: no-referrer comes as a header with every response.
     '<meta name="robots" content="noindex, nofollow">',
-    '<meta name="referrer" content="no-referrer">',
     `<title>${escapeHtml(pageTitle)}</title>`,
-    // One tag serves both readers of the description.
-    meta('name="description" property="og:description"', post.excerpt),
-    meta('property="og:type"', 'article'),
-    meta('property="og:site_name"', siteName),
+    // Link previews need only a title, a description and the card type. One
+    // tag serves both readers of the description.
+    meta(
+      'name="description" property="og:description"',
+      truncateBytes(post.excerpt, DESCRIPTION_CHARS, DESCRIPTION_BYTES),
+    ),
     meta('property="og:title"', pageTitle),
-    meta('property="og:url"', url),
-    meta('property="article:published_time"', iso),
     meta('name="twitter:card"', 'summary'),
-    '<link rel="icon" href="/favicon.svg">',
-    `<style>${POST_CSS}</style>`,
+    `<link rel="icon" href="${FAVICON_DATA_URI}">`,
+    // Only the prose rules this post's formatting needs.
+    `<style>${postCss(body)}</style>`,
     `<header${chromeLang}><a class="w" href="/" aria-label="${escapeHtml(siteName)}"><b>¶</b> ${escapeHtml(siteName)}</a>`,
     `<a class="b" href="/compose">${escapeHtml(t('post.write'))}</a></header>`,
     `<main data-author="${escapeHtml(post.authorId)}">`,
     title ? `<h1>${escapeHtml(title)}</h1>` : '',
     `<p class="by"${chromeLang}>${bylineHtml(t, post, date)}</p>`,
-    `<article>${renderPostBody(content)}</article></main>`,
+    `<article>${body}</article></main>`,
     `<footer${chromeLang}><p class="s">`,
     `<a class="b" href="https://x.com/intent/post?url=${share}">${escapeHtml(t('post.shareX'))}</a>`,
     `<a class="b" href="https://bsky.app/intent/compose?text=${share}">${escapeHtml(t('post.shareBluesky'))}</a></p>`,

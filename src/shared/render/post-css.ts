@@ -3,14 +3,18 @@
 // so every byte here is paid by every reader. The template budget (all of a
 // post page that is not the post's own words) is tested in render.test.ts.
 //
-// - It carries its own small copy of the tokens it needs, with the same names
-//   and values as src/web/styles/tokens.css (a test keeps them in sync).
+// - It carries its own small copy of the color tokens it needs, with the same
+//   names and values as src/web/styles/tokens.css (a test keeps them in
+//   sync). The two short font stacks are written out where they are used:
+//   each is used once or twice, so a custom property would cost bytes.
 // - Selectors are bare element names on purpose. The page has a fixed, tiny
 //   structure (header, main > h1 + p.by + article, footer).
 // - The rules between "prose:start" and "prose:end" style the rendered
-//   Markdown. The compose preview uses the same rules, scoped under .prose
-//   (PROSE_CSS below, built into the app by vite.config.ts), so the preview
-//   is the post.
+//   Markdown. Each group says which formatting it is for ("uses: ..."), and
+//   a post page carries only the groups its own text uses (postCss below): a
+//   post of plain paragraphs does not pay for tables and code blocks. The
+//   compose preview uses all of them, scoped under .prose (scopedProseCss,
+//   built into the app by vite.config.ts), so the preview is the post.
 
 const SOURCE = `
 :root {
@@ -22,8 +26,6 @@ const SOURCE = `
   --rule: #ddd9cf;
   --line: #8a8578;
   --rubric: #b4271b;
-  --font-sans: system-ui, sans-serif;
-  --font-mono: ui-monospace, Menlo, Consolas, monospace;
 }
 
 @media (prefers-color-scheme: dark) {
@@ -101,7 +103,7 @@ header {
   padding: 0 1rem;
   border: 1px solid var(--line);
   border-radius: 4px;
-  font: 600 0.9375rem var(--font-sans);
+  font: 600 0.9375rem system-ui, sans-serif;
   text-decoration: none;
 }
 
@@ -122,7 +124,7 @@ h1 {
 .by,
 footer {
   color: var(--ink-2);
-  font: 0.9375rem/1.5 var(--font-sans);
+  font: 0.9375rem/1.5 system-ui, sans-serif;
 }
 
 .by {
@@ -130,10 +132,12 @@ footer {
 }
 
 /* prose:start */
+/* uses: heading hr */
 article > :first-child {
   margin-block-start: 0;
 }
 
+/* uses: always */
 p,
 ul,
 ol,
@@ -143,6 +147,7 @@ blockquote {
   margin: 0 0 1.25em;
 }
 
+/* uses: heading */
 h2,
 h3,
 h4,
@@ -161,6 +166,7 @@ h3 {
   font-size: 1.15em;
 }
 
+/* uses: list */
 ul,
 ol {
   padding-inline-start: 1.4em;
@@ -175,6 +181,7 @@ li > ol {
   margin: 0;
 }
 
+/* uses: quote */
 blockquote {
   margin-inline: 0;
   padding-inline-start: 1.1em;
@@ -185,11 +192,12 @@ blockquote > :last-child {
   margin-block-end: 0;
 }
 
+/* uses: code */
 code,
 pre {
   border-radius: 4px;
   background: var(--paper-tint);
-  font-family: var(--font-mono);
+  font-family: ui-monospace, Menlo, Consolas, monospace;
   font-size: 0.85em;
 }
 
@@ -208,6 +216,7 @@ pre code {
   font-size: 1em;
 }
 
+/* uses: image */
 img {
   display: block;
   max-inline-size: 100%;
@@ -216,6 +225,7 @@ img {
   border-radius: 4px;
 }
 
+/* uses: table */
 table {
   display: block;
   overflow: auto;
@@ -234,6 +244,7 @@ th {
   border-color: var(--ink);
 }
 
+/* uses: hr */
 /* A section break is a dinkus, three asterisks, like in a printed book. */
 hr {
   margin: 2em 0;
@@ -244,6 +255,8 @@ hr {
   word-spacing: 0.6em;
 }
 
+/* The second line hides the asterisks from screen readers; a browser that
+   does not know that syntax keeps the first. */
 hr::before {
   content: '* * *';
   content: '* * *' / '';
@@ -295,9 +308,50 @@ export function minifyCss(css: string): string {
     .trim();
 }
 
-export const POST_CSS = minifyCss(SOURCE);
+const [HEAD = '', REST = ''] = SOURCE.split('/* prose:start */');
+const [PROSE_SOURCE = '', TAIL = ''] = REST.split('/* prose:end */');
 
-const PROSE_SOURCE = SOURCE.split('/* prose:start */')[1]?.split('/* prose:end */')[0] ?? '';
+/** How to tell, from a post's HTML, that it uses a kind of formatting. */
+const USES: Record<string, RegExp> = {
+  always: /^/,
+  heading: /<h[2-6]\b/,
+  list: /<[ou]l\b/,
+  quote: /<blockquote\b/,
+  code: /<(?:code|pre)\b/,
+  image: /<img\b/,
+  table: /<table\b/,
+  hr: /<hr\b/,
+};
+
+/** The prose rules, in order, each with the kinds of formatting it serves. */
+const PROSE_GROUPS: { uses: string[]; css: string }[] = [];
+{
+  const parts = PROSE_SOURCE.split(/\/\* uses: ([a-z ]+) \*\//);
+  for (let i = 1; i < parts.length; i += 2) {
+    const uses = (parts[i] ?? '').split(' ');
+    for (const name of uses) if (!USES[name]) throw new Error(`post-css: unknown use "${name}"`);
+    PROSE_GROUPS.push({ uses, css: minifyCss(parts[i + 1] ?? '') });
+  }
+}
+
+const HEAD_CSS = minifyCss(HEAD);
+const TAIL_CSS = minifyCss(TAIL);
+const PROSE_CSS = PROSE_GROUPS.map((group) => group.css).join('');
+
+/** The whole stylesheet, with every prose rule. */
+export const POST_CSS = HEAD_CSS + PROSE_CSS + TAIL_CSS;
+
+/**
+ * The stylesheet for one page: everything but the prose rules for
+ * formatting that `bodyHtml` (rendered Markdown, or sanitized stored HTML)
+ * does not use. Text in that HTML is escaped, so "<table" can only be a tag.
+ */
+export function postCss(bodyHtml: string): string {
+  const prose = PROSE_GROUPS.filter((group) =>
+    group.uses.some((name) => USES[name]?.test(bodyHtml)),
+  );
+  return HEAD_CSS + prose.map((group) => group.css).join('') + TAIL_CSS;
+}
 
 /**
  * The prose rules of the post page, scoped under `scope`, for the compose
@@ -305,7 +359,7 @@ const PROSE_SOURCE = SOURCE.split('/* prose:start */')[1]?.split('/* prose:end *
  * body) becomes the scope itself.
  */
 export function scopedProseCss(scope: string): string {
-  return minifyCss(PROSE_SOURCE).replace(
+  return PROSE_CSS.replace(
     /([^{}]+)\{([^{}]*)\}/g,
     (_, selectors: string, body: string) =>
       `${selectors

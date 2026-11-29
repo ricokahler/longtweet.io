@@ -56,6 +56,25 @@ export function truncate(text: string, max: number): string {
   return `${base.trimEnd()}…`;
 }
 
+/**
+ * Shortens text to at most `maxChars` characters and `maxBytes` bytes of
+ * UTF-8, on a word boundary where there is one, adding "…". Text in scripts
+ * that take two or three bytes a character gets fewer characters.
+ */
+export function truncateBytes(text: string, maxChars: number, maxBytes: number): string {
+  const encoder = new TextEncoder();
+  if (encoder.encode(text).length <= maxBytes && Array.from(text).length <= maxChars) return text;
+  // Leave room for the ellipsis (3 bytes).
+  let chars = 0;
+  let bytes = 0;
+  for (const char of text) {
+    bytes += encoder.encode(char).length;
+    if (bytes > maxBytes - 3 || chars >= maxChars - 1) break;
+    chars += 1;
+  }
+  return truncate(text, chars + 1);
+}
+
 export const EXCERPT_LENGTH = 200;
 
 export function excerptFromHtml(html: string, max = EXCERPT_LENGTH): string {

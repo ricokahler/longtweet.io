@@ -1,0 +1,213 @@
+import { expect, test, type APIRequestContext, type Page } from '@playwright/test';
+import type { SessionResponse } from '../src/shared/types';
+import { E2E_BASE_URL } from './env';
+import { signIn } from './fixtures';
+
+// Sessions and accounts: what a page does when the account changes under it
+// (another tab signs out or in), the Delete link of older post pages, a
+// reader's single request, and sign in with X with X itself mocked.
+
+let counter = 0;
+
+async function createAccount(request: APIRequestContext): Promise<SessionResponse> {
+  counter += 1;
+  const response = await request.post('/api/auth/local/sign-up', {
+    data: { handle: `s_${Date.now().toString(36)}_${counter}`, password: 'e2e password 123' },
+  });
+  expect(response.status()).toBe(201);
+  return (await response.json()) as SessionResponse;
+}
+
+async function publishAs(
+  request: APIRequestContext,
+  session: SessionResponse,
+  title: string,
+): Promise<string> {
+  const response = await request.post('/api/posts', {
+    headers: { Authorization: `Bearer ${session.token}` },
+    data: { title, markdown: `Body of ${title}.`, lang: 'en', uiLocale: 'en' },
+  });
+  expect(response.status()).toBe(201);
+  return ((await response.json()) as { id: string }).id;
+}
+
+async function signedIn(page: Page, session: SessionResponse): Promise<void> {
+  await page.goto('/');
+  await signIn(page, session);
+}
+
+test('a late answer for the previous account never shows on My posts', async ({
+  browser,
+  request,
+}) => {
+  const first = await createAccount(request);
+  const second = await createAccount(request);
+  await publishAs(request, first, 'Post of the first account');
+  await publishAs(request, second, 'Post of the second account');
+
+  const context = await browser.newContext();
+  const page = await context.newPage();
+  await signedIn(page, first);
+  // Hold the first account's list until after the switch.
+  const gate: { release?: () => void } = {};
+  const held = new Promise<void>((resolve) => {
+    gate.release = resolve;
+  });
+  await page.route('**/api/posts', async (route) => {
+    if (route.request().headers().authorization === `Bearer ${first.token}`) {
+      await held;
+      // The page may have aborted it by now.
+      await route.continue().catch(() => undefined);
+    } else {
+      await route.continue();
+    }
+  });
+  await page.goto('/posts');
+  await expect(page.getByRole('heading', { name: 'My posts' })).toBeVisible();
+
+  // Another tab signs in to the second account.
+  const other = await context.newPage();
+  await signedIn(other, second);
+  await expect(page.locator('.postlist__title')).toHaveText(['Post of the second account']);
+
+  gate.release?.();
+  await page.waitForTimeout(500);
+  await expect(page.locator('.postlist__title')).toHaveText(['Post of the second account']);
+  await expect(page.getByText('Post of the first account')).toHaveCount(0);
+  await context.close();
+});
+
+test('the author controls leave the page when the author signs out in another tab', async ({
+  browser,
+  request,
+}) => {
+  const author = await createAccount(request);
+  const id = await publishAs(request, author, 'Mine');
+  const context = await browser.newContext();
+  const page = await context.newPage();
+  await signedIn(page, author);
+  await page.goto(`/${id}`);
+  const controls = page.getByRole('complementary', { name: 'This is your post' });
+  await expect(controls).toBeVisible();
+
+  const other = await context.newPage();
+  await other.goto('/');
+  await other.evaluate(() => localStorage.removeItem('longtweet.session'));
+  await expect(controls).toHaveCount(0);
+  await context.close();
+});
+
+test('Delete reads the session again, and never sends another account’s token', async ({
+  page,
+  request,
+}) => {
+  const author = await createAccount(request);
+  const someoneElse = await createAccount(request);
+  const id = await publishAs(request, author, 'Keep me');
+  await signedIn(page, author);
+  await page.goto(`/${id}`);
+  const controls = page.getByRole('complementary', { name: 'This is your post' });
+  await controls.getByRole('button', { name: 'Delete' }).click();
+  const dialog = page.getByRole('dialog', { name: 'Delete this post?' });
+  await expect(dialog).toBeVisible();
+
+  // The stored session changes to another account while the dialog is open.
+  await page.evaluate(
+    (value) => localStorage.setItem('longtweet.session', JSON.stringify(value)),
+    someoneElse,
+  );
+  const deletes: string[] = [];
+  page.on('request', (r) => {
+    if (r.method() === 'DELETE') deletes.push(r.url());
+  });
+  await dialog.getByRole('button', { name: 'Delete post' }).click();
+  await expect(dialog).toHaveCount(0);
+  await expect(controls).toHaveCount(0);
+  expect(deletes).toEqual([]);
+  expect((await request.get(`/${id}`)).status()).toBe(200);
+});
+
+test('the Delete link of older post pages, /posts?delete=<id>, asks and then deletes', async ({
+  page,
+  request,
+}) => {
+  const author = await createAccount(request);
+  const id = await publishAs(request, author, 'Old page');
+  await signedIn(page, author);
+
+  await page.goto(`/posts?delete=${id}`);
+  const dialog = page.getByRole('dialog', { name: 'Delete this post?' });
+  await expect(dialog.getByRole('button', { name: 'Keep the post' })).toBeFocused();
+  await dialog.getByRole('button', { name: 'Keep the post' }).click();
+  await expect(dialog).toBeHidden();
+  await expect(page).toHaveURL(/\/posts$/);
+  expect((await request.get(`/${id}`)).status()).toBe(200);
+
+  await page.goto(`/posts?delete=${id}`);
+  await dialog.getByRole('button', { name: 'Delete post' }).click();
+  await expect(page.getByRole('heading', { name: 'Your post is deleted' })).toBeVisible();
+  expect((await request.get(`/${id}`)).status()).toBe(404);
+
+  // A post that is gone, or not yours, says so instead.
+  await page.goto(`/posts?delete=${id}`);
+  await expect(page.getByRole('alert')).toContainText('That could not be found');
+});
+
+test('a reader’s cold load of a post page is exactly one request', async ({ browser, request }) => {
+  const author = await createAccount(request);
+  const id = await publishAs(request, author, 'One request');
+  const context = await browser.newContext();
+  const page = await context.newPage();
+  const requests: string[] = [];
+  page.on('request', (r) => {
+    if (!r.url().startsWith('data:')) requests.push(r.url());
+  });
+  await page.goto(`/${id}`, { waitUntil: 'networkidle' });
+  await expect(page.getByRole('heading', { level: 1 })).toHaveText('One request');
+  expect(requests).toEqual([`${E2E_BASE_URL}/${id}`]);
+  await context.close();
+});
+
+test('sign in with X: start, X, callback, signed in (X mocked)', async ({ page }) => {
+  // This server has no X keys. The browser sees X switched on, and the app's
+  // two X endpoints answer as if X had said yes.
+  await page.route('**/api/config', async (route) => {
+    const response = await route.fetch();
+    const config = (await response.json()) as { signIn: Record<string, boolean> };
+    await route.fulfill({ response, json: { ...config, signIn: { ...config.signIn, x: true } } });
+  });
+  await page.route('**/api/auth/x/start', (route) =>
+    route.fulfill({
+      json: {
+        state: 'state-123',
+        authorizeUrl: `${E2E_BASE_URL}/callback?oauth_token=tok&oauth_verifier=ver`,
+      },
+    }),
+  );
+  const user = { id: 'x-42', provider: 'x', handle: 'x_person', createdAt: '2026-11-29T00:00:00Z' };
+  let sent: unknown = null;
+  await page.route('**/api/auth/x/callback', async (route) => {
+    sent = route.request().postDataJSON();
+    await route.fulfill({
+      json: {
+        token: 'x'.repeat(43),
+        expiresAt: new Date(Date.now() + 86_400_000).toISOString(),
+        user,
+      },
+    });
+  });
+  await page.route('**/api/me', (route) => route.fulfill({ json: { user } }));
+
+  await page.goto('/sign-in');
+  await page.getByRole('button', { name: 'Continue with X' }).click();
+  await expect(page).toHaveURL(/\/compose$/);
+  expect(sent).toEqual({ state: 'state-123', oauthToken: 'tok', oauthVerifier: 'ver' });
+  // An X account shows as @handle.
+  await expect(page.getByRole('link', { name: 'My posts: @x_person' })).toBeVisible();
+
+  // Canceling on X comes back with ?denied and changes nothing.
+  await page.evaluate(() => localStorage.clear());
+  await page.goto('/callback?denied=tok');
+  await expect(page.getByRole('alert')).toContainText('You canceled on X, so nothing changed.');
+  await expect(page.getByRole('link', { name: 'Back to sign in' })).toBeVisible();
+});

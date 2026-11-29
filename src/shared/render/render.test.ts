@@ -4,18 +4,20 @@ import { describe, expect, it } from 'vitest';
 import type { PostContent, PostRecord } from '../types';
 import { renderMarkdown } from './markdown';
 import { NOT_FOUND_CSP, renderNotFoundPage } from './not-found-page';
-import { POST_CSS, scopedProseCss } from './post-css';
+import { POST_CSS, postCss, scopedProseCss } from './post-css';
 import {
   AUTHOR_SCRIPT_PATH,
+  FAVICON_DATA_URI,
   formatPostDate,
   POST_CSP,
   POST_SCRIPT,
   POST_SCRIPT_HASH,
   postChromeLocale,
+  renderPostBody,
   renderPostPage,
 } from './post-page';
 import { sanitizeBodyHtml } from './sanitize';
-import { excerptFromHtml, htmlToText, textDirection, truncate } from './text';
+import { excerptFromHtml, htmlToText, textDirection, truncate, truncateBytes } from './text';
 
 const basePost: PostRecord = {
   id: 'abc123XYZ',
@@ -146,13 +148,11 @@ describe('renderMarkdown', () => {
 describe('renderPostPage', () => {
   it('is a complete document in the post language, with the title, byline and date', () => {
     const html = page({ lang: 'es', title: 'Hola' }, { markdown: 'Texto.' });
-    expect(html.startsWith('<!doctype html><html lang="es" dir="ltr"><meta charset="utf-8">')).toBe(
-      true,
-    );
+    expect(html.startsWith('<!doctype html><html lang="es"><meta charset="utf-8">')).toBe(true);
     expect(html).toContain('<title>Hola</title>');
     expect(html).toContain('<h1>Hola</h1>');
     expect(html).toContain(
-      '<p class="by">Por rico · <time datetime="2026-11-29T16:49:00.000Z">29 de noviembre de 2026</time></p>',
+      '<p class="by">Por rico · <time datetime="2026-11-29">29 de noviembre de 2026</time></p>',
     );
     expect(html).toContain('<article><p>Texto.</p>\n</article>');
   });
@@ -163,7 +163,10 @@ describe('renderPostPage', () => {
       '<header><a class="w" href="/" aria-label="Long Tweet"><b>¶</b> Long Tweet</a><a class="b" href="/compose">Write</a></header>',
     );
     expect(html).toContain('<main data-author="l-author000000001"><h1>Hello world</h1>');
-    expect(html).toContain('<link rel="icon" href="/favicon.svg">');
+    // The favicon is inlined, so a reader's browser makes one request.
+    expect(html).toContain(`<link rel="icon" href="${FAVICON_DATA_URI}">`);
+    expect(FAVICON_DATA_URI.startsWith('data:image/svg+xml,')).toBe(true);
+    expect(html).not.toContain('/favicon.svg');
     expect(html).toContain(
       '<p>Published with Long Tweet. Free, with no ads, no cookies and no trackers.</p>',
     );
@@ -182,14 +185,14 @@ describe('renderPostPage', () => {
     expect(textDirection('pt-BR')).toBe('ltr');
   });
 
-  it('carries the strict CSP, noindex and no-referrer in meta tags', () => {
+  it('carries the strict CSP and noindex in meta tags', () => {
     const html = page();
     expect(html).toContain(`<meta http-equiv="Content-Security-Policy" content="${POST_CSP}">`);
     expect(POST_CSP).toBe(
-      `default-src 'none'; style-src 'unsafe-inline'; script-src '${POST_SCRIPT_HASH}' 'self'; connect-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'`,
+      `default-src 'none';style-src 'unsafe-inline';script-src '${POST_SCRIPT_HASH}' 'self';connect-src 'self';img-src 'self' data:;base-uri 'none';form-action 'none'`,
     );
     expect(html).toContain('<meta name="robots" content="noindex, nofollow">');
-    expect(html).toContain('<meta name="referrer" content="no-referrer">');
+    // Referrer-Policy comes as a response header (RESPONSE_SECURITY_HEADERS).
     // The CSP meta tag must come before anything it governs.
     expect(html.indexOf('Content-Security-Policy')).toBeLessThan(html.indexOf('<style>'));
   });
@@ -222,7 +225,8 @@ describe('renderPostPage', () => {
       const user = { id: 'l-author000000001' };
       expect(run({ token: 't', expiresAt: future, user })).toEqual([AUTHOR_SCRIPT_PATH]);
       expect(run({ token: 't', expiresAt: future, user: { id: 'someone-else' } })).toEqual([]);
-      expect(run({ token: 't', expiresAt: past, user })).toEqual([]);
+      // /author.js checks the expiry itself, and then shows nothing.
+      expect(run({ token: 't', expiresAt: past, user })).toEqual([AUTHOR_SCRIPT_PATH]);
       expect(run(undefined)).toEqual([]);
       expect(run('not an object')).toEqual([]);
     });
@@ -236,22 +240,31 @@ describe('renderPostPage', () => {
     expect(html).not.toMatch(/font-face|fonts\.googleapis/);
   });
 
-  it('has Open Graph and card tags', () => {
+  it('has the tags link previews need, and no more', () => {
     const html = page({ title: 'My title', excerpt: 'About things.' });
     expect(html).toContain('<meta property="og:title" content="My title">');
     expect(html).toContain(
       '<meta name="description" property="og:description" content="About things.">',
     );
-    expect(html).toContain(
-      '<meta property="og:url" content="https://longtweet.example/abc123XYZ">',
-    );
-    expect(html).toContain('<meta property="og:type" content="article">');
     expect(html).toContain('<meta name="twitter:card" content="summary">');
+    expect(html).not.toMatch(/og:url|og:type|og:site_name|article:published_time/);
+  });
+
+  it('keeps the description short: 160 characters, and 256 bytes in other scripts', () => {
+    const long = page({ excerpt: 'word '.repeat(60).trim() });
+    const english = /name="description" property="og:description" content="([^"]*)"/.exec(
+      long,
+    )?.[1];
+    expect(Array.from(english ?? '').length).toBeLessThanOrEqual(160);
+    expect(english?.endsWith('…')).toBe(true);
+    const japanese = page({ lang: 'ja', excerpt: '静的なページは小さくて速い。'.repeat(20) });
+    const ja = /name="description" property="og:description" content="([^"]*)"/.exec(japanese)?.[1];
+    expect(new TextEncoder().encode(ja ?? '').length).toBeLessThanOrEqual(256);
   });
 
   it('shares only the link: X and Bluesky build the card from the page', () => {
     const html = page({ title: 'Share me' });
-    const link = 'https%3A%2F%2Flongtweet.example%2FabcXYZ'.replace('abc', 'abc123');
+    const link = 'https://longtweet.example/abc123XYZ';
     expect(html).toContain(
       `<a class="b" href="https://x.com/intent/post?url=${link}">Share on X</a>`,
     );
@@ -264,9 +277,7 @@ describe('renderPostPage', () => {
     const french = page({ lang: 'fr', uiLocale: 'en' });
     expect(french).toContain('<a class="b" href="/compose">Écrire</a>');
     expect(french).toContain('Partager sur X');
-    expect(french).toContain(
-      'Par rico · <time datetime="2026-11-29T16:49:00.000Z">29 novembre 2026</time>',
-    );
+    expect(french).toContain('Par rico · <time datetime="2026-11-29">29 novembre 2026</time>');
     expect(french).not.toContain(' lang="en"');
 
     const brazil = page({ lang: 'pt-BR' });
@@ -275,7 +286,7 @@ describe('renderPostPage', () => {
     const german = page({ lang: 'de', uiLocale: 'fr' });
     expect(german).toContain('<footer lang="en">');
     expect(german).toContain(
-      '<p class="by" lang="en">By rico · <time datetime="2026-11-29T16:49:00.000Z" lang="de">29. November 2026</time></p>',
+      '<p class="by" lang="en">By rico · <time datetime="2026-11-29" lang="de">29. November 2026</time></p>',
     );
     // A language without date data never falls back to the host's locale.
     expect(formatPostDate('tlh', 'en', '2026-11-29T16:49:00.000Z')).toBe('November 29, 2026');
@@ -356,35 +367,119 @@ describe('renderPostPage', () => {
   });
 
   describe('the page budget (design/DESIGN.md, "The post page budget")', () => {
-    it('stays under 8 kB for a 2,000-character post, including inline CSS', () => {
-      const paragraph =
-        'Long Tweet renders each post once into a small static page. Readers get it from the CDN, with [a link](https://example.com/some/path) or two. ';
-      let markdown = '## A section\n\n';
-      while (markdown.length < 2000) markdown += `${paragraph}\n\n`;
-      markdown = markdown.slice(0, 2000);
+    /** About `length` characters of Markdown: `paragraph` repeated, cut to size. */
+    function fill(paragraph: string, length: number): string {
+      let markdown = '';
+      while (Array.from(markdown).length < length) markdown += `${paragraph}\n\n`;
+      return Array.from(markdown).slice(0, length).join('');
+    }
+    const bytes = (text: string) => new TextEncoder().encode(text).length;
+
+    const fixtures: { name: string; lang: string; title: string; markdown: string }[] = [
+      {
+        name: 'English',
+        lang: 'en',
+        title: 'A reasonably long title for a post about static pages and small budgets',
+        markdown: fill(
+          'Long Tweet renders each post once into a small static page. Readers get it from the CDN, with [a link](https://example.com/some/path) or two.',
+          2000,
+        ),
+      },
+      {
+        name: 'Japanese (three bytes a character)',
+        lang: 'ja',
+        title: '静的なページと小さな予算についての長めの投稿',
+        markdown: fill(
+          'ロングツイートは、それぞれの投稿を一度だけ小さな静的ページにします。読者はCDNから受け取ります。[リンク](https://example.com/some/path)もあります。',
+          2000,
+        ),
+      },
+      {
+        name: 'Arabic (right to left, two bytes a character)',
+        lang: 'ar',
+        title: 'منشور طويل عن الصفحات الثابتة والميزانيات الصغيرة',
+        markdown: fill(
+          'يحوّل لونغ تويت كل منشور مرة واحدة إلى صفحة ثابتة صغيرة. يحصل القراء عليها من شبكة التوزيع، مع [رابط](https://example.com/some/path) أو اثنين.',
+          2000,
+        ),
+      },
+      {
+        name: 'Markdown-heavy',
+        lang: 'en',
+        title: 'Every kind of formatting, in one post',
+        markdown: fill(
+          [
+            '# A heading',
+            '## A section with **bold**, _italic_ and `code`',
+            '> A quotation that runs on.\n> And on.',
+            '- one\n- two\n  - nested\n1. first\n2. second',
+            '```\nconst page = render(post);\nawait bucket.put(post.id, page);\n```',
+            '| a | b |\n|---|---|\n| 1 | 2 |',
+            '---',
+            '![Load test](/load-test-result.png) and [a link](https://example.com).',
+          ].join('\n\n'),
+          2000,
+        ),
+      },
+    ];
+
+    function render(fixture: (typeof fixtures)[number]) {
       const html = page(
         {
-          title: 'A reasonably long title for a post about static pages and small budgets',
-          excerpt: excerptFromHtml(renderMarkdown(markdown)),
+          title: fixture.title,
+          lang: fixture.lang,
+          excerpt: excerptFromHtml(renderMarkdown(fixture.markdown)),
           provider: 'x',
           authorHandle: 'rico_kahler',
           authorId: 'x-987520772',
         },
-        { markdown },
+        { markdown: fixture.markdown },
       );
-      const bytes = new TextEncoder().encode(html).length;
-      expect(markdown.length).toBe(2000);
-      expect(bytes).toBeLessThan(8 * 1024);
+      return { html, article: renderPostBody({ markdown: fixture.markdown }) };
+    }
+
+    /** Bytes of the prose rules a page carries for the formatting its post uses. */
+    const formattingCss = (article: string) => bytes(postCss(article)) - bytes(postCss(''));
+
+    // Overhead is everything on the page that is not the article's own bytes:
+    // the template, the stylesheet, the metadata, and the title and
+    // description. It must not grow with the bytes a language needs for a
+    // character, so a post of plain paragraphs has the same budget in any
+    // language.
+    it.each(fixtures.filter((fixture) => fixture.name !== 'Markdown-heavy'))(
+      'keeps the overhead at or under 4 kB: $name',
+      (fixture) => {
+        const { html, article } = render(fixture);
+        expect(Array.from(fixture.markdown)).toHaveLength(2000);
+        expect(html).toContain(article);
+        expect(formattingCss(article)).toBe(0);
+        expect(bytes(html) - bytes(article)).toBeLessThanOrEqual(4 * 1024);
+      },
+    );
+
+    // A page carries the styles for headings, lists, quotes, code, images,
+    // tables and section breaks only when its post uses them. All of them
+    // together are under 1 kB, and nothing else about the page grows.
+    it('adds at most 1 kB of styles for the formatting a post uses: Markdown-heavy', () => {
+      const heavy = fixtures.find((fixture) => fixture.name === 'Markdown-heavy');
+      if (!heavy) throw new Error('missing fixture');
+      const { html, article } = render(heavy);
+      expect(Array.from(heavy.markdown)).toHaveLength(2000);
+      for (const tag of ['<h2', '<ul', '<ol', '<blockquote', '<pre', '<code', '<img', '<table']) {
+        expect(article, tag).toContain(tag);
+      }
+      expect(article).toContain('<hr');
+      // Every prose rule is in use, and that is the most a page can carry.
+      expect(postCss(article)).toBe(POST_CSS);
+      expect(formattingCss(article)).toBeLessThanOrEqual(1024);
+      expect(bytes(html) - bytes(article) - formattingCss(article)).toBeLessThanOrEqual(4 * 1024);
+      expect(bytes(html)).toBeLessThan(10 * 1024);
     });
 
-    // The design's 4,096-byte template budget did not count the CSP, noindex,
-    // referrer and Open Graph tags a real post carries (about 700 bytes).
-    it('keeps the template (everything but the post itself) under 4,800 bytes', () => {
-      const html = page(
-        { title: '', excerpt: '', provider: 'x', authorId: 'x-987520772' },
-        { markdown: '' },
-      );
-      expect(new TextEncoder().encode(html).length).toBeLessThan(4800);
+    it('keeps a 2,000-character English post under 8 kB in all', () => {
+      const english = fixtures[0];
+      if (!english) throw new Error('missing fixture');
+      expect(bytes(render(english).html)).toBeLessThan(8 * 1024);
     });
   });
 });
@@ -392,9 +487,52 @@ describe('renderPostPage', () => {
 describe('POST_CSS', () => {
   it('is the design stylesheet, minified, with nothing that loads a file', () => {
     expect(POST_CSS).toContain('--rubric:#b4271b');
+    // The plain asterisks first, for browsers without the alt-text syntax.
     expect(POST_CSS).toContain("hr::before{content:'* * *';content:'* * *' / ''}");
     expect(POST_CSS).not.toMatch(/url\(|@import|@font-face/);
     expect(POST_CSS.length).toBeLessThan(3000);
+  });
+
+  it('gives a page only the prose rules its post uses, in the same order', () => {
+    const plain = postCss('<p>Words and <a href="https://example.com">a link</a>.</p>');
+    expect(plain).toContain('p,ul,ol,pre,table,blockquote{margin:0 0 1.25em}');
+    expect(plain).not.toMatch(/(^|})(h2|ul,ol|li|blockquote|code|pre|img|table|th|hr)[,{:]/);
+    expect(plain).toContain('@media print{header,footer{display:none}}');
+
+    const cases: [string, string][] = [
+      ['<h2>a</h2>', 'h2{font-size:1.4em}'],
+      ['<h6>a</h6>', 'article>:first-child{margin-block-start:0}'],
+      ['<ol><li>a</li></ol>', 'li{margin-block:.35em}'],
+      ['<blockquote><p>a</p></blockquote>', 'blockquote>:last-child{margin-block-end:0}'],
+      ['<p><code>a</code></p>', 'code{padding:.1em .3em}'],
+      ['<pre><code>a</code></pre>', 'pre code{padding:0;font-size:1em}'],
+      ['<p><img src="/a.png" alt=""></p>', 'img{display:block;'],
+      ['<table><tr><td>a</td></tr></table>', 'th{border-color:var(--ink)}'],
+      ['<hr>', "hr::before{content:'* * *';"],
+    ];
+    for (const [html, rule] of cases) {
+      expect(plain, rule).not.toContain(rule);
+      const css = postCss(html);
+      expect(css, html).toContain(rule);
+      // A subset of the whole stylesheet: the same rules in the same order.
+      let from = 0;
+      for (const piece of css.split('}')) {
+        const at = POST_CSS.indexOf(piece, from);
+        expect(at, piece).toBeGreaterThanOrEqual(0);
+        from = at + piece.length;
+      }
+    }
+    // Text is escaped, so words that look like tags add nothing.
+    expect(postCss('<p>&lt;table&gt; and &lt;hr&gt;</p>')).toBe(plain);
+  });
+
+  it('is used by the page renderer', () => {
+    const plain = page({}, { markdown: 'Just words.' });
+    expect(plain).not.toContain('border-collapse');
+    expect(plain).toContain(`<style>${postCss('<p>Just words.</p>')}</style>`);
+    const rich = page({}, { markdown: '| a | b |\n|---|---|\n| 1 | 2 |\n\n---' });
+    expect(rich).toContain('border-collapse');
+    expect(rich).toContain("hr::before{content:'* * *';content:'* * *' / ''}");
   });
 
   it('gives the compose preview the same prose rules, scoped', () => {
@@ -411,6 +549,14 @@ describe('POST_CSS', () => {
 describe('text helpers', () => {
   it('turns HTML into plain text', () => {
     expect(htmlToText('<h1>Hi &amp; bye</h1><p>One<br>two</p>')).toBe('Hi & bye One two');
+  });
+
+  it('truncates by bytes as well as characters', () => {
+    expect(truncateBytes('short', 160, 256)).toBe('short');
+    const japanese = truncateBytes('静的なページは小さくて速い。'.repeat(20), 160, 256);
+    expect(new TextEncoder().encode(japanese).length).toBeLessThanOrEqual(256);
+    expect(japanese.endsWith('…')).toBe(true);
+    expect(Array.from(truncateBytes('word '.repeat(60), 160, 256)).length).toBeLessThanOrEqual(160);
   });
 
   it('truncates on a word boundary', () => {

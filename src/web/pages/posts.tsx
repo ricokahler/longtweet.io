@@ -1,18 +1,20 @@
-import { useCallback, useEffect, useState } from 'preact/hooks';
+import { useCallback, useEffect, useRef, useState } from 'preact/hooks';
 import { useLocation } from 'preact-iso';
 import { formatDate, type Locale, type MessageKey } from '../../shared/i18n';
 import { autonym } from '../../shared/languages';
 import { textDirection, truncate } from '../../shared/render/text';
 import type { PostSummary } from '../../shared/types';
 import { ConfirmDialog } from '../components/dialog';
-import { api, ApiError } from '../lib/api';
+import { api, ApiError, isAbortError } from '../lib/api';
 import { useApp } from '../lib/context';
 import { useDocumentTitle, useRequireSession } from '../lib/hooks';
 import { readDraft, remove, STORAGE_KEYS, type Draft } from '../lib/storage';
 
 // "My posts" (design/DESIGN.md, "My posts"): the only list of posts
 // anywhere, and only its author sees it. No counts. After a post is deleted
-// from its page, the author lands on /posts?deleted.
+// from its page, the author lands on /posts?deleted. /posts?delete=<id>, the
+// Delete link of pages rendered before the author controls moved to
+// /author.js, opens the same delete confirmation here.
 
 export function Posts() {
   const { query } = useLocation();
@@ -40,7 +42,8 @@ function shortLink(url: string): string {
 function MyPosts() {
   const signedIn = useRequireSession();
   const { t, locale, session, clearSession, showToast } = useApp();
-  const { route } = useLocation();
+  const { route, query } = useLocation();
+  const deleteId = query.delete;
   const [posts, setPosts] = useState<PostSummary[] | null>(null);
   const [loadError, setLoadError] = useState<MessageKey | null>(null);
   const [draft, setDraft] = useState<Draft | null>(() => readDraft());
@@ -51,25 +54,67 @@ function MyPosts() {
   const [deletingAccount, setDeletingAccount] = useState(false);
   const [deleteError, setDeleteError] = useState<MessageKey | null>(null);
   const [deletePending, setDeletePending] = useState(false);
+  const [postToDelete, setPostToDelete] = useState<string | null>(null);
+  const [deletingPost, setDeletingPost] = useState(false);
+  const [postDeleteError, setPostDeleteError] = useState<MessageKey | null>(null);
+  const [missingPost, setMissingPost] = useState(false);
   useDocumentTitle(t('posts.title'));
 
+  // Each list request belongs to the account that made it. A newer request,
+  // or a switch to another account (signing in elsewhere in another tab),
+  // aborts it, and a late answer for an old account is never shown.
+  const request = useRef<AbortController | null>(null);
   const load = useCallback(async () => {
+    request.current?.abort();
+    const controller = new AbortController();
+    request.current = controller;
     setLoadError(null);
     try {
-      setPosts((await api.listPosts()).posts);
+      const { posts: loaded } = await api.listPosts(controller.signal);
+      if (request.current === controller) setPosts(loaded);
     } catch (caught) {
+      if (request.current !== controller || isAbortError(caught)) return;
       setLoadError(errorKey(caught));
     }
   }, []);
 
-  // Load once per account. If another tab switches accounts, start over, and
-  // never leave the delete dialog open for an account it was not opened for.
+  // Load once per account. If the account changes, start over, and never
+  // leave a delete dialog open for an account it was not opened for.
   const userId = session?.user.id;
   useEffect(() => {
     setConfirmDelete(false);
+    setPostToDelete(null);
     setPosts(null);
+    setLoadError(null);
     if (userId) void load();
+    return () => request.current?.abort();
   }, [userId, load]);
+
+  // /posts?delete=<id>: once the list is here, ask about that post.
+  useEffect(() => {
+    if (!deleteId || posts === null) return;
+    route('/posts', true);
+    if (posts.some((post) => post.id === deleteId)) {
+      setPostDeleteError(null);
+      setPostToDelete(deleteId);
+    } else {
+      setMissingPost(true);
+    }
+  }, [deleteId, posts, route]);
+
+  const deletePost = async (id: string) => {
+    setDeletingPost(true);
+    setPostDeleteError(null);
+    try {
+      await api.deletePost(id);
+      route('/posts?deleted');
+    } catch (caught) {
+      setPostDeleteError(errorKey(caught));
+      setDeletingPost(false);
+      // Show the failure in the dialog, even if the browser closed it meanwhile.
+      setPostToDelete(id);
+    }
+  };
 
   const download = async () => {
     if (downloading) return;
@@ -179,6 +224,12 @@ function MyPosts() {
         </section>
       )}
 
+      {missingPost && (
+        <div class="panel panel--error posts__panel" role="alert">
+          <p class="panel__text">{t('errors.not_found')}</p>
+        </div>
+      )}
+
       {loadError ? (
         <div class="panel panel--error posts__panel" role="alert">
           <h2 class="panel__title">{t('posts.loadFailedTitle')}</h2>
@@ -275,6 +326,22 @@ function MyPosts() {
         status={deletePending ? t('posts.deletingAccount') : null}
         onCancel={() => setConfirmDelete(false)}
         onConfirm={() => void deleteAccount()}
+      />
+
+      <ConfirmDialog
+        open={postToDelete !== null}
+        danger
+        title={t('post.deleteTitle')}
+        text={t('post.deleteText')}
+        cancelLabel={t('post.deleteKeep')}
+        confirmLabel={t('post.deleteConfirm')}
+        busyLabel={t('post.deleting')}
+        busy={deletingPost}
+        error={postDeleteError ? t(postDeleteError) : null}
+        onCancel={() => setPostToDelete(null)}
+        onConfirm={() => {
+          if (postToDelete) void deletePost(postToDelete);
+        }}
       />
     </>
   );

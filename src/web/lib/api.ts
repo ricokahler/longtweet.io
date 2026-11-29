@@ -66,7 +66,17 @@ export function configureApi(options: {
   onUnauthorized = options.onUnauthorized;
 }
 
-async function request(method: string, path: string, body?: unknown): Promise<Response> {
+/** Thrown instead of an ApiError when the caller aborted the request. */
+export function isAbortError(error: unknown): boolean {
+  return error instanceof DOMException && error.name === 'AbortError';
+}
+
+async function request(
+  method: string,
+  path: string,
+  body?: unknown,
+  signal?: AbortSignal,
+): Promise<Response> {
   const headers: Record<string, string> = { Accept: 'application/json' };
   const token = getToken();
   if (token) headers.Authorization = `Bearer ${token}`;
@@ -78,8 +88,10 @@ async function request(method: string, path: string, body?: unknown): Promise<Re
       headers,
       body: body === undefined ? undefined : JSON.stringify(body),
       credentials: 'omit',
+      signal,
     });
-  } catch {
+  } catch (error) {
+    if (isAbortError(error)) throw error;
     throw new ApiError(0, 'network');
   }
   if (!response.ok) {
@@ -101,8 +113,13 @@ async function request(method: string, path: string, body?: unknown): Promise<Re
   return response;
 }
 
-async function json<T>(method: string, path: string, body?: unknown): Promise<T> {
-  const response = await request(method, path, body);
+async function json<T>(
+  method: string,
+  path: string,
+  body?: unknown,
+  signal?: AbortSignal,
+): Promise<T> {
+  const response = await request(method, path, body, signal);
   return (await response.json()) as T;
 }
 
@@ -145,7 +162,8 @@ export const api = {
       await new Promise((resolve) => setTimeout(resolve, seconds * 1000));
     }
   },
-  listPosts: () => json<{ posts: PostSummary[] }>('GET', '/api/posts'),
+  listPosts: (signal?: AbortSignal) =>
+    json<{ posts: PostSummary[] }>('GET', '/api/posts', undefined, signal),
   createPost: (input: { title: string; markdown: string; lang: string; uiLocale: string }) =>
     json<{ id: string; url: string }>('POST', '/api/posts', input),
   deletePost: async (id: string) => {

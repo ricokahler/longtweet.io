@@ -19,14 +19,20 @@ test.beforeAll(async () => {
   session = await seedRico(SAMPLE_ID);
 });
 
+/**
+ * Switching the color scheme starts the 120ms color transitions: measure
+ * once they have finished, not halfway through a fade.
+ */
+async function settled(page: Page): Promise<void> {
+  await page.waitForFunction(() =>
+    document.getAnimations().every((animation) => animation.playState !== 'running'),
+  );
+}
+
 async function axe(page: Page, label: string): Promise<void> {
   for (const colorScheme of ['light', 'dark'] as const) {
     await page.emulateMedia({ colorScheme });
-    // Switching the scheme starts the 120ms color transitions; measure
-    // contrast once they have finished, not halfway through a fade.
-    await page.waitForFunction(() =>
-      document.getAnimations().every((animation) => animation.playState !== 'running'),
-    );
+    await settled(page);
     const results = await new AxeBuilder({ page }).withTags(WCAG).analyze();
     const problems = results.violations.map(
       (v) => `${v.id}: ${v.help} (${v.nodes.map((n) => n.target.join(' ')).join(', ')})`,
@@ -152,7 +158,17 @@ test('a post page as a reader and as its author, the 404 page, and the toast', a
   await expect(controls).toBeVisible();
   await check(page, 'post, author');
 
-  await controls.getByRole('button', { name: 'Copy link' }).click();
+  // The link box clips what sticks out, so Copy link draws its ring inside.
+  const copy = controls.getByRole('button', { name: 'Copy link' });
+  await copy.focus();
+  expect(
+    await copy.evaluate((button) => [
+      button.matches(':focus-visible'),
+      getComputedStyle(button).outlineOffset,
+    ]),
+  ).toEqual([true, '-4px']);
+
+  await copy.click();
   await expect(page.getByText('Link copied')).toBeVisible();
   await axe(page, 'post, toast');
 
@@ -162,6 +178,68 @@ test('a post page as a reader and as its author, the 404 page, and the toast', a
 
   await page.goto('/zzzzzzzzz');
   await check(page, '404');
+});
+
+test('sign in with X switched on, and every state of the X callback page', async ({ page }) => {
+  // This server has no X keys; the browser sees X switched on.
+  await page.route('**/api/config', async (route) => {
+    const response = await route.fetch();
+    const config = (await response.json()) as { signIn: Record<string, boolean> };
+    await route.fulfill({ response, json: { ...config, signIn: { ...config.signIn, x: true } } });
+  });
+  await page.goto('/sign-in');
+  await expect(page.getByRole('button', { name: 'Continue with X' })).toBeVisible();
+  await expect(page.getByLabel('Username')).toBeVisible();
+  await check(page, 'sign-in with X');
+
+  // Working: the callback's answer is held until the check is done.
+  const gate: { release?: () => void } = {};
+  const held = new Promise<void>((resolve) => {
+    gate.release = resolve;
+  });
+  await page.route('**/api/auth/x/callback', async (route) => {
+    await held;
+    await route.abort().catch(() => undefined);
+  });
+  await page.evaluate(() =>
+    localStorage.setItem('longtweet.x-state', JSON.stringify({ state: 's', next: '/compose' })),
+  );
+  await page.goto('/callback?oauth_token=t&oauth_verifier=v');
+  await expect(page.getByText('Finishing sign in with X…')).toBeVisible();
+  await check(page, 'X callback, working');
+  gate.release?.();
+  await expect(page.getByRole('alert')).toContainText('Sign in with X did not finish');
+  await check(page, 'X callback, failed');
+
+  await page.goto('/callback?denied=t');
+  await expect(page.getByRole('alert')).toContainText('You canceled on X');
+  await check(page, 'X callback, canceled');
+});
+
+test('the skip link keeps its contrast when hovered', async ({ page }) => {
+  await page.goto('/');
+  await page.keyboard.press('Tab');
+  const skip = page.getByRole('link', { name: 'Skip to content' });
+  await expect(skip).toBeFocused();
+  await skip.hover();
+  await axe(page, 'skip link, focused and hovered');
+  for (const colorScheme of ['light', 'dark'] as const) {
+    await page.emulateMedia({ colorScheme });
+    await settled(page);
+    const [color, onInk] = await skip.evaluate((link) => [
+      getComputedStyle(link).color,
+      getComputedStyle(document.body).getPropertyValue('--on-ink').trim(),
+    ]);
+    const probe = await page.evaluate((value) => {
+      const span = document.createElement('span');
+      span.style.color = value;
+      document.body.append(span);
+      const rgb = getComputedStyle(span).color;
+      span.remove();
+      return rgb;
+    }, onInk);
+    expect(color, colorScheme).toBe(probe);
+  }
 });
 
 test('reduced motion switches motion off', async ({ browser }) => {

@@ -60,8 +60,13 @@ const ALERT_ICON =
 
 function start(): void {
   const main = document.querySelector('main');
-  const session = readSession();
-  if (!main || !session || session.user.id !== main.dataset.author) return;
+  const author = main?.dataset.author;
+  /** This browser's session right now, if it is the author's and has not expired. */
+  const authorSession = (): Session | null => {
+    const session = readSession();
+    return session && session.user?.id === author ? session : null;
+  };
+  if (!main || !authorSession()) return;
 
   const header = document.querySelector('header');
   const chromeLang = header?.getAttribute('lang') ?? document.documentElement.lang;
@@ -69,14 +74,13 @@ function start(): void {
   const s = __AUTHOR_STRINGS__[pickLocale(chromeLang)] ?? __AUTHOR_STRINGS__.en;
   if (!s) return;
   const postId = location.pathname.replace(/^\/+|\/+$/g, '');
-  const url =
-    document.querySelector('meta[property="og:url"]')?.getAttribute('content') ??
-    location.origin + location.pathname;
+  const url = location.origin + location.pathname;
   const chrome: Record<string, string> = header?.hasAttribute('lang')
     ? { lang: chromeLang, ...(chromeDir ? { dir: chromeDir } : {}) }
     : {};
 
-  document.head.append(el('style', {}, __AUTHOR_CSS__));
+  const style = el('style', {}, __AUTHOR_CSS__);
+  document.head.append(style);
 
   // The toast: "Link copied". One at a time, waits while hovered or focused.
   const region = el('div', { role: 'status', ...chrome });
@@ -190,6 +194,10 @@ function start(): void {
   };
 
   remove.addEventListener('click', () => {
+    if (!authorSession()) {
+      teardown();
+      return;
+    }
     error.hidden = true;
     dialog.showModal();
     keep.focus();
@@ -202,6 +210,12 @@ function start(): void {
   });
   confirm.addEventListener('click', () => {
     if (busy) return;
+    // Check again: the author may have signed out, or switched accounts, since.
+    const session = authorSession();
+    if (!session) {
+      teardown();
+      return;
+    }
     setBusy(true);
     error.hidden = true;
     fetch(`/api/posts/${encodeURIComponent(postId)}`, {
@@ -224,6 +238,25 @@ function start(): void {
       },
     );
   });
+
+  // The controls are only for the author's live session. Signing out or
+  // switching accounts in another tab (a storage event), or the session
+  // running out, takes them off the page.
+  function teardown(): void {
+    window.removeEventListener('storage', recheck);
+    window.removeEventListener('focus', recheck);
+    window.removeEventListener('pageshow', recheck);
+    if (dialog.open) dialog.close();
+    for (const node of [panel, dialog, region, style]) node.remove();
+  }
+  function recheck(event?: Event): void {
+    if (event instanceof StorageEvent && event.key !== null && event.key !== SESSION_KEY) return;
+    if (!authorSession()) teardown();
+  }
+  window.addEventListener('storage', recheck);
+  window.addEventListener('focus', recheck);
+  // Coming back to this page with the Back button.
+  window.addEventListener('pageshow', recheck);
 }
 
 start();

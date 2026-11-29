@@ -230,6 +230,13 @@
   border-radius: 0;
 }
 
+/* The box clips what sticks out, so the focus ring is drawn inside the
+   button, in the button's own text color. */
+.linkbox .btn:focus-visible {
+  outline-color: var(--on-ink);
+  outline-offset: -4px;
+}
+
 /* ---- Toast ---------------------------------------------------------------- */
 
 .toast {
