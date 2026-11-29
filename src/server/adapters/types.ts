@@ -52,6 +52,20 @@ export interface BlobStore {
    * is still its own version, so it survives.
    */
   deleteVersion(key: string, versionId: string): Promise<void>;
+  /**
+   * The key's stored versions, newest first, each with its metadata. Real
+   * versions of exactly this key only; [] for a key that has none. At most
+   * one is current, and none when the key is deleted on top of its versions
+   * (S3: a delete marker is the latest). S3: ListObjectVersions, then a
+   * HeadObject per version for its metadata.
+   */
+  listVersions(key: string): Promise<BlobVersionInfo[]>;
+}
+
+export interface BlobVersionInfo {
+  versionId: string;
+  current: boolean;
+  metadata: Record<string, string>;
 }
 
 export interface BlobObject {
@@ -131,6 +145,27 @@ export interface KeyValueStore {
    * included. On DynamoDB this is a single Query on one partition.
    */
   list(prefix: string): Promise<string[]>;
+  /**
+   * One bounded page of the same listing: at most `limit` keys after the
+   * key `after` (exclusive; it does not have to exist any more), in
+   * ascending order of the keys' UTF-8 bytes. `next` is the key to pass as
+   * `after` for the following page, or null when this page was the last.
+   * Work is proportional to the page, not to the whole listing (DynamoDB: a
+   * Query with Limit and ExclusiveStartKey), so callers with a time budget
+   * use this instead of list().
+   */
+  listPage(prefix: string, options: KvPageOptions): Promise<KvPage>;
+}
+
+export interface KvPageOptions {
+  /** 1 to 1000. */
+  limit: number;
+  after?: string | null;
+}
+
+export interface KvPage {
+  keys: string[];
+  next: string | null;
 }
 
 export interface Storage {
@@ -161,6 +196,33 @@ export function assertValidPrefix(prefix: string): void {
 /** True when `key` sits directly under `prefix` (no further "/"). */
 export function isDirectChild(key: string, prefix: string): boolean {
   return key.startsWith(prefix) && !key.slice(prefix.length).includes('/');
+}
+
+/** Checks listPage arguments; returns the cursor (or null). */
+export function assertValidPage(prefix: string, options: KvPageOptions): string | null {
+  assertValidPrefix(prefix);
+  if (!Number.isInteger(options.limit) || options.limit < 1 || options.limit > 1000) {
+    throw new Error('A page holds 1 to 1000 keys');
+  }
+  const after = options.after ?? null;
+  if (after !== null) {
+    assertValidKey(after);
+    if (!isDirectChild(after, prefix)) throw new Error(`Cursor ${after} is not under ${prefix}`);
+  }
+  return after;
+}
+
+/** Ascending by UTF-8 bytes, the order DynamoDB sorts string sort keys in. */
+export function compareKeyBytes(a: string, b: string): number {
+  return Buffer.compare(Buffer.from(a, 'utf8'), Buffer.from(b, 'utf8'));
+}
+
+/** Cuts one page out of a full key listing (for stores that list in memory). */
+export function pageOfKeys(all: string[], limit: number, after: string | null): KvPage {
+  const sorted = [...all].sort(compareKeyBytes);
+  const rest = after === null ? sorted : sorted.filter((key) => compareKeyBytes(key, after) > 0);
+  const keys = rest.slice(0, limit);
+  return { keys, next: rest.length > limit ? (keys.at(-1) ?? null) : null };
 }
 
 export function isExpired(expiresAt: number | undefined, now: number): boolean {

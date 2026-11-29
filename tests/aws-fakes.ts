@@ -12,7 +12,10 @@ import {
 } from '@aws-sdk/client-dynamodb';
 import {
   DeleteObjectCommand,
+  GetBucketVersioningCommand,
   GetObjectCommand,
+  HeadObjectCommand,
+  ListObjectVersionsCommand,
   NoSuchKey,
   PutObjectCommand,
   S3Client,
@@ -102,15 +105,21 @@ export function fakeDynamo(options: { pageSize?: number } = {}): FakeDynamo {
     const matching = [...items.values()]
       .filter((item) => item.pk?.S === pk)
       .sort((a, b) => Buffer.compare(Buffer.from(a.sk?.S ?? ''), Buffer.from(b.sk?.S ?? '')));
+    // Like DynamoDB: the start key is a position, the item need not exist.
     const startSk = input.ExclusiveStartKey?.sk?.S;
-    const startIndex =
-      startSk === undefined ? 0 : matching.findIndex((i) => i.sk?.S === startSk) + 1;
-    const page = matching.slice(startIndex, startIndex + pageSize);
+    const afterStart = (item: Item) =>
+      startSk === undefined ||
+      Buffer.compare(Buffer.from(item.sk?.S ?? ''), Buffer.from(startSk)) > 0;
+    const remaining = matching.filter(afterStart);
+    // A page ends at Limit items, or earlier (the fake's page size stands in for the 1 MB cap).
+    const size = Math.min(pageSize, input.Limit ?? Number.POSITIVE_INFINITY);
+    const page = remaining.slice(0, size);
     const last = page.at(-1);
-    const more = startIndex + pageSize < matching.length;
+    // DynamoDB returns LastEvaluatedKey whenever it stopped at Limit, even if nothing follows.
+    const stopped = page.length === size && page.length > 0;
     return {
       Items: page.map((item) => structuredClone(item)),
-      LastEvaluatedKey: more && last ? { pk: last.pk, sk: last.sk } : undefined,
+      LastEvaluatedKey: stopped && last ? { pk: last.pk, sk: last.sk } : undefined,
     };
   });
 
@@ -168,6 +177,18 @@ export interface FakeS3 {
   calls: () => { command: string; input: unknown }[];
 }
 
+export interface FakeS3Options {
+  /** Like the site bucket, versioned by default. */
+  versioned?: boolean;
+  /**
+   * Whether the caller has s3:ListBucket. Without it S3 answers 403
+   * AccessDenied, not 404, when asked for a key that does not exist.
+   */
+  listBucket?: boolean;
+  /** Entries per ListObjectVersions page (to exercise pagination). */
+  versionsPageSize?: number;
+}
+
 /**
  * S3 semantics for the calls our adapter makes. Versioned by default, like
  * the site bucket: every PutObject adds a version and returns its VersionId,
@@ -175,8 +196,10 @@ export interface FakeS3 {
  * removes exactly that version (the one below becomes current). Unversioned,
  * puts replace and no VersionId is returned.
  */
-export function fakeS3(bucket: string, options: { versioned?: boolean } = {}): FakeS3 {
+export function fakeS3(bucket: string, options: FakeS3Options = {}): FakeS3 {
   const versioned = options.versioned ?? true;
+  const listBucket = options.listBucket ?? true;
+  const versionsPageSize = options.versionsPageSize ?? 1000;
   const client = new S3Client({ region: 'us-east-1' });
   const mock = mockClient(client);
   const objects: FakeS3['objects'] = new Map();
@@ -199,12 +222,57 @@ export function fakeS3(bucket: string, options: { versioned?: boolean } = {}): F
       message: 'The specified key does not exist.',
       $metadata: { httpStatusCode: 404 },
     });
+  const accessDenied = () =>
+    Object.assign(new Error('Access Denied'), {
+      name: 'AccessDenied',
+      $metadata: { httpStatusCode: 403 },
+    });
+  /** What a GET of a missing key gets: 404 with s3:ListBucket, 403 without. */
+  const missingForGet = () => (listBucket ? noSuchKey() : accessDenied());
+  /** The same for HEAD, whose 404 has no error body (the SDK names it NotFound). */
+  const missingForHead = () =>
+    listBucket
+      ? Object.assign(new Error('NotFound'), {
+          name: 'NotFound',
+          $metadata: { httpStatusCode: 404 },
+        })
+      : accessDenied();
+  const noSuchVersion = () =>
+    Object.assign(new Error('The specified version does not exist.'), {
+      name: 'NoSuchVersion',
+      $metadata: { httpStatusCode: 404 },
+    });
 
   const preconditionFailed = () =>
     Object.assign(new Error('At least one of the pre-conditions you specified did not hold'), {
       name: 'PreconditionFailed',
       $metadata: { httpStatusCode: 412 },
     });
+
+  /** The object a read names: the current one, or exactly the version asked for. */
+  const lookUp = (
+    key: string,
+    versionId: string | undefined,
+    missing: () => Error,
+  ): { object: FakeS3Object; versionId: string | undefined } => {
+    if (versionId === undefined) {
+      const object = objects.get(key);
+      if (!object) throw missing();
+      return { object, versionId: versioned ? versions.get(key)?.at(-1)?.versionId : undefined };
+    }
+    const history = versions.get(key);
+    if (!history) throw missing();
+    const version = history.find((entry) => entry.versionId === versionId);
+    if (!version) throw noSuchVersion();
+    if (!version.object) {
+      // Asking for a delete marker by id.
+      throw Object.assign(new Error('The specified method is not allowed against this resource.'), {
+        name: 'MethodNotAllowed',
+        $metadata: { httpStatusCode: 405 },
+      });
+    }
+    return { object: version.object, versionId };
+  };
 
   mock.on(PutObjectCommand).callsFake((input: PutObjectCommand['input']) => {
     checkBucket(input.Bucket);
@@ -242,17 +310,84 @@ export function fakeS3(bucket: string, options: { versioned?: boolean } = {}): F
 
   mock.on(GetObjectCommand).callsFake((input: GetObjectCommand['input']) => {
     checkBucket(input.Bucket);
-    const key = input.Key ?? '';
-    const object = objects.get(key);
-    if (!object) throw noSuchKey();
-    const top = versions.get(key)?.at(-1);
+    const { object, versionId } = lookUp(input.Key ?? '', input.VersionId, missingForGet);
     return {
       Body: sdkStreamMixin(Readable.from([Buffer.from(object.body)])),
       ContentType: object.contentType,
       CacheControl: object.cacheControl,
       Metadata: { ...object.metadata },
       ETag: object.etag,
-      ...(versioned && top ? { VersionId: top.versionId } : {}),
+      ...(versionId === undefined ? {} : { VersionId: versionId }),
+    };
+  });
+
+  mock.on(HeadObjectCommand).callsFake((input: HeadObjectCommand['input']) => {
+    checkBucket(input.Bucket);
+    const { object, versionId } = lookUp(input.Key ?? '', input.VersionId, missingForHead);
+    return {
+      ContentLength: object.body.length,
+      ContentType: object.contentType,
+      CacheControl: object.cacheControl,
+      Metadata: { ...object.metadata },
+      ETag: object.etag,
+      ...(versionId === undefined ? {} : { VersionId: versionId }),
+    };
+  });
+
+  mock.on(GetBucketVersioningCommand).callsFake((input: GetBucketVersioningCommand['input']) => {
+    checkBucket(input.Bucket);
+    return versioned ? { Status: 'Enabled' } : {};
+  });
+
+  mock.on(ListObjectVersionsCommand).callsFake((input: ListObjectVersionsCommand['input']) => {
+    checkBucket(input.Bucket);
+    const prefix = input.Prefix ?? '';
+    // Keys in byte order; within a key, newest first. Like S3.
+    const byBytes = (a: string, b: string) => Buffer.compare(Buffer.from(a), Buffer.from(b));
+    const keys = versioned ? [...versions.keys()] : [...objects.keys()];
+    const entries = keys
+      .filter((key) => key.startsWith(prefix))
+      .sort(byBytes)
+      .flatMap((key) => {
+        if (!versioned) {
+          const object = objects.get(key);
+          return object ? [{ key, versionId: 'null', object, latest: true }] : [];
+        }
+        const history = versions.get(key) ?? [];
+        return [...history]
+          .reverse()
+          .map((entry, index) => ({ key, ...entry, latest: index === 0 }));
+      });
+    let start = 0;
+    if (input.KeyMarker !== undefined) {
+      const marker = entries.findIndex(
+        (entry) =>
+          entry.key === input.KeyMarker &&
+          (input.VersionIdMarker === undefined || entry.versionId === input.VersionIdMarker),
+      );
+      start = marker === -1 ? entries.length : marker + 1;
+    }
+    const size = Math.min(versionsPageSize, input.MaxKeys ?? 1000);
+    const page = entries.slice(start, start + size);
+    const last = page.at(-1);
+    const truncated = start + size < entries.length;
+    return {
+      Versions: page
+        .filter((entry) => entry.object)
+        .map((entry) => ({
+          Key: entry.key,
+          VersionId: entry.versionId,
+          IsLatest: entry.latest,
+          ETag: entry.object?.etag,
+          Size: entry.object?.body.length,
+        })),
+      DeleteMarkers: page
+        .filter((entry) => !entry.object)
+        .map((entry) => ({ Key: entry.key, VersionId: entry.versionId, IsLatest: entry.latest })),
+      IsTruncated: truncated,
+      ...(truncated && last
+        ? { NextKeyMarker: last.key, NextVersionIdMarker: last.versionId }
+        : {}),
     };
   });
 

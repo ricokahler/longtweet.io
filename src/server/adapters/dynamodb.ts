@@ -9,11 +9,14 @@ import {
 } from '@aws-sdk/client-dynamodb';
 import {
   assertValidKey,
+  assertValidPage,
   assertValidPrefix,
   canonicalJson,
   isExpired,
   newVersion,
   type KeyValueStore,
+  type KvPage,
+  type KvPageOptions,
   type KvSetOptions,
   type Versioned,
 } from './types';
@@ -21,7 +24,8 @@ import {
 // One table, two string key attributes:
 //   pk = the key up to its last "/"   e.g. "user-posts/l-abc"
 //   sk = the rest                     e.g. "Xy12_ab-9"
-// so list("user-posts/l-abc/") is a single Query on one partition.
+// so list("user-posts/l-abc/") is a single Query on one partition, and
+// listPage() the same Query with Limit and ExclusiveStartKey.
 // Values are stored as a JSON string in "v". Items with an expiry also get
 // "e" (epoch ms, checked on every read) and "ttl" (epoch seconds, the
 // attribute DynamoDB's TTL feature uses to delete them in the background).
@@ -239,6 +243,38 @@ export class DynamoKeyValueStore implements KeyValueStore {
       startKey = page.LastEvaluatedKey;
     } while (startKey);
     return keys.sort();
+  }
+
+  async listPage(prefix: string, options: KvPageOptions): Promise<KvPage> {
+    const after = assertValidPage(prefix, options);
+    const pk = prefix.slice(0, -1);
+    const keys: string[] = [];
+    let startKey: Record<string, AttributeValue> | undefined =
+      after === null ? undefined : { pk: { S: pk }, sk: { S: after.slice(prefix.length) } };
+    // One key more than asked for tells whether another page follows.
+    // Expired items are skipped here, so a Query can come back short.
+    do {
+      const page = await this.#client.send(
+        new QueryCommand({
+          TableName: this.#table,
+          KeyConditionExpression: 'pk = :pk',
+          ExpressionAttributeValues: { ':pk': { S: pk } },
+          ProjectionExpression: 'sk, #e',
+          ExpressionAttributeNames: { '#e': 'e' },
+          ConsistentRead: true,
+          ExclusiveStartKey: startKey,
+          Limit: options.limit + 1 - keys.length,
+        }),
+      );
+      for (const item of page.Items ?? []) {
+        const sk = item.sk?.S;
+        if (sk !== undefined && !this.#expired(item)) keys.push(prefix + sk);
+      }
+      startKey = page.LastEvaluatedKey;
+    } while (startKey && keys.length <= options.limit);
+    if (keys.length <= options.limit) return { keys, next: null };
+    const pageKeys = keys.slice(0, options.limit);
+    return { keys: pageKeys, next: pageKeys.at(-1) ?? null };
   }
 }
 

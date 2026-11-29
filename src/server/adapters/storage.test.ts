@@ -9,6 +9,7 @@ import {
   writeFileSync,
   type PathLike,
 } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { DeleteObjectCommand, S3Client } from '@aws-sdk/client-s3';
 import { mockClient } from 'aws-sdk-client-mock';
 import { tmpdir } from 'node:os';
@@ -17,9 +18,10 @@ import { afterAll, describe, expect, it, vi } from 'vitest';
 import { blobContract, kvContract } from '../../../tests/storage-contract';
 import { fakeDynamo, fakeS3 } from '../../../tests/aws-fakes';
 import { DynamoKeyValueStore, splitKey } from './dynamodb';
-import { decodeSegment, encodeSegment, FsBlobStore, FsKeyValueStore } from './fs';
+import { createFsStorage, decodeSegment, encodeSegment, FsBlobStore, FsKeyValueStore } from './fs';
 import { MemoryBlobStore, MemoryKeyValueStore } from './memory';
 import { S3BlobStore } from './s3';
+import { getPostContent } from '../posts/store';
 
 const tempDirs: string[] = [];
 function tempDir(): string {
@@ -44,7 +46,12 @@ kvContract(
 );
 blobContract(
   's3 (aws-sdk-client-mock)',
-  () => new S3BlobStore({ client: fakeS3('bucket').client, bucket: 'bucket' }),
+  // Small pages, so listing a key's versions has to follow the markers.
+  () =>
+    new S3BlobStore({
+      client: fakeS3('bucket', { versionsPageSize: 3 }).client,
+      bucket: 'bucket',
+    }),
 );
 
 describe('DynamoKeyValueStore', () => {
@@ -67,6 +74,31 @@ describe('DynamoKeyValueStore', () => {
     await kv.get('sessions/abc');
     const get = dynamo.calls().find((c) => c.command === 'GetItemCommand');
     expect(get?.input).toMatchObject({ TableName: 'table', ConsistentRead: true });
+  });
+
+  it('listPage asks for one page only: a Query with Limit and ExclusiveStartKey', async () => {
+    const dynamo = fakeDynamo({ pageSize: 1000 });
+    const kv = new DynamoKeyValueStore({ client: dynamo.client, tableName: 'table' });
+    for (let i = 0; i < 50; i++) await kv.set(`user-posts/u1/p${String(i).padStart(2, '0')}`, {});
+    const queries = () => dynamo.calls().filter((c) => c.command === 'QueryCommand');
+
+    const first = await kv.listPage('user-posts/u1/', { limit: 10 });
+    expect(first.keys).toHaveLength(10);
+    expect(first.next).toBe('user-posts/u1/p09');
+    expect(queries()).toHaveLength(1);
+    // One more than the page, to know whether another page follows.
+    expect(queries()[0]?.input).toMatchObject({ Limit: 11, ConsistentRead: true });
+    expect(
+      (queries()[0]?.input as { ExclusiveStartKey?: unknown }).ExclusiveStartKey,
+    ).toBeUndefined();
+
+    const second = await kv.listPage('user-posts/u1/', { limit: 10, after: first.next });
+    expect(second.keys[0]).toBe('user-posts/u1/p10');
+    expect(queries()).toHaveLength(2);
+    expect(queries()[1]?.input).toMatchObject({
+      Limit: 11,
+      ExclusiveStartKey: { pk: { S: 'user-posts/u1' }, sk: { S: 'p09' } },
+    });
   });
 
   it('pages through long partitions', async () => {
@@ -116,6 +148,59 @@ describe('S3BlobStore', () => {
     expect(await blobs.writeVersion('posts/abc123xyz', 'y', { ifNoneMatch: '*' })).toBeNull();
     expect((await blobs.read('posts/abc123xyz'))?.versionId).toBeUndefined();
     expect(await blobs.write('posts/abc123xyz', 'z', {})).toBe(true);
+  });
+
+  it('lists versions with ListObjectVersions and one HeadObject per version', async () => {
+    const s3 = fakeS3('bucket', { versionsPageSize: 2 });
+    const blobs = new S3BlobStore({ client: s3.client, bucket: 'bucket' });
+    for (let i = 0; i < 3; i++) {
+      await blobs.writeVersion('posts/abc123xyz', `v${i}`, { metadata: { n: String(i) } });
+    }
+    // Plenty of other keys that share the prefix.
+    for (let i = 0; i < 9; i++) await blobs.put(`posts/abc123xyzlonger${i}`, 'x');
+    await blobs.delete('posts/abc123xyz');
+    const before = s3.calls().length;
+    const listed = await blobs.listVersions('posts/abc123xyz');
+    // The delete marker on top is not a version, and makes none current.
+    expect(listed.map((version) => [version.metadata.n, version.current])).toEqual([
+      ['2', false],
+      ['1', false],
+      ['0', false],
+    ]);
+    const calls = s3.calls().slice(before);
+    // Four entries of this key, two per page; the third page shows another
+    // key, and the listing stops there instead of reading the other nine.
+    expect(calls.filter((call) => call.command === 'ListObjectVersionsCommand')).toHaveLength(3);
+    expect(calls[0]?.input).toEqual({
+      Bucket: 'bucket',
+      Prefix: 'posts/abc123xyz',
+      KeyMarker: undefined,
+      VersionIdMarker: undefined,
+    });
+    expect(
+      calls
+        .filter((call) => call.command === 'HeadObjectCommand')
+        .map((call) => (call.input as { Key: string; VersionId: string }).VersionId),
+    ).toEqual(listed.map((version) => version.versionId));
+    expect(await blobs.listVersions('posts/missing00')).toEqual([]);
+  });
+
+  it('takes only a 404 for "missing": without s3:ListBucket a missing key is an error, not null', async () => {
+    // With s3:ListBucket (what the API's role has), S3 says 404 and the store says null.
+    const allowed = fakeS3('bucket');
+    const withList = new S3BlobStore({ client: allowed.client, bucket: 'bucket' });
+    expect(await withList.get('posts/missing00')).toBeNull();
+    expect(await withList.read('posts/missing00')).toBeNull();
+
+    // Without it S3 says 403 for the same request. That must stay an error:
+    // read as "missing", it would let "is the object gone?" pass by mistake.
+    const denied = fakeS3('bucket', { listBucket: false });
+    const withoutList = new S3BlobStore({ client: denied.client, bucket: 'bucket' });
+    await expect(withoutList.get('posts/missing00')).rejects.toMatchObject({
+      name: 'AccessDenied',
+    });
+    await withoutList.put('posts/abc123xyz', 'there');
+    expect(await withoutList.get('posts/abc123xyz')).not.toBeNull();
   });
 
   it('treats a missing version as done, and other errors as errors', async () => {
@@ -213,18 +298,181 @@ describe('fs blob versions', () => {
     await blobs.deleteVersion('posts/abc123xyz', '../../etc/passwd');
     expect(await blobs.get('posts/abc123xyz')).not.toBeNull();
   });
+});
 
-  it('says clearly when a data directory has the old blob layout', async () => {
+describe('fs blobs written by earlier layouts', () => {
+  // The two layouts this adapter used before versions: the bytes themselves
+  // in <key>.blob, first alone, later with a <key>.blob.meta sidecar.
+  function writeOldLayout(
+    root: string,
+    key: string,
+    body: string | Uint8Array,
+    sidecar?: { contentType?: string; cacheControl?: string; metadata?: Record<string, string> },
+  ): string {
+    const segments = key.split('/').map(encodeSegment);
+    const file = `${path.join(root, ...segments)}.blob`;
+    mkdirSync(path.dirname(file), { recursive: true });
+    writeFileSync(file, body);
+    if (sidecar) writeFileSync(`${file}.meta`, JSON.stringify(sidecar));
+    return file;
+  }
+  const text = (bytes: Uint8Array | null | undefined) =>
+    bytes ? new TextDecoder().decode(bytes) : null;
+  const HTML = '<!doctype html><title>Old post</title><p>héllo</p>';
+  const BODY = JSON.stringify({ markdown: 'Old **post**' });
+
+  it('reads them: body, ETag, content type, cache control and metadata', async () => {
     const root = tempDir();
-    mkdirSync(path.join(root, 'posts'));
-    writeFileSync(path.join(root, 'posts', 'abc123xyz.blob'), '<!doctype html>');
-    // An old JSON body parses, but is not a version list either.
-    mkdirSync(path.join(root, 'content'));
-    writeFileSync(path.join(root, 'content', 'abc123xyz.json.blob'), '{"markdown":"x"}');
-    await expect(new FsBlobStore(root).get('content/abc123xyz.json')).rejects.toThrow(
-      /older version/,
+    writeOldLayout(root, 'posts/AbC123xyz', HTML, {
+      contentType: 'text/html; charset=utf-8',
+      cacheControl: 'public, max-age=0, must-revalidate, s-maxage=31536000',
+      metadata: { 'lt-write-id': 'w-old' },
+    });
+    writeOldLayout(root, 'content/AbC123xyz.json', BODY, {
+      contentType: 'application/json; charset=utf-8',
+      metadata: {},
+    });
+    // The first layout: no sidecar at all.
+    writeOldLayout(root, 'posts/plain0000', 'just bytes');
+    const zip = new Uint8Array([0x50, 0x4b, 3, 4, 0, 255, 10, 13]);
+    writeOldLayout(root, 'exports/archive00.zip', zip);
+
+    const blobs = new FsBlobStore(root);
+    const page = await blobs.read('posts/AbC123xyz');
+    expect(text(page?.body)).toBe(HTML);
+    expect(page).toMatchObject({
+      etag: `"${createHash('md5').update(HTML).digest('hex')}"`,
+      contentType: 'text/html; charset=utf-8',
+      cacheControl: 'public, max-age=0, must-revalidate, s-maxage=31536000',
+      metadata: { 'lt-write-id': 'w-old' },
+    });
+    expect(page?.versionId).toEqual(expect.any(String));
+    expect(text(await blobs.get('content/AbC123xyz.json'))).toBe(BODY);
+    expect((await blobs.read('content/AbC123xyz.json'))?.contentType).toBe(
+      'application/json; charset=utf-8',
     );
-    await expect(new FsBlobStore(root).read('posts/abc123xyz')).rejects.toThrow(/older version/);
+    const plain = await blobs.read('posts/plain0000');
+    expect(text(plain?.body)).toBe('just bytes');
+    expect(plain?.metadata).toEqual({});
+    expect(plain?.contentType).toBeUndefined();
+    expect(await blobs.get('exports/archive00.zip')).toEqual(zip);
+    expect(await blobs.get('posts/missing00')).toBeNull();
+  });
+
+  it('converts a key in place the first time it is used, and keeps reading it afterwards', async () => {
+    const root = tempDir();
+    const file = writeOldLayout(root, 'posts/abc123xyz', HTML, { contentType: 'text/html' });
+    const blobs = new FsBlobStore(root);
+    const first = await blobs.read('posts/abc123xyz');
+
+    // Now in the current layout: a pointer, one version file, no sidecar.
+    expect(JSON.parse(readFileSync(file, 'utf8'))).toEqual({ versions: [first?.versionId] });
+    expect(readdirSync(path.dirname(file)).sort()).toEqual([
+      'abc123xyz.blob',
+      `abc123xyz@${first?.versionId ?? ''}.v`,
+    ]);
+    // The same answer again, from this store and from a new one.
+    expect(await blobs.read('posts/abc123xyz')).toEqual(first);
+    expect(await new FsBlobStore(root).read('posts/abc123xyz')).toEqual(first);
+    expect(await blobs.listVersions('posts/abc123xyz')).toEqual([
+      { versionId: first?.versionId, current: true, metadata: {} },
+    ]);
+  });
+
+  it('every operation works on a key that is still in an earlier layout', async () => {
+    const etag = `"${createHash('md5').update(HTML).digest('hex')}"`;
+    const fresh = () => {
+      const root = tempDir();
+      writeOldLayout(root, 'posts/abc123xyz', HTML, { metadata: { 'lt-write-id': 'old' } });
+      return { root, blobs: new FsBlobStore(root) };
+    };
+
+    // Conditional writes see the old blob as the current object.
+    let { blobs } = fresh();
+    expect(await blobs.putIfAbsent('posts/abc123xyz', 'new')).toBe(false);
+    expect(await blobs.write('posts/abc123xyz', 'new', { ifMatch: '"nope"' })).toBe(false);
+    expect(text(await blobs.get('posts/abc123xyz'))).toBe(HTML);
+    ({ blobs } = fresh());
+    expect(await blobs.write('posts/abc123xyz', 'new', { ifMatch: etag })).toBe(true);
+    expect(text(await blobs.get('posts/abc123xyz'))).toBe('new');
+
+    // A plain overwrite keeps the old blob as the previous version.
+    ({ blobs } = fresh());
+    await blobs.put('posts/abc123xyz', 'newer');
+    expect(await blobs.listVersions('posts/abc123xyz')).toMatchObject([
+      { current: true, metadata: {} },
+      { current: false, metadata: { 'lt-write-id': 'old' } },
+    ]);
+
+    // A versioned write can be rolled back to the old blob.
+    ({ blobs } = fresh());
+    const written = await blobs.writeVersion('posts/abc123xyz', 'migrated');
+    await blobs.deleteVersion('posts/abc123xyz', written?.versionId ?? '');
+    const back = await blobs.read('posts/abc123xyz');
+    expect(text(back?.body)).toBe(HTML);
+    expect(back?.metadata).toEqual({ 'lt-write-id': 'old' });
+
+    // Conditional and plain deletes remove every file of the key.
+    let root: string;
+    ({ root, blobs } = fresh());
+    expect(await blobs.deleteIfMatch('posts/abc123xyz', '"nope"')).toBe(false);
+    expect(await blobs.deleteIfMatch('posts/abc123xyz', etag)).toBe(true);
+    expect(readdirSync(path.join(root, 'posts'))).toEqual([]);
+    ({ root, blobs } = fresh());
+    await blobs.delete('posts/abc123xyz');
+    expect(await blobs.get('posts/abc123xyz')).toBeNull();
+    expect(readdirSync(path.join(root, 'posts'))).toEqual([]);
+  });
+
+  it('a conversion that is interrupted leaves the old blob intact and is done again', async () => {
+    const root = tempDir();
+    const file = writeOldLayout(root, 'posts/abc123xyz', HTML, { contentType: 'text/html' });
+    const rename = fsPromises.rename.bind(fsPromises);
+    const spy = vi
+      .spyOn(fsPromises, 'rename')
+      .mockImplementation(async (from: PathLike, to: PathLike) => {
+        if (String(to) === file) throw new Error('power cut');
+        await rename(from, to);
+      });
+    await expect(new FsBlobStore(root).read('posts/abc123xyz')).rejects.toThrow('power cut');
+    spy.mockRestore();
+    // The bytes and the sidecar are as they were.
+    expect(readFileSync(file, 'utf8')).toBe(HTML);
+    expect(existsSync(`${file}.meta`)).toBe(true);
+
+    const blobs = new FsBlobStore(root);
+    const object = await blobs.read('posts/abc123xyz');
+    expect(text(object?.body)).toBe(HTML);
+    expect(object?.contentType).toBe('text/html');
+    expect(await blobs.listVersions('posts/abc123xyz')).toHaveLength(1);
+    // What the interrupted attempt left behind goes with the key.
+    await blobs.delete('posts/abc123xyz');
+    expect(readdirSync(path.join(root, 'posts'))).toEqual([]);
+  });
+
+  it('converts once when several readers arrive together', async () => {
+    const root = tempDir();
+    writeOldLayout(root, 'posts/abc123xyz', HTML);
+    const blobs = new FsBlobStore(root);
+    const results = await Promise.all(
+      Array.from({ length: 6 }, () => blobs.read('posts/abc123xyz')),
+    );
+    expect(new Set(results.map((object) => object?.versionId)).size).toBe(1);
+    expect(results.every((object) => text(object?.body) === HTML)).toBe(true);
+    expect(await blobs.listVersions('posts/abc123xyz')).toHaveLength(1);
+  });
+
+  it('serves a whole data directory from an earlier version: posts stay readable', async () => {
+    const root = tempDir();
+    writeOldLayout(path.join(root, 'blobs'), 'content/abc123xyz.json', BODY, {
+      contentType: 'application/json; charset=utf-8',
+    });
+    writeOldLayout(path.join(root, 'blobs'), 'posts/abc123xyz', HTML, {
+      contentType: 'text/html; charset=utf-8',
+    });
+    const storage = createFsStorage(root);
+    expect(await getPostContent(storage.blobs, 'abc123xyz')).toEqual({ markdown: 'Old **post**' });
+    expect(text(await storage.blobs.get('posts/abc123xyz'))).toBe(HTML);
   });
 });
 

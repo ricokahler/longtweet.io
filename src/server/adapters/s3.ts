@@ -1,6 +1,8 @@
 import {
   DeleteObjectCommand,
   GetObjectCommand,
+  HeadObjectCommand,
+  ListObjectVersionsCommand,
   PutObjectCommand,
   type PutObjectCommandOutput,
   type S3Client,
@@ -11,6 +13,7 @@ import {
   type BlobObject,
   type BlobPutOptions,
   type BlobStore,
+  type BlobVersionInfo,
   type BlobWriteOptions,
 } from './types';
 
@@ -22,7 +25,15 @@ import {
 // If-Match on DeleteObject; ETags are S3's own. The bucket is versioned:
 // writeVersion returns PutObject's VersionId, and deleteVersion removes
 // exactly one version (DeleteObject with VersionId, which needs
-// s3:DeleteObjectVersion; the API's own role does not have it).
+// s3:DeleteObjectVersion; the API's own role does not have it). listVersions
+// needs s3:ListBucketVersions and s3:GetObjectVersion, also not given to the
+// API: the version-addressed calls are for the migration, under its own role.
+//
+// A missing object is reported as missing only when S3 says 404. S3 answers
+// 403 instead to a caller without s3:ListBucket, and a 403 is never taken
+// for "missing" here (it would hide real permission problems, and "is the
+// object gone?" checks would pass by mistake). The API's role therefore has
+// s3:ListBucket on the bucket.
 
 export interface S3BlobStoreOptions {
   client: S3Client;
@@ -178,5 +189,49 @@ export class S3BlobStore implements BlobStore {
       if (isConditionFailure(error) || isMissing(error)) return false;
       throw error;
     }
+  }
+
+  async listVersions(key: string): Promise<BlobVersionInfo[]> {
+    assertValidKey(key);
+    const found: Array<{ versionId: string; current: boolean }> = [];
+    let keyMarker: string | undefined;
+    let versionIdMarker: string | undefined;
+    for (;;) {
+      const page = await this.#client.send(
+        new ListObjectVersionsCommand({
+          Bucket: this.#bucket,
+          Prefix: key,
+          KeyMarker: keyMarker,
+          VersionIdMarker: versionIdMarker,
+        }),
+      );
+      // Prefix also matches longer keys (posts/abc and posts/abcd): keep this key only.
+      for (const version of page.Versions ?? []) {
+        if (version.Key === key && version.VersionId !== undefined) {
+          found.push({ versionId: version.VersionId, current: version.IsLatest === true });
+        }
+      }
+      // Keys come in order and this key sorts before every longer one, so
+      // once another key shows up there is nothing more of ours to come.
+      const pastKey = [...(page.Versions ?? []), ...(page.DeleteMarkers ?? [])].some(
+        (entry) => entry.Key !== key,
+      );
+      if (!page.IsTruncated || pastKey || page.NextKeyMarker === undefined) break;
+      keyMarker = page.NextKeyMarker;
+      versionIdMarker = page.NextVersionIdMarker;
+    }
+    const versions: BlobVersionInfo[] = [];
+    for (const { versionId, current } of found) {
+      try {
+        const head = await this.#client.send(
+          new HeadObjectCommand({ Bucket: this.#bucket, Key: key, VersionId: versionId }),
+        );
+        versions.push({ versionId, current, metadata: { ...head.Metadata } });
+      } catch (error) {
+        // Removed since it was listed: it is not one of the key's versions any more.
+        if (!isMissing(error)) throw error;
+      }
+    }
+    return versions;
   }
 }

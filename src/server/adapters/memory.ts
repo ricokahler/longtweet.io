@@ -1,5 +1,6 @@
 import {
   assertValidKey,
+  assertValidPage,
   assertValidPrefix,
   canonicalJson,
   isDirectChild,
@@ -7,12 +8,16 @@ import {
   md5Etag,
   newBlobVersionId,
   newVersion,
+  pageOfKeys,
   toBytes,
   type BlobObject,
   type BlobPutOptions,
   type BlobStore,
+  type BlobVersionInfo,
   type BlobWriteOptions,
   type KeyValueStore,
+  type KvPage,
+  type KvPageOptions,
   type KvSetOptions,
   type Storage,
   type Versioned,
@@ -148,6 +153,16 @@ export class MemoryKeyValueStore implements KeyValueStore {
         .sort();
     });
   }
+
+  listPage(prefix: string, options: KvPageOptions): Promise<KvPage> {
+    return attempt(() => {
+      const after = assertValidPage(prefix, options);
+      const keys = [...this.#items.keys()].filter(
+        (key) => isDirectChild(key, prefix) && this.#live(key),
+      );
+      return pageOfKeys(keys, options.limit, after);
+    });
+  }
 }
 
 interface MemoryBlobVersion extends BlobObject {
@@ -246,6 +261,20 @@ export class MemoryBlobStore implements BlobStore {
       const remaining = versions.filter((v) => v.versionId !== versionId);
       if (remaining.length > 0) this.#items.set(key, remaining);
       else this.#items.delete(key);
+    });
+  }
+
+  listVersions(key: string): Promise<BlobVersionInfo[]> {
+    return attempt(() => {
+      assertValidKey(key);
+      const versions = this.#items.get(key) ?? [];
+      return versions
+        .map((version, index) => ({
+          versionId: version.versionId,
+          current: index === versions.length - 1,
+          metadata: { ...version.metadata },
+        }))
+        .reverse();
     });
   }
 

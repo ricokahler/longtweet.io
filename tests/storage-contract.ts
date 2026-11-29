@@ -223,6 +223,72 @@ export function kvContract(
       expect(await kv.list('user-posts/u3/')).toEqual([]);
     });
 
+    it('pages through a listing in key order, a bounded number of keys at a time', async () => {
+      const { kv, clock } = await setup();
+      const ids = ['Zed', '_x', 'a-1', 'a1', 'b', 'c', 'd'];
+      for (const id of ['c', 'a1', 'Zed', 'd', '_x', 'b', 'a-1']) {
+        await kv.set(`user-posts/u1/${id}`, { id });
+      }
+      await kv.set('user-posts/u2/other', {});
+      await kv.set('user-posts/u1/deeper/x', {});
+      await kv.set('user-posts/u1/gone', {}, { expiresAt: clock.now() + 10 });
+      clock.advance(11);
+
+      const seen: string[] = [];
+      let after: string | null = null;
+      let pages = 0;
+      do {
+        const page = await kv.listPage('user-posts/u1/', { limit: 3, after });
+        expect(page.keys.length).toBeLessThanOrEqual(3);
+        seen.push(...page.keys);
+        after = page.next;
+        pages += 1;
+      } while (after !== null);
+      // UTF-8 byte order, on every store.
+      expect(seen).toEqual(ids.map((id) => `user-posts/u1/${id}`));
+      expect(pages).toBe(3);
+
+      // A full last page says so: no empty page follows.
+      const exact = await kv.listPage('user-posts/u1/', { limit: 7 });
+      expect(exact).toEqual({ keys: seen, next: null });
+      expect(await kv.listPage('user-posts/nobody/', { limit: 5 })).toEqual({
+        keys: [],
+        next: null,
+      });
+    });
+
+    it('a page cursor is a position: it works after that key was deleted, and sees new keys', async () => {
+      const { kv } = await setup();
+      for (const id of ['a', 'b', 'c', 'd', 'e']) await kv.set(`user-posts/u1/${id}`, {});
+      const first = await kv.listPage('user-posts/u1/', { limit: 2 });
+      expect(first).toEqual({
+        keys: ['user-posts/u1/a', 'user-posts/u1/b'],
+        next: 'user-posts/u1/b',
+      });
+      // Between pages: the cursor key and a later key go, a new key arrives.
+      await kv.delete('user-posts/u1/b');
+      await kv.delete('user-posts/u1/d');
+      await kv.set('user-posts/u1/cc', {});
+      const second = await kv.listPage('user-posts/u1/', { limit: 2, after: first.next });
+      expect(second).toEqual({
+        keys: ['user-posts/u1/c', 'user-posts/u1/cc'],
+        next: 'user-posts/u1/cc',
+      });
+      const third = await kv.listPage('user-posts/u1/', { limit: 2, after: second.next });
+      expect(third).toEqual({ keys: ['user-posts/u1/e'], next: null });
+    });
+
+    it('rejects bad page arguments', async () => {
+      const { kv } = await setup();
+      await expect(kv.listPage('user-posts/u1/', { limit: 0 })).rejects.toThrow();
+      await expect(kv.listPage('user-posts/u1/', { limit: 1001 })).rejects.toThrow();
+      await expect(kv.listPage('user-posts/u1/', { limit: 1.5 })).rejects.toThrow();
+      await expect(kv.listPage('user-posts/u1', { limit: 5 })).rejects.toThrow();
+      await expect(
+        kv.listPage('user-posts/u1/', { limit: 5, after: 'user-posts/u2/x' }),
+      ).rejects.toThrow();
+    });
+
     it('keeps keys that differ only in case apart', async () => {
       const { kv } = await setup();
       await kv.set('posts/AbCdEfGhI', { v: 'upper' });
@@ -520,6 +586,82 @@ export function blobContract(name: string, create: () => BlobStore | Promise<Blo
       ).resolves.toBeUndefined();
       await blobs.deleteVersion('posts/abc123xyz', gone?.versionId ?? '');
       expect(await blobs.read('posts/abc123xyz')).toEqual(before);
+    });
+
+    it("versions: lists exactly this key's versions, newest first, with their metadata", async () => {
+      const blobs = await create();
+      const key = 'posts/abc123xyz';
+      expect(await blobs.listVersions(key)).toEqual([]);
+      const v1 = await blobs.writeVersion(key, 'one', { metadata: { 'lt-write-id': 'w-1' } });
+      const v2 = await blobs.writeVersion(key, 'two', { metadata: { 'lt-write-id': 'w-2' } });
+      await blobs.put(key, 'three');
+      const v3 = (await blobs.read(key))?.versionId;
+      // Keys that merely start the same, or are a prefix of it, are other keys.
+      await blobs.put('posts/abc123xyz2', 'longer');
+      await blobs.put('posts/abc123xy', 'shorter');
+      await blobs.put('posts/abc123xyz.json', 'dotted');
+
+      expect(await blobs.listVersions(key)).toEqual([
+        { versionId: v3, current: true, metadata: {} },
+        { versionId: v2?.versionId, current: false, metadata: { 'lt-write-id': 'w-2' } },
+        { versionId: v1?.versionId, current: false, metadata: { 'lt-write-id': 'w-1' } },
+      ]);
+      expect(await blobs.listVersions('posts/abc123xy')).toHaveLength(1);
+
+      // Removing the current version makes the one before it current.
+      await blobs.deleteVersion(key, v3 ?? '');
+      expect(await blobs.listVersions(key)).toEqual([
+        { versionId: v2?.versionId, current: true, metadata: { 'lt-write-id': 'w-2' } },
+        { versionId: v1?.versionId, current: false, metadata: { 'lt-write-id': 'w-1' } },
+      ]);
+      // Removing an older one leaves the current one current.
+      await blobs.deleteVersion(key, v1?.versionId ?? '');
+      expect(await blobs.listVersions(key)).toEqual([
+        { versionId: v2?.versionId, current: true, metadata: { 'lt-write-id': 'w-2' } },
+      ]);
+    });
+
+    it('versions: lists a long history completely and in order', async () => {
+      const blobs = await create();
+      const key = 'posts/abc123xyz';
+      const written: string[] = [];
+      for (let i = 0; i < 8; i++) {
+        const version = await blobs.writeVersion(key, `v${i}`, { metadata: { n: String(i) } });
+        written.push(version?.versionId ?? '');
+      }
+      await blobs.put('posts/abc123xyzz', 'another key after it');
+      const listed = await blobs.listVersions(key);
+      expect(listed.map((version) => version.versionId)).toEqual([...written].reverse());
+      expect(listed.map((version) => version.metadata.n)).toEqual([
+        '7',
+        '6',
+        '5',
+        '4',
+        '3',
+        '2',
+        '1',
+        '0',
+      ]);
+      expect(listed.map((version) => version.current)).toEqual([
+        true,
+        ...Array.from({ length: 7 }, () => false),
+      ]);
+    });
+
+    it('versions: after a plain delete no version is current', async () => {
+      const blobs = await create();
+      const key = 'posts/abc123xyz';
+      await blobs.writeVersion(key, 'one');
+      await blobs.writeVersion(key, 'two');
+      await blobs.delete(key);
+      // S3 keeps the old versions under a delete marker; the local stores
+      // drop them. Either way nothing is current, and the key reads as gone.
+      expect((await blobs.listVersions(key)).filter((version) => version.current)).toEqual([]);
+      expect(await blobs.read(key)).toBeNull();
+      const again = await blobs.writeVersion(key, 'three');
+      const listed = await blobs.listVersions(key);
+      expect(listed[0]).toEqual({ versionId: again?.versionId, current: true, metadata: {} });
+      expect(listed.filter((version) => version.current)).toHaveLength(1);
     });
 
     it('versions: after a plain delete the key stays gone, whatever versions are removed', async () => {
