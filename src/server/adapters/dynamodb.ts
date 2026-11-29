@@ -10,9 +10,12 @@ import {
 import {
   assertValidKey,
   assertValidPrefix,
+  canonicalJson,
   isExpired,
+  newVersion,
   type KeyValueStore,
   type KvSetOptions,
+  type Versioned,
 } from './types';
 
 // One table, two string key attributes:
@@ -57,7 +60,9 @@ export class DynamoKeyValueStore implements KeyValueStore {
   #item(key: string, value: unknown, options?: KvSetOptions): Record<string, AttributeValue> {
     const item: Record<string, AttributeValue> = {
       ...this.#key(key),
-      v: { S: JSON.stringify(value) },
+      // Canonical JSON, so a stored value can be compared with an expected one.
+      v: { S: canonicalJson(value) },
+      ver: { S: newVersion() },
     };
     if (options?.expiresAt !== undefined) {
       item.e = { N: String(options.expiresAt) };
@@ -101,8 +106,107 @@ export class DynamoKeyValueStore implements KeyValueStore {
       );
       return true;
     } catch (error) {
-      if (error instanceof ConditionalCheckFailedException) return false;
-      if (error instanceof Error && error.name === 'ConditionalCheckFailedException') return false;
+      if (isConditionFailure(error)) return false;
+      throw error;
+    }
+  }
+
+  #parse<T>(item: Record<string, AttributeValue> | undefined): T | null {
+    if (!item || this.#expired(item)) return null;
+    const json = item.v?.S;
+    return json === undefined ? null : (JSON.parse(json) as T);
+  }
+
+  async getVersioned<T>(key: string): Promise<Versioned<T> | null> {
+    const result = await this.#client.send(
+      new GetItemCommand({ TableName: this.#table, Key: this.#key(key), ConsistentRead: true }),
+    );
+    const value = this.#parse<T>(result.Item);
+    if (value === null) return null;
+    return { value, version: result.Item?.ver?.S ?? '' };
+  }
+
+  async setIfVersion<T>(
+    key: string,
+    value: T,
+    version: string,
+    options?: KvSetOptions,
+  ): Promise<boolean> {
+    try {
+      await this.#client.send(
+        new PutItemCommand({
+          TableName: this.#table,
+          Item: this.#item(key, value, options),
+          ConditionExpression: '#ver = :ver AND (attribute_not_exists(#e) OR #e > :now)',
+          ExpressionAttributeNames: { '#ver': 'ver', '#e': 'e' },
+          ExpressionAttributeValues: {
+            ':ver': { S: version },
+            ':now': { N: String(this.#now()) },
+          },
+        }),
+      );
+      return true;
+    } catch (error) {
+      if (isConditionFailure(error)) return false;
+      throw error;
+    }
+  }
+
+  async take<T>(key: string): Promise<T | null> {
+    // DeleteItem returns the old item to exactly one of several racing callers.
+    const result = await this.#client.send(
+      new DeleteItemCommand({
+        TableName: this.#table,
+        Key: this.#key(key),
+        ReturnValues: 'ALL_OLD',
+      }),
+    );
+    return this.#parse<T>(result.Attributes);
+  }
+
+  async setIfValue<T>(
+    key: string,
+    expected: T,
+    value: T,
+    options?: KvSetOptions,
+  ): Promise<boolean> {
+    try {
+      await this.#client.send(
+        new PutItemCommand({
+          TableName: this.#table,
+          Item: this.#item(key, value, options),
+          ConditionExpression: '#v = :expected AND (attribute_not_exists(#e) OR #e > :now)',
+          ExpressionAttributeNames: { '#v': 'v', '#e': 'e' },
+          ExpressionAttributeValues: {
+            ':expected': { S: canonicalJson(expected) },
+            ':now': { N: String(this.#now()) },
+          },
+        }),
+      );
+      return true;
+    } catch (error) {
+      if (isConditionFailure(error)) return false;
+      throw error;
+    }
+  }
+
+  async deleteIfValue<T>(key: string, expected: T): Promise<boolean> {
+    try {
+      await this.#client.send(
+        new DeleteItemCommand({
+          TableName: this.#table,
+          Key: this.#key(key),
+          ConditionExpression: '#v = :expected AND (attribute_not_exists(#e) OR #e > :now)',
+          ExpressionAttributeNames: { '#v': 'v', '#e': 'e' },
+          ExpressionAttributeValues: {
+            ':expected': { S: canonicalJson(expected) },
+            ':now': { N: String(this.#now()) },
+          },
+        }),
+      );
+      return true;
+    } catch (error) {
+      if (isConditionFailure(error)) return false;
       throw error;
     }
   }
@@ -136,4 +240,11 @@ export class DynamoKeyValueStore implements KeyValueStore {
     } while (startKey);
     return keys.sort();
   }
+}
+
+function isConditionFailure(error: unknown): boolean {
+  return (
+    error instanceof ConditionalCheckFailedException ||
+    (error instanceof Error && error.name === 'ConditionalCheckFailedException')
+  );
 }

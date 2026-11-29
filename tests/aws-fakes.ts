@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { Readable } from 'node:stream';
 import {
   ConditionalCheckFailedException,
@@ -32,6 +33,7 @@ export interface FakeDynamo {
 }
 
 const itemKey = (pk: string, sk: string) => `${pk}\u0000${sk}`;
+const VALUE_CONDITION = '#v = :expected AND (attribute_not_exists(#e) OR #e > :now)';
 
 export function fakeDynamo(options: { pageSize?: number } = {}): FakeDynamo {
   const client = new DynamoDBClient({ region: 'us-east-1' });
@@ -45,23 +47,31 @@ export function fakeDynamo(options: { pageSize?: number } = {}): FakeDynamo {
     return { Item: item ? structuredClone(item) : undefined };
   });
 
+  const conditionFailed = () =>
+    new ConditionalCheckFailedException({
+      message: 'The conditional request failed',
+      $metadata: {},
+    });
+
   mock.on(PutItemCommand).callsFake((input: PutItemCommand['input']) => {
     const item = input.Item ?? {};
     const key = itemKey(item.pk?.S ?? '', item.sk?.S ?? '');
-    if (input.ConditionExpression) {
-      // Only the condition our adapter uses: attribute_not_exists(pk) OR #e <= :now
-      if (input.ConditionExpression !== 'attribute_not_exists(pk) OR #e <= :now') {
-        throw new Error(`Unsupported condition: ${input.ConditionExpression}`);
-      }
-      const existing = items.get(key);
-      const now = Number(input.ExpressionAttributeValues?.[':now']?.N);
-      const expiredAt = existing?.e?.N === undefined ? undefined : Number(existing.e.N);
-      if (existing && !(expiredAt !== undefined && expiredAt <= now)) {
-        throw new ConditionalCheckFailedException({
-          message: 'The conditional request failed',
-          $metadata: {},
-        });
-      }
+    const existing = items.get(key);
+    const values = input.ExpressionAttributeValues ?? {};
+    const now = Number(values[':now']?.N);
+    const expiredAt = existing?.e?.N === undefined ? undefined : Number(existing.e.N);
+    const live = existing !== undefined && !(expiredAt !== undefined && expiredAt <= now);
+    // Only the two conditions our adapter uses.
+    if (input.ConditionExpression === 'attribute_not_exists(pk) OR #e <= :now') {
+      if (live) throw conditionFailed();
+    } else if (
+      input.ConditionExpression === '#ver = :ver AND (attribute_not_exists(#e) OR #e > :now)'
+    ) {
+      if (!existing || existing.ver?.S !== values[':ver']?.S || !live) throw conditionFailed();
+    } else if (input.ConditionExpression === VALUE_CONDITION) {
+      if (!existing || existing.v?.S !== values[':expected']?.S || !live) throw conditionFailed();
+    } else if (input.ConditionExpression) {
+      throw new Error(`Unsupported condition: ${input.ConditionExpression}`);
     }
     items.set(key, structuredClone(item));
     return {};
@@ -69,8 +79,19 @@ export function fakeDynamo(options: { pageSize?: number } = {}): FakeDynamo {
 
   mock.on(DeleteItemCommand).callsFake((input: DeleteItemCommand['input']) => {
     const key = input.Key ?? {};
-    items.delete(itemKey(key.pk?.S ?? '', key.sk?.S ?? ''));
-    return {};
+    const id = itemKey(key.pk?.S ?? '', key.sk?.S ?? '');
+    const old = items.get(id);
+    if (input.ConditionExpression === VALUE_CONDITION) {
+      const values = input.ExpressionAttributeValues ?? {};
+      const expiredAt = old?.e?.N === undefined ? undefined : Number(old.e.N);
+      const live =
+        old !== undefined && !(expiredAt !== undefined && expiredAt <= Number(values[':now']?.N));
+      if (!old || old.v?.S !== values[':expected']?.S || !live) throw conditionFailed();
+    } else if (input.ConditionExpression) {
+      throw new Error(`Unsupported condition: ${input.ConditionExpression}`);
+    }
+    items.delete(id);
+    return input.ReturnValues === 'ALL_OLD' && old ? { Attributes: structuredClone(old) } : {};
   });
 
   mock.on(QueryCommand).callsFake((input: QueryCommand['input']) => {
@@ -125,7 +146,17 @@ export function fakeDynamo(options: { pageSize?: number } = {}): FakeDynamo {
 
 export interface FakeS3 {
   client: S3Client;
-  objects: Map<string, { body: Uint8Array; contentType?: string; cacheControl?: string }>;
+  objects: Map<
+    string,
+    {
+      body: Uint8Array;
+      contentType?: string;
+      cacheControl?: string;
+      contentDisposition?: string;
+      metadata: Record<string, string>;
+      etag: string;
+    }
+  >;
 }
 
 export function fakeS3(bucket: string): FakeS3 {
@@ -136,6 +167,12 @@ export function fakeS3(bucket: string): FakeS3 {
     if (name !== bucket) throw new Error(`Unexpected bucket ${name}`);
   };
 
+  const preconditionFailed = () =>
+    Object.assign(new Error('At least one of the pre-conditions you specified did not hold'), {
+      name: 'PreconditionFailed',
+      $metadata: { httpStatusCode: 412 },
+    });
+
   mock.on(PutObjectCommand).callsFake((input: PutObjectCommand['input']) => {
     checkBucket(input.Bucket);
     const body = input.Body;
@@ -143,12 +180,28 @@ export function fakeS3(bucket: string): FakeS3 {
     if (typeof body === 'string') bytes = new TextEncoder().encode(body);
     else if (body instanceof Uint8Array) bytes = body.slice();
     else throw new Error('Fake S3 only accepts string or Uint8Array bodies');
+    const existing = objects.get(input.Key ?? '');
+    if (input.IfNoneMatch === '*' && existing) throw preconditionFailed();
+    if (input.IfMatch !== undefined) {
+      if (!existing) {
+        throw new NoSuchKey({
+          message: 'The specified key does not exist.',
+          $metadata: { httpStatusCode: 404 },
+        });
+      }
+      if (existing.etag !== input.IfMatch) throw preconditionFailed();
+    }
+    // S3's ETag for a single-part upload: the quoted MD5 of the body.
+    const etag = `"${createHash('md5').update(bytes).digest('hex')}"`;
     objects.set(input.Key ?? '', {
       body: bytes,
       contentType: input.ContentType,
       cacheControl: input.CacheControl,
+      contentDisposition: input.ContentDisposition,
+      metadata: { ...input.Metadata },
+      etag,
     });
-    return {};
+    return { ETag: etag };
   });
 
   mock.on(GetObjectCommand).callsFake((input: GetObjectCommand['input']) => {
@@ -163,11 +216,24 @@ export function fakeS3(bucket: string): FakeS3 {
     return {
       Body: sdkStreamMixin(Readable.from([Buffer.from(object.body)])),
       ContentType: object.contentType,
+      CacheControl: object.cacheControl,
+      Metadata: { ...object.metadata },
+      ETag: object.etag,
     };
   });
 
   mock.on(DeleteObjectCommand).callsFake((input: DeleteObjectCommand['input']) => {
     checkBucket(input.Bucket);
+    const existing = objects.get(input.Key ?? '');
+    if (input.IfMatch !== undefined) {
+      if (!existing) {
+        throw new NoSuchKey({
+          message: 'The specified key does not exist.',
+          $metadata: { httpStatusCode: 404 },
+        });
+      }
+      if (existing.etag !== input.IfMatch) throw preconditionFailed();
+    }
     objects.delete(input.Key ?? '');
     return {};
   });

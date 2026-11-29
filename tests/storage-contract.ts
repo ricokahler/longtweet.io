@@ -58,6 +58,119 @@ export function kvContract(
       expect(await kv.get('handles/local:rico')).toEqual({ userId: 'a' });
     });
 
+    it('compare-and-set writes only at the expected version', async () => {
+      const { kv } = await setup();
+      expect(await kv.getVersioned('users/u1')).toBeNull();
+      await kv.set('users/u1', { n: 1 });
+      const first = await kv.getVersioned<{ n: number }>('users/u1');
+      expect(first?.value).toEqual({ n: 1 });
+      expect(first?.version).toBeTruthy();
+      expect(await kv.setIfVersion('users/u1', { n: 2 }, first?.version ?? '')).toBe(true);
+      // The old version no longer matches: a second writer that read v1 loses.
+      expect(await kv.setIfVersion('users/u1', { n: 3 }, first?.version ?? '')).toBe(false);
+      const second = await kv.getVersioned<{ n: number }>('users/u1');
+      expect(second?.value).toEqual({ n: 2 });
+      expect(second?.version).not.toBe(first?.version);
+      expect(await kv.setIfVersion('users/missing', { n: 1 }, second?.version ?? '')).toBe(false);
+      expect(await kv.get('users/missing')).toBeNull();
+    });
+
+    it('compare-and-set fails once the value expired or was deleted', async () => {
+      const { kv, clock } = await setup();
+      await kv.set('x-login/a', { n: 1 }, { expiresAt: clock.now() + 1000 });
+      const v = await kv.getVersioned('x-login/a');
+      clock.advance(1000);
+      expect(await kv.setIfVersion('x-login/a', { n: 2 }, v?.version ?? '')).toBe(false);
+      await kv.set('users/u2', { n: 1 });
+      const u = await kv.getVersioned('users/u2');
+      await kv.delete('users/u2');
+      expect(await kv.setIfVersion('users/u2', { n: 2 }, u?.version ?? '')).toBe(false);
+    });
+
+    it('only one racing compare-and-set wins', async () => {
+      const { kv } = await setup();
+      await kv.set('users/u1', { n: 0 });
+      const v = await kv.getVersioned('users/u1');
+      const results = await Promise.all(
+        [1, 2, 3, 4, 5].map((n) => kv.setIfVersion('users/u1', { n }, v?.version ?? '')),
+      );
+      expect(results.filter(Boolean)).toHaveLength(1);
+    });
+
+    it('compare-and-set by value, ignoring key order', async () => {
+      const { kv } = await setup();
+      await kv.set('posts/abc123xyz', {
+        b: 2,
+        a: 1,
+        nested: { y: 1, x: [1, 2] },
+        '10': 'x',
+        '2': 'y',
+      });
+      const current = await kv.get<Record<string, unknown>>('posts/abc123xyz');
+      const reordered: Record<string, unknown> = {
+        nested: { x: [1, 2], y: 1 },
+        a: 1,
+        b: 2,
+        '2': 'y',
+        '10': 'x',
+      };
+      expect(
+        await kv.setIfValue<Record<string, unknown>>('posts/abc123xyz', reordered, { a: 3 }),
+      ).toBe(true);
+      expect(await kv.get('posts/abc123xyz')).toEqual({ a: 3 });
+      // The old value no longer matches.
+      expect(await kv.setIfValue('posts/abc123xyz', current, { a: 4 })).toBe(false);
+      expect(await kv.setIfValue('posts/missing00', { a: 3 }, { a: 5 })).toBe(false);
+      expect(await kv.get('posts/missing00')).toBeNull();
+    });
+
+    it('conditional delete by value', async () => {
+      const { kv, clock } = await setup();
+      await kv.set('posts/abc123xyz', { a: 1 });
+      expect(await kv.deleteIfValue('posts/abc123xyz', { a: 2 })).toBe(false);
+      expect(await kv.get('posts/abc123xyz')).toEqual({ a: 1 });
+      expect(await kv.deleteIfValue('posts/abc123xyz', { a: 1 })).toBe(true);
+      expect(await kv.get('posts/abc123xyz')).toBeNull();
+      expect(await kv.deleteIfValue('posts/abc123xyz', { a: 1 })).toBe(false);
+      await kv.set('sessions/old', { a: 1 }, { expiresAt: clock.now() + 5 });
+      clock.advance(5);
+      expect(await kv.deleteIfValue('sessions/old', { a: 1 })).toBe(false);
+    });
+
+    it('only one racing compare-and-set by value wins', async () => {
+      const { kv } = await setup();
+      await kv.set('posts/abc123xyz', { n: 0 });
+      const results = await Promise.all(
+        [1, 2, 3, 4].map((n) => kv.setIfValue('posts/abc123xyz', { n: 0 }, { n })),
+      );
+      expect(results.filter(Boolean)).toHaveLength(1);
+    });
+
+    it('take returns the value to exactly one of several racing callers', async () => {
+      const { kv } = await setup();
+      await kv.set('x-login/state', { secret: 's' });
+      const results = await Promise.all([1, 2, 3, 4].map(() => kv.take('x-login/state')));
+      expect(results.filter((r) => r !== null)).toEqual([{ secret: 's' }]);
+      expect(await kv.get('x-login/state')).toBeNull();
+      expect(await kv.take('x-login/state')).toBeNull();
+    });
+
+    it('take treats an expired value as missing and removes it', async () => {
+      const { kv, clock } = await setup();
+      await kv.set('x-login/old', { secret: 's' }, { expiresAt: clock.now() + 10 });
+      clock.advance(10);
+      expect(await kv.take('x-login/old')).toBeNull();
+      expect(await kv.list('x-login/')).toEqual([]);
+    });
+
+    it('only one racing setIfAbsent wins', async () => {
+      const { kv } = await setup();
+      const results = await Promise.all(
+        ['a', 'b', 'c', 'd'].map((id) => kv.setIfAbsent('handles/local:same', { userId: id })),
+      );
+      expect(results.filter(Boolean)).toHaveLength(1);
+    });
+
     it('treats expired items as missing, including for setIfAbsent and list', async () => {
       const { kv, clock } = await setup();
       await kv.set('sessions/abc', { userId: 'u1' }, { expiresAt: clock.now() + 1000 });
@@ -146,6 +259,80 @@ export function blobContract(name: string, create: () => BlobStore | Promise<Blo
       await blobs.delete('posts/abc123xyz');
       expect(await blobs.get('posts/abc123xyz')).toBeNull();
       await expect(blobs.delete('posts/abc123xyz')).resolves.toBeUndefined();
+    });
+
+    it('put-if-absent writes once', async () => {
+      const blobs = await create();
+      expect(await blobs.putIfAbsent('posts/abc123xyz', 'first')).toBe(true);
+      expect(await blobs.putIfAbsent('posts/abc123xyz', 'second')).toBe(false);
+      expect(new TextDecoder().decode((await blobs.get('posts/abc123xyz')) ?? undefined)).toBe(
+        'first',
+      );
+      const racing = await Promise.all(
+        ['a', 'b', 'c'].map((body) => blobs.putIfAbsent('posts/race00000', body)),
+      );
+      expect(racing.filter(Boolean)).toHaveLength(1);
+    });
+
+    it('reads the body with its ETag and metadata', async () => {
+      const blobs = await create();
+      expect(await blobs.read('posts/missing00')).toBeNull();
+      await blobs.put('posts/abc123xyz', 'hello', {
+        contentType: 'text/html; charset=utf-8',
+        cacheControl: 'public, max-age=60',
+        metadata: { 'lt-write-id': 'w-1' },
+      });
+      const object = await blobs.read('posts/abc123xyz');
+      expect(new TextDecoder().decode(object?.body)).toBe('hello');
+      // The quoted MD5 of the body, like an S3 single-part ETag.
+      expect(object?.etag).toBe('"5d41402abc4b2a76b9719d911017c592"');
+      expect(object?.metadata).toEqual({ 'lt-write-id': 'w-1' });
+      expect(object?.contentType).toBe('text/html; charset=utf-8');
+      expect(object?.cacheControl).toBe('public, max-age=60');
+    });
+
+    it('conditional write: if-none-match * and if-match etag', async () => {
+      const blobs = await create();
+      expect(
+        await blobs.write('posts/abc123xyz', 'v1', {
+          ifNoneMatch: '*',
+          metadata: { 'lt-write-id': 'a' },
+        }),
+      ).toBe(true);
+      expect(await blobs.write('posts/abc123xyz', 'v2', { ifNoneMatch: '*' })).toBe(false);
+      const first = await blobs.read('posts/abc123xyz');
+      expect(
+        await blobs.write('posts/abc123xyz', 'v2', {
+          ifMatch: first?.etag ?? '',
+          metadata: { 'lt-write-id': 'b' },
+        }),
+      ).toBe(true);
+      // The old ETag no longer matches: a second writer that read v1 loses.
+      expect(await blobs.write('posts/abc123xyz', 'v3', { ifMatch: first?.etag ?? '' })).toBe(
+        false,
+      );
+      const second = await blobs.read('posts/abc123xyz');
+      expect(new TextDecoder().decode(second?.body)).toBe('v2');
+      expect(second?.metadata).toEqual({ 'lt-write-id': 'b' });
+      expect(await blobs.write('posts/missing00', 'x', { ifMatch: second?.etag ?? '' })).toBe(
+        false,
+      );
+      expect(await blobs.get('posts/missing00')).toBeNull();
+      // An unconditional write through write() also works.
+      expect(await blobs.write('posts/plain0000', 'p', {})).toBe(true);
+    });
+
+    it('conditional delete: only at the expected ETag', async () => {
+      const blobs = await create();
+      await blobs.put('posts/abc123xyz', 'v1');
+      const v1 = await blobs.read('posts/abc123xyz');
+      await blobs.put('posts/abc123xyz', 'v2');
+      expect(await blobs.deleteIfMatch('posts/abc123xyz', v1?.etag ?? '')).toBe(false);
+      expect(await blobs.get('posts/abc123xyz')).not.toBeNull();
+      const v2 = await blobs.read('posts/abc123xyz');
+      expect(await blobs.deleteIfMatch('posts/abc123xyz', v2?.etag ?? '')).toBe(true);
+      expect(await blobs.get('posts/abc123xyz')).toBeNull();
+      expect(await blobs.deleteIfMatch('posts/abc123xyz', v2?.etag ?? '')).toBe(false);
     });
 
     it('keeps keys that differ only in case apart', async () => {
