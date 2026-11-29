@@ -30,6 +30,7 @@ function setup(overrides: Partial<AppConfig> = {}, deps: Partial<AppDeps> = {}) 
   const logLines: string[] = [];
   let ip = '203.0.113.7';
   const config: AppConfig = {
+    stage: 'test',
     siteName: 'Long Tweet',
     siteUrl: SITE,
     signups: 'open',
@@ -94,6 +95,7 @@ describe('config and health', () => {
     const { call } = setup({ signups: 'closed', x: { consumerKey: 'k', consumerSecret: 's' } });
     const response = await call('GET', '/api/config');
     expect(await response.json()).toEqual({
+      stage: 'test',
       siteName: 'Long Tweet',
       signIn: { local: true, localSignUp: false, x: true },
       limits: { titleMax: 500, markdownMax: 300000 },

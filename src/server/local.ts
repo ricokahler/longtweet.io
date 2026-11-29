@@ -23,6 +23,14 @@ import { LEGACY_PREFIX, routeRequest } from '../shared/routing';
 //   npm start       serves the built app from dist/client (run npm run build first)
 
 const ROOT = fileURLToPath(new URL('../../', import.meta.url));
+
+// Settings from .env (see .env.example), without overriding the shell's.
+try {
+  process.loadEnvFile(path.join(ROOT, '.env'));
+} catch {
+  // No .env file: defaults and the shell environment apply.
+}
+
 const dev = process.argv.includes('--dev');
 const port = Number(process.env.PORT ?? 3000);
 const host = process.env.HOST ?? '127.0.0.1';
@@ -31,6 +39,8 @@ const clientDir = path.join(ROOT, 'dist', 'client');
 
 const config: AppConfig = {
   ...baseConfigFromEnv(process.env),
+  // Never report a deployed stage name from a local server.
+  stage: 'local',
   x:
     process.env.X_CONSUMER_KEY && process.env.X_CONSUMER_SECRET
       ? { consumerKey: process.env.X_CONSUMER_KEY, consumerSecret: process.env.X_CONSUMER_SECRET }

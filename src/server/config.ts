@@ -1,6 +1,8 @@
 import type { XConsumer } from './auth/x';
 
 export interface AppConfig {
+  /** Deployment stage, for example "staging" (from STAGE; "local" for the local server). */
+  stage: string;
   siteName: string;
   /** Public origin without trailing slash. Null means "use the request's origin". */
   siteUrl: string | null;
@@ -36,6 +38,7 @@ export function baseConfigFromEnv(env: NodeJS.ProcessEnv): Omit<AppConfig, 'x'> 
     throw new Error('SIGNUPS must be "open" or "closed"');
   }
   return {
+    stage: env.STAGE?.trim() || 'local',
     siteName: env.SITE_NAME?.trim() || 'Long Tweet',
     siteUrl: normalizeSiteUrl(env.SITE_URL),
     signups,

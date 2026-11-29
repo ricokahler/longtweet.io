@@ -296,11 +296,18 @@ export class LongTweetStack extends Stack {
       ],
       priceClass: cloudfront.PriceClass[priceClassKey(config.priceClass)],
       httpVersion: cloudfront.HttpVersion.HTTP2_AND_3,
-      minimumProtocolVersion: cloudfront.SecurityPolicyProtocol.TLS_V1_2_2021,
       enableIpv6: true,
       // No access logs: Long Tweet does not track readers.
       enableLogging: false,
-      ...(config.domain && certificate ? { domainNames: [config.domain.name], certificate } : {}),
+      // TLS 1.2+ applies with a custom certificate; the default cloudfront.net
+      // certificate has a fixed policy.
+      ...(config.domain && certificate
+        ? {
+            domainNames: [config.domain.name],
+            certificate,
+            minimumProtocolVersion: cloudfront.SecurityPolicyProtocol.TLS_V1_2_2021,
+          }
+        : {}),
     });
 
     this.siteUrl = knownSiteUrl ?? `https://${this.distribution.distributionDomainName}`;

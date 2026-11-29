@@ -80,6 +80,7 @@ export function AppProvider({ children }: { children: ComponentChildren }) {
       .then(setConfig)
       .catch(() =>
         setConfig({
+          stage: 'unknown',
           siteName: 'Long Tweet',
           signIn: { local: true, localSignUp: true, x: false },
           limits: { titleMax: 500, markdownMax: 300_000 },

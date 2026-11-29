@@ -105,6 +105,11 @@ export interface SessionResponse {
 }
 
 export interface PublicConfig {
+  /**
+   * Deployment stage, for example "staging". Load tests read it and refuse
+   * to run unless it is "staging".
+   */
+  stage: string;
   siteName: string;
   signIn: {
     local: boolean;

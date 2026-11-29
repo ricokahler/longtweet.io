@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { App } from 'aws-cdk-lib';
@@ -12,8 +12,15 @@ import { LongTweetStack } from '../lib/longtweet-stack';
 
 let webAssetsDir: string;
 
+// Synthesize with the same feature flags the CDK CLI uses (cdk.json).
+const CDK_CONTEXT = (
+  JSON.parse(readFileSync(new URL('../../cdk.json', import.meta.url), 'utf8')) as {
+    context: Record<string, unknown>;
+  }
+).context;
+
 function synth(config: StageConfig, onStack?: (stack: LongTweetStack) => void) {
-  const app = new App();
+  const app = new App({ context: CDK_CONTEXT });
   const stack = new LongTweetStack(app, stackName(config.stage), {
     config,
     webAssetsDir,

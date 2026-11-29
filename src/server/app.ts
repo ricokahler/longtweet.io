@@ -235,6 +235,7 @@ export function createApp(deps: AppDeps): Hono<AppEnv> {
 
   app.get('/api/config', (c) => {
     const body: PublicConfig = {
+      stage: config.stage,
       siteName: config.siteName,
       signIn: { local: true, localSignUp: config.signups === 'open', x: config.x !== null },
       limits: { titleMax: LIMITS.titleMax, markdownMax: LIMITS.markdownMax },

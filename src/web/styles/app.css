@@ -51,6 +51,7 @@
 }
 
 .brand {
+  white-space: nowrap;
   font-weight: 700;
   font-size: 1.15rem;
   color: var(--color-text);
@@ -61,6 +62,7 @@
 .footer-links {
   display: flex;
   flex-wrap: wrap;
+  justify-content: flex-end;
   align-items: center;
   gap: var(--space-4);
   list-style: none;
@@ -102,6 +104,21 @@
   display: inline-flex;
   align-items: center;
   gap: var(--space-2);
+}
+
+@media (max-width: 480px) {
+  .header-row {
+    gap: var(--space-2);
+  }
+
+  .nav-list {
+    gap: var(--space-3);
+    font-size: var(--text-small);
+  }
+
+  .nav-list .button {
+    padding: var(--space-1) var(--space-3);
+  }
 }
 
 /* Controls -------------------------------------------------------------- */
