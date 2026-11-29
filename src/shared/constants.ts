@@ -3,6 +3,7 @@
 export const APP_PREFIX = 'app/';
 export const POSTS_PREFIX = 'posts/';
 export const CONTENT_PREFIX = 'content/';
+export const EXPORTS_PREFIX = 'exports/';
 
 export function pageKey(postId: string): string {
   return `${POSTS_PREFIX}${postId}`;
@@ -12,16 +13,21 @@ export function contentKey(postId: string): string {
   return `${CONTENT_PREFIX}${postId}.json`;
 }
 
+/** Header CloudFront adds to every API request; the API rejects requests without it. */
+export const ORIGIN_SECRET_HEADER = 'x-origin-verify';
+
 /** Parameter Store path for a stage, for example /longtweet/staging. */
 export function ssmPrefix(stage: string): string {
   return `/longtweet/${stage}`;
 }
 
 /**
- * Post pages: one hour in browsers, a year in CloudFront. Deleting a post
- * invalidates it in CloudFront.
+ * Post pages: CloudFront keeps them for a year (s-maxage) and drops them when
+ * a post is deleted (invalidation). Browsers must revalidate every time
+ * (max-age=0, must-revalidate), so a deleted post does not linger in a
+ * reader's cache; revalidation is a cheap 304 from the edge.
  */
-export const POST_CACHE_CONTROL = 'public, max-age=3600, s-maxage=31536000';
+export const POST_CACHE_CONTROL = 'public, max-age=0, must-revalidate, s-maxage=31536000';
 
 export const ROBOTS_NOINDEX = 'noindex, nofollow';
 

@@ -40,11 +40,18 @@ describe('catalogs', () => {
       for (const category of categories) {
         expect(message[category], `${locale} ${key} ${category}`).toBeTypeOf('string');
       }
-      // A form may leave out a placeholder (a singular form often spells out
-      // "one"), but never invent one.
-      const allowed = placeholders(message.other);
-      for (const form of Object.values(message)) {
-        for (const name of placeholders(form)) expect(allowed, `${locale} ${key}`).toContain(name);
+      // Every form uses exactly the English placeholders. The only exception:
+      // a "zero" or "one" form may spell the number out instead of {count}
+      // ("Nenhuma publicação", "tu única publicación").
+      const english = placeholders(CATALOGS.en[key]);
+      for (const [category, form] of Object.entries(message)) {
+        const used = placeholders(form);
+        const mayDropCount = category === 'zero' || category === 'one';
+        const expected =
+          mayDropCount && !used.includes('count')
+            ? english.filter((name) => name !== 'count')
+            : english;
+        expect(used, `${locale} ${key} ${category}`).toEqual(expected);
       }
     }
   });

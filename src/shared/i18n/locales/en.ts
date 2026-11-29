@@ -108,6 +108,8 @@ export const en = {
   'posts.accountDeleted': 'Your account and posts were deleted.',
 
   // Post page (rendered once at publish time, in the author's interface language)
+  'export.empty': 'You have no posts yet.',
+  'posts.deletingAccount': 'Deleting your account. This can take up to a minute…',
   'post.untitled': 'Post by @{handle}',
   'post.yours': 'This is your post. Only you can see these buttons.',
   'post.delete': 'Delete',
@@ -158,7 +160,7 @@ export const en = {
   'privacy.control':
     'You can delete any post at any time, download all your posts as a zip file, and delete your account with everything in it from the My posts page.',
   'privacy.backups':
-    'Deleted posts disappear from the site right away and are removed from backups within 30 days.',
+    'Deleting a post takes it off the site within a few minutes, while caches clear. Backups keep deleted posts and accounts for up to 35 days, then they are gone.',
   'privacy.contact': 'Questions? Open an issue on the project page.',
 
   // Terms
@@ -191,5 +193,7 @@ export const en = {
   'errors.x_failed': 'We could not finish signing in with X. Please try again.',
   'errors.payload_too_large': 'The post is too large to send.',
   'errors.internal': 'Something went wrong on our side. Please try again.',
+  'errors.account_deleting': 'This account is being deleted.',
+  'errors.forbidden': 'This request is not allowed.',
   'errors.network': 'We could not reach the server. Check your connection and try again.',
 } satisfies Record<string, Message>;

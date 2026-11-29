@@ -115,6 +115,8 @@ export const ptBR: Catalog = {
   },
   'posts.accountDeleted': 'Sua conta e suas publicações foram apagadas.',
 
+  'export.empty': 'Você ainda não tem publicações.',
+  'posts.deletingAccount': 'Apagando sua conta. Isso pode levar até um minuto…',
   'post.untitled': 'Publicação de @{handle}',
   'post.yours': 'Esta publicação é sua. Só você vê estes botões.',
   'post.delete': 'Apagar',
@@ -163,7 +165,7 @@ export const ptBR: Catalog = {
   'privacy.control':
     'Você pode apagar qualquer publicação quando quiser, baixar todas as suas publicações em um arquivo zip e apagar sua conta com tudo o que ela tem na página Minhas publicações.',
   'privacy.backups':
-    'As publicações apagadas somem do site na hora e são removidas dos backups em até 30 dias.',
+    'Uma publicação apagada sai do site em poucos minutos, enquanto os caches são limpos. Os backups guardam publicações e contas apagadas por até 35 dias e depois as removem.',
   'privacy.contact': 'Dúvidas? Abra uma issue na página do projeto.',
 
   'terms.title': 'Termos',
@@ -195,5 +197,7 @@ export const ptBR: Catalog = {
   'errors.x_failed': 'Não conseguimos concluir a entrada com o X. Tente de novo.',
   'errors.payload_too_large': 'A publicação é grande demais para enviar.',
   'errors.internal': 'Algo deu errado do nosso lado. Tente de novo.',
+  'errors.account_deleting': 'Esta conta está sendo apagada.',
+  'errors.forbidden': 'Esta requisição não é permitida.',
   'errors.network': 'Não conseguimos falar com o servidor. Confira sua conexão e tente de novo.',
 };

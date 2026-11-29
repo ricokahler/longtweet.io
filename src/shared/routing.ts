@@ -78,6 +78,8 @@ export var RESERVED_NAMES: string[] = [
   'app',
   'content',
   'legacy',
+  'exports',
+  'healthchk',
 ];
 
 // New post ids are exactly 9 characters from [A-Za-z0-9_-]. The 2020 site
@@ -86,6 +88,12 @@ export var RESERVED_NAMES: string[] = [
 export var POST_ID_PATTERN: RegExp = /^[A-Za-z0-9_-]{7,14}$/;
 
 export var APP_INDEX_KEY = 'app/index.html';
+
+// A synthetic post page for uptime checks: rendered by the same renderer at
+// build time and deployed with the app (so site deploys still never write
+// under posts/). Reserved, so no real post can take the id.
+export var HEALTH_FIXTURE_ID = 'healthchk';
+export var HEALTH_FIXTURE_KEY = 'app/healthchk.html';
 export var NOT_FOUND_KEY = 'app/404.html';
 export var POSTS_PREFIX = 'posts/';
 
@@ -144,11 +152,31 @@ export function routeRequest(uri: string): Route {
   }
 
   var name = uri.slice(1);
+  if (name === HEALTH_FIXTURE_ID) {
+    return { kind: 'post', key: HEALTH_FIXTURE_KEY, id: HEALTH_FIXTURE_ID };
+  }
   if (isPostId(name)) {
     return { kind: 'post', key: postKey(name), id: name };
   }
 
   return { kind: 'notFound', key: NOT_FOUND_KEY };
+}
+
+/**
+ * The Location for a canonical redirect, keeping the query string (for
+ * example the oauth_token and oauth_verifier X adds to /callback/).
+ * `query` is the raw query string without "?".
+ */
+export function redirectLocation(path: string, query: string): string {
+  return query ? path + '?' + query : path;
+}
+
+/**
+ * True for the internal error page. CloudFront fetches it to answer 404s;
+ * a viewer asking for it directly gets status 404 too.
+ */
+export function isNotFoundPage(uri: string): boolean {
+  return uri === '/' + NOT_FOUND_KEY;
 }
 
 // Used by the SPA router so links to post pages do a full page load.

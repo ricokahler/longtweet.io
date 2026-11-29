@@ -1,6 +1,8 @@
 import { unzipSync, strFromU8 } from 'fflate';
 import { describe, expect, it, vi } from 'vitest';
-import { createMemoryStorage } from './adapters/memory';
+import { randomBytes } from 'node:crypto';
+import { createMemoryStorage, type MemoryBlobStore } from './adapters/memory';
+import type { BlobStore } from './adapters/types';
 import { createApp, type AppDeps } from './app';
 import {
   ACCESS_TOKEN_URL,
@@ -16,7 +18,62 @@ import type { PostSummary, SessionResponse } from '../shared/types';
 
 const SITE = 'https://longtweet.example';
 
-function setup(overrides: Partial<AppConfig> = {}, deps: Partial<AppDeps> = {}) {
+type Call = (
+  method: string,
+  path: string,
+  options?: { body?: unknown; token?: string },
+) => Promise<Response>;
+
+/** Asks for an export link, follows it (the local store serves it), and unzips. */
+async function downloadExport(call: Call, token: string, query = '') {
+  const response = await call('GET', `/api/me/export${query}`, { token });
+  expect(response.status).toBe(200);
+  const link = (await response.json()) as { url: string; expiresAt: string; fileName: string };
+  expect(link.url).toMatch(/^\/api\/exports\/[A-Za-z0-9_-]{32}$/);
+  const archive = await call('GET', link.url);
+  expect(archive.status).toBe(200);
+  expect(archive.headers.get('Content-Type')).toBe('application/zip');
+  expect(archive.headers.get('Content-Disposition')).toBe(
+    `attachment; filename="${link.fileName}"`,
+  );
+  return unzipSync(new Uint8Array(await archive.arrayBuffer()));
+}
+
+/** Lets a test pause or fail blob writes and deletes. */
+interface BlobHooks {
+  beforePut?: (key: string) => Promise<void> | void;
+  beforeDelete?: (key: string) => Promise<void> | void;
+}
+
+function hookedBlobs(blobs: MemoryBlobStore, hooks: BlobHooks): BlobStore {
+  return {
+    put: async (key, body, options) => {
+      await hooks.beforePut?.(key);
+      await blobs.put(key, body, options);
+    },
+    get: (key) => blobs.get(key),
+    delete: async (key) => {
+      await hooks.beforeDelete?.(key);
+      await blobs.delete(key);
+    },
+    putIfAbsent: (key, body, options) => blobs.putIfAbsent(key, body, options),
+    read: (key) => blobs.read(key),
+    write: async (key, body, options) => {
+      await hooks.beforePut?.(key);
+      return blobs.write(key, body, options);
+    },
+    deleteIfMatch: async (key, etag) => {
+      await hooks.beforeDelete?.(key);
+      return blobs.deleteIfMatch(key, etag);
+    },
+  };
+}
+
+function setup(
+  overrides: Partial<AppConfig> = {},
+  deps: Partial<AppDeps> = {},
+  hooks: BlobHooks = {},
+) {
   let now = Date.parse('2026-11-29T12:00:00Z');
   const clock = { now: () => now, advance: (ms: number) => (now += ms) };
   const storage = createMemoryStorage(clock.now);
@@ -40,6 +97,7 @@ function setup(overrides: Partial<AppConfig> = {}, deps: Partial<AppDeps> = {}) 
   };
   const app = createApp({
     ...storage,
+    blobs: hookedBlobs(storage.blobs, hooks),
     config,
     rateLimiter: new MemoryRateLimiter(clock.now),
     cdn,
@@ -351,13 +409,7 @@ describe('posts', () => {
       id: string;
     };
 
-    const response = await call('GET', '/api/me/export', { token });
-    expect(response.status).toBe(200);
-    expect(response.headers.get('Content-Type')).toBe('application/zip');
-    expect(response.headers.get('Content-Disposition')).toBe(
-      'attachment; filename="longtweet-rico-2026-11-30.zip"',
-    );
-    const files = unzipSync(new Uint8Array(await response.arrayBuffer()));
+    const files = await downloadExport(call, token);
     expect(Object.keys(files).sort()).toEqual([`2026-11-29-${a.id}.md`, `2026-11-30-${b.id}.md`]);
     expect(strFromU8(files[`2026-11-29-${a.id}.md`] ?? new Uint8Array())).toBe(
       [
@@ -480,6 +532,7 @@ describe('sign in with X', () => {
       providerId: '987520772',
       handle: 'rico_kahler',
       createdAt: '2026-11-29T12:00:00.000Z',
+      lastSignInAt: '2026-11-29T12:00:00.000Z',
     });
     expect(await storage.kv.get('handles/x:rico_kahler')).toEqual({ userId: 'x-987520772' });
 
@@ -611,5 +664,262 @@ describe('logs', () => {
     const { call, logLines } = setup();
     await call('GET', '/api/does-not-exist');
     expect(JSON.parse(logLines.at(-1) ?? '{}')).toMatchObject({ route: 'unmatched', status: 404 });
+  });
+});
+
+describe('health', () => {
+  it('answers without auth and reports the stage', async () => {
+    const { call } = setup();
+    const response = await call('GET', '/api/health');
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({ ok: true, stage: 'test' });
+  });
+});
+
+describe('origin secret', () => {
+  it('turns away requests that did not come through CloudFront', async () => {
+    const { app } = setup({}, { originSecret: 'cloudfront-only-secret' });
+    const health = (headers: Record<string, string> = {}) =>
+      app.request(`${SITE}/api/health`, { headers });
+    expect((await health()).status).toBe(403);
+    expect(await (await health()).json()).toEqual({ error: 'forbidden' });
+    expect((await health({ 'x-origin-verify': 'wrong' })).status).toBe(403);
+    expect((await health({ 'x-origin-verify': 'cloudfront-only-secret-but-longer' })).status).toBe(
+      403,
+    );
+    expect((await health({ 'x-origin-verify': 'cloudfront-only-secret' })).status).toBe(200);
+  });
+
+  it('checks every route, including sign-in, before doing any work', async () => {
+    const { app, storage } = setup({}, { originSecret: 'cloudfront-only-secret' });
+    const response = await app.request(`${SITE}/api/auth/local/sign-up`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ handle: 'sneaky', password: 'long enough' }),
+    });
+    expect(response.status).toBe(403);
+    expect(await storage.kv.get('handles/local:sneaky')).toBeNull();
+  });
+});
+
+describe('sign in with X, concurrency', () => {
+  it('lets only one of two simultaneous callbacks with the same state succeed', async () => {
+    const fetchMock = vi.fn<FetchLike>((url) => {
+      if (url === REQUEST_TOKEN_URL) {
+        return Promise.resolve(
+          new Response('oauth_token=req&oauth_token_secret=s&oauth_callback_confirmed=true'),
+        );
+      }
+      if (url === ACCESS_TOKEN_URL) {
+        return Promise.resolve(
+          new Response('oauth_token=u&oauth_token_secret=us&user_id=42&screen_name=someone'),
+        );
+      }
+      return Promise.resolve(Response.json({ id_str: '42', screen_name: 'someone' }));
+    });
+    const { call, storage } = setup(
+      { x: { consumerKey: 'ck', consumerSecret: 'cs' } },
+      { fetch: fetchMock },
+    );
+    const { state } = (await (await call('POST', '/api/auth/x/start', { body: {} })).json()) as {
+      state: string;
+    };
+    const body = { state, oauthToken: 'req', oauthVerifier: 'v' };
+    const results = await Promise.all([
+      call('POST', '/api/auth/x/callback', { body }),
+      call('POST', '/api/auth/x/callback', { body }),
+    ]);
+    expect(results.map((r) => r.status).sort()).toEqual([200, 400]);
+    expect(fetchMock.mock.calls.filter(([url]) => url === ACCESS_TOKEN_URL)).toHaveLength(1);
+    expect(await storage.kv.list('x-login/')).toEqual([]);
+  });
+});
+
+describe('account deletion under concurrency and failure', () => {
+  function gate() {
+    let release: () => void = () => undefined;
+    let reached: () => void = () => undefined;
+    const atGate = new Promise<void>((resolve) => (reached = resolve));
+    const open = new Promise<void>((resolve) => (release = resolve));
+    return { atGate, open, release: () => release(), reach: () => reached() };
+  }
+
+  it('a publish in flight when deletion starts removes its own post, and deletion waits for it', async () => {
+    const pageWrite = gate();
+    const { call, signUp, publish, storage } = setup(
+      {},
+      {},
+      {
+        beforePut: async (key) => {
+          if (key.startsWith('posts/')) {
+            pageWrite.reach();
+            await pageWrite.open;
+          }
+        },
+      },
+    );
+    const { token, user } = await signUp('rico');
+    const inFlight = publish(token);
+    await pageWrite.atGate;
+
+    const first = await call('DELETE', '/api/me', { token });
+    expect(first.status).toBe(202);
+    expect(Number(first.headers.get('Retry-After'))).toBeGreaterThan(0);
+    expect(await first.json()).toMatchObject({ status: 'pending' });
+
+    // Nothing new can start for an account that is being deleted.
+    const signIn = await call('POST', '/api/auth/local/sign-in', {
+      body: { handle: 'rico', password: 'a good password' },
+    });
+    expect(signIn.status).toBe(409);
+    expect(await signIn.json()).toEqual({ error: 'account_deleting' });
+    expect((await publish(token)).status).toBe(409);
+    expect((await call('GET', '/api/posts', { token })).status).toBe(409);
+
+    pageWrite.release();
+    const published = await inFlight;
+    expect(published.status).toBe(409);
+    expect(await published.json()).toEqual({ error: 'account_deleting' });
+
+    expect((await call('DELETE', '/api/me', { token })).status).toBe(204);
+    expect(storage.blobs.keys()).toEqual([]);
+    expect(await storage.kv.list('posts/')).toEqual([]);
+    expect(await storage.kv.list(`user-posts/${user.id}/`)).toEqual([]);
+    expect(await storage.kv.get(`users/${user.id}`)).toBeNull();
+    expect(await storage.kv.get('handles/local:rico')).toBeNull();
+  });
+
+  it('finishes after the grace period even if a publisher never reports back, and a late writer still cleans up', async () => {
+    const pageWrite = gate();
+    const { call, signUp, publish, storage, clock } = setup(
+      {},
+      {},
+      {
+        beforePut: async (key) => {
+          if (key.startsWith('posts/')) {
+            pageWrite.reach();
+            await pageWrite.open;
+          }
+        },
+      },
+    );
+    const { token, user } = await signUp('rico');
+    const stuck = publish(token);
+    await pageWrite.atGate;
+    expect((await call('DELETE', '/api/me', { token })).status).toBe(202);
+    clock.advance(31_000);
+    expect((await call('DELETE', '/api/me', { token })).status).toBe(204);
+    expect(await storage.kv.get(`users/${user.id}`)).toBeNull();
+
+    // The publisher wakes up after the account is gone: it removes its own page.
+    pageWrite.release();
+    expect((await stuck).status).toBe(409);
+    expect(storage.blobs.keys()).toEqual([]);
+    expect(await storage.kv.list('posts/')).toEqual([]);
+  });
+
+  it('picks up where it stopped after a failure', async () => {
+    let failures = 1;
+    const { call, signUp, publish, storage } = setup(
+      {},
+      {},
+      {
+        beforeDelete: (key) => {
+          if (key.startsWith('content/') && failures > 0) {
+            failures -= 1;
+            throw new Error('storage hiccup');
+          }
+        },
+      },
+    );
+    const { token, user } = await signUp('rico');
+    for (let i = 0; i < 3; i++) expect((await publish(token)).status).toBe(201);
+
+    expect((await call('DELETE', '/api/me', { token })).status).toBe(500);
+    // Marked as deleting, durably: no sign-in, no publishing, but the
+    // session can finish the deletion.
+    const signIn = await call('POST', '/api/auth/local/sign-in', {
+      body: { handle: 'rico', password: 'a good password' },
+    });
+    expect(signIn.status).toBe(409);
+    expect((await publish(token)).status).toBe(409);
+
+    expect((await call('DELETE', '/api/me', { token })).status).toBe(204);
+    expect(storage.blobs.keys()).toEqual([]);
+    expect(await storage.kv.list('posts/')).toEqual([]);
+    expect(await storage.kv.list(`user-sessions/${user.id}/`)).toEqual([]);
+    expect(await storage.kv.get(`users/${user.id}`)).toBeNull();
+    expect((await call('GET', '/api/me', { token })).status).toBe(401);
+  });
+
+  it('never gives a new post a reserved id', async () => {
+    const reserved = 'healthchk';
+    const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-';
+    let served = false;
+    const random = (size: number) => {
+      if (size === 9 && !served) {
+        served = true;
+        return Uint8Array.from(reserved.split('').map((c) => alphabet.indexOf(c)));
+      }
+      return new Uint8Array(randomBytes(size));
+    };
+    const { signUp, publish } = setup({}, { random });
+    const { token } = await signUp();
+    const response = await publish(token);
+    expect(response.status).toBe(201);
+    const { id } = (await response.json()) as { id: string };
+    expect(served).toBe(true);
+    expect(id).not.toBe(reserved);
+  });
+});
+
+describe('export archives', () => {
+  it('serves a large archive through a link, with every post intact', async () => {
+    const { signUp, publish, call } = setup();
+    const { token } = await signUp('rico');
+    // Base64 text barely compresses, so 24 posts of 280,000 characters make
+    // an archive well over the 6 MB Lambda response limit's 4.5 MiB margin.
+    const bodies = Array.from({ length: 24 }, (_, i) =>
+      `# Post ${i}\n\n${randomBytes(210_000).toString('base64')}`.slice(0, 280_000),
+    );
+    const ids: string[] = [];
+    for (const markdown of bodies) {
+      const response = await publish(token, { markdown, title: `Post ${ids.length}` });
+      expect(response.status).toBe(201);
+      ids.push(((await response.json()) as { id: string }).id);
+    }
+    const linkResponse = await call('GET', '/api/me/export', { token });
+    const link = (await linkResponse.json()) as { url: string };
+    const archive = new Uint8Array(await (await call('GET', link.url)).arrayBuffer());
+    expect(archive.length).toBeGreaterThan(4.5 * 1024 * 1024);
+    const files = unzipSync(archive);
+    expect(Object.keys(files)).toHaveLength(24);
+    ids.forEach((id, i) => {
+      const file = Object.entries(files).find(([name]) => name.endsWith(`-${id}.md`));
+      expect(file, id).toBeDefined();
+      const text = strFromU8(file?.[1] ?? new Uint8Array());
+      expect(text.startsWith(`---\ntitle: "Post ${i}"\n`)).toBe(true);
+      expect(text.endsWith(`\n\n${bodies[i] ?? ''}\n`)).toBe(true);
+    });
+  }, 60_000);
+
+  it('writes a localized note into an empty archive', async () => {
+    const { signUp, call } = setup();
+    const { token } = await signUp('rico');
+    const files = await downloadExport(call, token, '?locale=fr');
+    expect(Object.keys(files)).toEqual(['README.md']);
+    expect(strFromU8(files['README.md'] ?? new Uint8Array())).toBe(
+      "Vous n'avez encore aucune publication.\n",
+    );
+  });
+
+  it('expires export links after five minutes', async () => {
+    const { signUp, call, clock } = setup();
+    const { token } = await signUp('rico');
+    const link = (await (await call('GET', '/api/me/export', { token })).json()) as {
+      url: string;
+    };
+    clock.advance(5 * 60 * 1000 + 1);
+    expect((await call('GET', link.url)).status).toBe(404);
   });
 });

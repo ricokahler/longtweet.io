@@ -112,6 +112,8 @@ export const es: Catalog = {
   },
   'posts.accountDeleted': 'Se borraron tu cuenta y tus publicaciones.',
 
+  'export.empty': 'Todavía no tienes publicaciones.',
+  'posts.deletingAccount': 'Borrando tu cuenta. Puede tardar hasta un minuto…',
   'post.untitled': 'Publicación de @{handle}',
   'post.yours': 'Esta publicación es tuya. Solo tú ves estos botones.',
   'post.delete': 'Borrar',
@@ -160,7 +162,7 @@ export const es: Catalog = {
   'privacy.control':
     'Puedes borrar cualquier publicación cuando quieras, descargar todas tus publicaciones en un archivo zip y borrar tu cuenta con todo su contenido desde la página Mis publicaciones.',
   'privacy.backups':
-    'Las publicaciones borradas desaparecen del sitio al momento y se eliminan de las copias de seguridad en un plazo de 30 días.',
+    'Al borrar una publicación, desaparece del sitio en unos minutos, mientras se vacían las cachés. Las copias de seguridad conservan las publicaciones y cuentas borradas hasta 35 días y después se eliminan.',
   'privacy.contact': '¿Dudas? Abre un issue en la página del proyecto.',
 
   'terms.title': 'Términos',
@@ -192,5 +194,7 @@ export const es: Catalog = {
   'errors.x_failed': 'No pudimos terminar el inicio de sesión con X. Inténtalo de nuevo.',
   'errors.payload_too_large': 'La publicación es demasiado grande para enviarla.',
   'errors.internal': 'Algo falló por nuestra parte. Inténtalo de nuevo.',
+  'errors.account_deleting': 'Esta cuenta se está borrando.',
+  'errors.forbidden': 'Esta petición no está permitida.',
   'errors.network': 'No pudimos conectar con el servidor. Revisa tu conexión e inténtalo de nuevo.',
 };

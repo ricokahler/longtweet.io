@@ -77,15 +77,10 @@ export function Posts() {
   const download = async () => {
     setDownloading(true);
     try {
-      const { blob, fileName } = await api.exportPosts();
-      const url = URL.createObjectURL(blob);
-      const link = document.createElement('a');
-      link.href = url;
-      link.download = fileName;
-      document.body.append(link);
-      link.click();
-      link.remove();
-      setTimeout(() => URL.revokeObjectURL(url), 10_000);
+      const { url } = await api.exportPosts(locale);
+      // The link answers with Content-Disposition: attachment, so this
+      // downloads the zip without leaving the page.
+      window.location.assign(url);
     } catch (caught) {
       showError(caught);
     } finally {
@@ -97,7 +92,7 @@ export function Posts() {
     const count = posts?.length ?? 0;
     if (!window.confirm(t('posts.deleteAccountConfirm', { count }))) return;
     try {
-      await api.deleteAccount();
+      await api.deleteAccount(() => setNotice({ kind: 'ok', text: t('posts.deletingAccount') }));
       clearSession();
       window.alert(t('posts.accountDeleted'));
       route('/');

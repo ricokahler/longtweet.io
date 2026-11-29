@@ -1,6 +1,7 @@
 import { CloudFrontClient } from '@aws-sdk/client-cloudfront';
 import { DynamoDBClient } from '@aws-sdk/client-dynamodb';
 import { S3Client } from '@aws-sdk/client-s3';
+import { GetSecretValueCommand, SecretsManagerClient } from '@aws-sdk/client-secrets-manager';
 import { GetParametersCommand, SSMClient } from '@aws-sdk/client-ssm';
 import { handle, type LambdaContext, type LambdaEvent } from '@hono/aws-lambda';
 import { DynamoKeyValueStore } from './adapters/dynamodb';
@@ -9,6 +10,7 @@ import { createApp, type RequestInfo, type RequestLike } from './app';
 import type { XConsumer } from './auth/x';
 import { CloudFrontInvalidator, noopInvalidator } from './cdn';
 import { baseConfigFromEnv, normalizeSiteUrl, type AppConfig } from './config';
+import { S3ExportStore } from './exports';
 import { createJsonLogger } from './logger';
 import { DynamoRateLimiter } from './rate-limit';
 
@@ -58,15 +60,27 @@ function required(name: string): string {
 
 type LambdaBindings = { event: LambdaEvent; lambdaContext: LambdaContext };
 
-/** Client IP from CloudFront's viewer address header ("ip:port"), else the source IP. */
+/** Reads the CloudFront origin secret from Secrets Manager, once per cold start. */
+export async function loadOriginSecret(
+  client: SecretsManagerClient,
+  secretId: string,
+): Promise<string> {
+  const result = await client.send(new GetSecretValueCommand({ SecretId: secretId }));
+  if (!result.SecretString) throw new Error('The origin secret is empty');
+  return result.SecretString;
+}
+
+/**
+ * The client IP comes only from CloudFront-Viewer-Address ("ip:port"), which
+ * CloudFront sets itself. Requests reach this code only with the origin
+ * secret, so the header cannot be forged by calling API Gateway directly.
+ * Without it, every request shares one "unknown" rate-limit bucket.
+ */
 export function lambdaRequestInfo(c: RequestLike): RequestInfo {
   const env = c.env as Partial<LambdaBindings> | undefined;
-  const viewer = c.req.header('cloudfront-viewer-address');
-  let ip = viewer ? viewer.slice(0, viewer.lastIndexOf(':')) || viewer : '';
-  if (!ip) {
-    const context = env?.event?.requestContext as { http?: { sourceIp?: string } } | undefined;
-    ip = context?.http?.sourceIp ?? 'unknown';
-  }
+  const viewer = c.req.header('cloudfront-viewer-address') ?? '';
+  const separator = viewer.lastIndexOf(':');
+  const ip = separator > 0 ? viewer.slice(0, separator) : 'unknown';
   return { requestId: env?.lambdaContext?.awsRequestId, ip };
 }
 
@@ -76,7 +90,11 @@ async function buildHandler() {
   const bucket = required('BUCKET_NAME');
   const stage = required('STAGE');
   const dynamo = new DynamoDBClient({ region });
-  const params = await loadStageParameters(new SSMClient({ region }), required('SSM_PREFIX'));
+  const s3 = new S3Client({ region });
+  const [params, originSecret] = await Promise.all([
+    loadStageParameters(new SSMClient({ region }), required('SSM_PREFIX')),
+    loadOriginSecret(new SecretsManagerClient({ region }), required('ORIGIN_SECRET_ARN')),
+  ]);
   const base = baseConfigFromEnv(process.env);
   const config: AppConfig = {
     ...base,
@@ -91,7 +109,9 @@ async function buildHandler() {
     : noopInvalidator;
   const app = createApp({
     kv: new DynamoKeyValueStore({ client: dynamo, tableName }),
-    blobs: new S3BlobStore({ client: new S3Client({ region }), bucket }),
+    blobs: new S3BlobStore({ client: s3, bucket }),
+    exports: new S3ExportStore({ client: s3, bucket }),
+    originSecret,
     rateLimiter: new DynamoRateLimiter({ client: dynamo, tableName }),
     cdn,
     config,

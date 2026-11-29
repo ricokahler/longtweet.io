@@ -1,6 +1,7 @@
 import { createTranslator, isLocale, DEFAULT_LOCALE, type Locale } from '../i18n';
 import type { PostContent, PostRecord } from '../types';
 import { renderMarkdown } from './markdown';
+import { sanitizeBodyHtml } from './sanitize';
 import { POST_CSS } from './post-css';
 import { escapeHtml, textDirection } from './text';
 
@@ -49,9 +50,14 @@ export function postUrl(siteUrl: string, postId: string): string {
   return `${siteUrl.replace(/\/+$/, '')}/${postId}`;
 }
 
-/** The post body as HTML: stored HTML for migrated posts, else rendered Markdown. */
+/**
+ * The post body as HTML: rendered Markdown, or for migrated posts the stored
+ * HTML, which is sanitized again here with a strict allowlist.
+ */
 export function renderPostBody(content: PostContent): string {
-  return content.bodyHtml ?? renderMarkdown(content.markdown);
+  return content.bodyHtml !== undefined
+    ? sanitizeBodyHtml(content.bodyHtml)
+    : renderMarkdown(content.markdown);
 }
 
 export function renderPostPage({ post, content, siteUrl, siteName }: RenderPostPageInput): string {

@@ -41,6 +41,8 @@ const KNOWN_ERRORS = new Set([
   'errors.payload_too_large',
   'errors.internal',
   'errors.network',
+  'errors.account_deleting',
+  'errors.forbidden',
 ]);
 
 type TokenGetter = () => string | null;
@@ -86,6 +88,7 @@ async function request(method: string, path: string, body?: unknown): Promise<Re
       if (token) onUnauthorized();
     }
     if (response.status === 429) code = 'rate_limited';
+    if (code === 'account_deleting' && token) onUnauthorized();
     throw new ApiError(response.status, code);
   }
   return response;
@@ -109,8 +112,20 @@ export const api = {
     await request('POST', '/api/auth/sign-out');
   },
   me: () => json<{ user: PublicUser }>('GET', '/api/me'),
-  deleteAccount: async () => {
-    await request('DELETE', '/api/me');
+  /**
+   * Deletes the account. The server answers 202 while a publish is still
+   * settling; this waits as told and asks again until it is done.
+   */
+  deleteAccount: async (onPending?: () => void) => {
+    for (let attempt = 0; attempt < 20; attempt++) {
+      const response = await request('DELETE', '/api/me');
+      if (response.status !== 202) return;
+      onPending?.();
+      const body = (await response.json()) as { retryAfterSeconds?: number };
+      const seconds = Math.min(Math.max(body.retryAfterSeconds ?? 2, 1), 10);
+      await new Promise((resolve) => setTimeout(resolve, seconds * 1000));
+    }
+    throw new ApiError(503, 'internal');
   },
   listPosts: () => json<{ posts: PostSummary[] }>('GET', '/api/posts'),
   createPost: (input: { title: string; markdown: string; lang: string; uiLocale: string }) =>
@@ -118,10 +133,10 @@ export const api = {
   deletePost: async (id: string) => {
     await request('DELETE', `/api/posts/${encodeURIComponent(id)}`);
   },
-  exportPosts: async (): Promise<{ blob: Blob; fileName: string }> => {
-    const response = await request('GET', '/api/me/export');
-    const disposition = response.headers.get('Content-Disposition') ?? '';
-    const fileName = /filename="([^"]+)"/.exec(disposition)?.[1] ?? 'longtweet-export.zip';
-    return { blob: await response.blob(), fileName };
-  },
+  /** A short-lived link to a zip of all posts (the archive can be larger than an API response). */
+  exportPosts: (locale: string) =>
+    json<{ url: string; expiresAt: string; fileName: string }>(
+      'GET',
+      `/api/me/export?locale=${encodeURIComponent(locale)}`,
+    ),
 };

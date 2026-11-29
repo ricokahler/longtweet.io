@@ -1,5 +1,6 @@
 import { strToU8, zipSync, type Zippable } from 'fflate';
 import type { PostContent, PostRecord } from '../../shared/types';
+import { DEFAULT_LOCALE, translate, type Locale } from '../../shared/i18n';
 import { postUrl } from '../../shared/render/post-page';
 
 // "Download all": a zip of Markdown files with a small YAML front matter.
@@ -36,6 +37,7 @@ export function buildExportZip(
   posts: Array<{ post: PostRecord; content: PostContent }>,
   siteUrl: string,
   now: Date,
+  locale: Locale = DEFAULT_LOCALE,
 ): Uint8Array {
   const files: Zippable = {};
   for (const { post, content } of posts) {
@@ -45,7 +47,7 @@ export function buildExportZip(
     ];
   }
   if (posts.length === 0) {
-    files['README.md'] = [strToU8('No posts yet.\n'), { mtime: now }];
+    files['README.md'] = [strToU8(`${translate(locale, 'export.empty')}\n`), { mtime: now }];
   }
   return zipSync(files, { level: 6 });
 }

@@ -5,7 +5,14 @@ import {
   viewerRequestCode,
   viewerResponseCode,
 } from '../../infra/lib/edge-functions';
-import { APP_ROUTE_PATTERN, isPostId, routeRequest, type Route } from './routing';
+import {
+  APP_ROUTE_PATTERN,
+  HEALTH_FIXTURE_KEY,
+  isPostId,
+  redirectLocation,
+  routeRequest,
+  type Route,
+} from './routing';
 
 describe('routeRequest', () => {
   it.each([
@@ -73,6 +80,22 @@ describe('routeRequest', () => {
     expect(routeRequest('/api')).toEqual({ kind: 'api' });
   });
 
+  it('serves the uptime fixture at a reserved id, from the app deploy', () => {
+    expect(routeRequest('/healthchk')).toEqual({
+      kind: 'post',
+      key: HEALTH_FIXTURE_KEY,
+      id: 'healthchk',
+    });
+    expect(isPostId('healthchk')).toBe(false);
+  });
+
+  it('keeps the query string on canonical redirects (both sides use redirectLocation)', () => {
+    expect(redirectLocation('/callback', 'oauth_token=a&oauth_verifier=b')).toBe(
+      '/callback?oauth_token=a&oauth_verifier=b',
+    );
+    expect(redirectLocation('/compose', '')).toBe('/compose');
+  });
+
   it('redirects a trailing slash on app routes and post ids', () => {
     expect(routeRequest('/compose/')).toEqual({ kind: 'redirect', location: '/compose' });
     expect(routeRequest('/3hiz8afxa/')).toEqual({ kind: 'redirect', location: '/3hiz8afxa' });
@@ -126,11 +149,14 @@ interface CfResponse {
   headers: Record<string, { value: string }>;
 }
 
-function runViewerRequest(uri: string): CfRequest | CfResponse {
+function runViewerRequest(
+  uri: string,
+  querystring: Record<string, unknown> = {},
+): CfRequest | CfResponse {
   const handler = runInNewContext(`${viewerRequestCode()}; handler;`) as (
     event: unknown,
   ) => CfRequest | CfResponse;
-  return handler({ request: { uri, method: 'GET', querystring: {}, headers: {} } });
+  return handler({ request: { uri, method: 'GET', querystring, headers: {} } });
 }
 
 function runViewerResponse(uri: string): CfResponse {
@@ -180,6 +206,23 @@ describe('CloudFront viewer-request function', () => {
     });
   });
 
+  it('keeps the query string on the redirect, so the X callback survives /callback/', () => {
+    const result = runViewerRequest('/callback/', {
+      oauth_token: { value: 'tok%2Fen' },
+      oauth_verifier: { value: 'ver' },
+      flag: { value: '' },
+      multi: { value: 'a', multiValue: [{ value: 'a' }, { value: 'b' }] },
+    }) as CfResponse;
+    expect(result.statusCode).toBe(301);
+    expect(result.headers.location?.value).toBe(
+      '/callback?oauth_token=tok%2Fen&oauth_verifier=ver&flag&multi=a&multi=b',
+    );
+  });
+
+  it('serves the uptime fixture from the app deploy', () => {
+    expect(runViewerRequest('/healthchk')).toMatchObject({ uri: '/app/healthchk.html' });
+  });
+
   it('matches routeRequest for every case', () => {
     const cases = ['/', '/compose', '/3hiz8afxa', '/content/x', '/assets/a.js', '/x'];
     for (const uri of cases) {
@@ -195,6 +238,20 @@ describe('CloudFront viewer-request function', () => {
 });
 
 describe('CloudFront viewer-response function', () => {
+  it('gives a direct request for the internal 404 page status 404', () => {
+    const response = runViewerResponse('/app/404.html');
+    expect(response.statusCode).toBe(404);
+  });
+
+  it('marks the uptime fixture noindex, like every post', () => {
+    expect(runViewerResponse('/healthchk').headers['x-robots-tag']).toEqual({
+      value: 'noindex, nofollow',
+    });
+    expect(runViewerResponse('/app/healthchk.html').headers['x-robots-tag']).toEqual({
+      value: 'noindex, nofollow',
+    });
+  });
+
   it('marks post pages noindex, whichever URI form it sees', () => {
     expect(runViewerResponse('/3hiz8afxa').headers['x-robots-tag']).toEqual({
       value: 'noindex, nofollow',

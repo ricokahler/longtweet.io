@@ -25,6 +25,12 @@ export interface UserRecord {
   createdAt: string;
   /** Only for local accounts: scrypt hash with a per-user salt. */
   passwordHash?: string;
+  /** Set when the account is being deleted. Nothing new can start after that. */
+  status?: 'deleting';
+  deletingSince?: string;
+  /** Publishes in flight: post id to start time. Account deletion waits for them. */
+  publishing?: Record<string, string>;
+  lastSignInAt?: string;
 }
 
 export interface PublicUser {

@@ -1,10 +1,13 @@
 import { GetParametersCommand, SSMClient } from '@aws-sdk/client-ssm';
+import { GetSecretValueCommand, SecretsManagerClient } from '@aws-sdk/client-secrets-manager';
 import { CreateInvalidationCommand, CloudFrontClient } from '@aws-sdk/client-cloudfront';
 import { mockClient } from 'aws-sdk-client-mock';
 import { describe, expect, it } from 'vitest';
 import { fakeDynamo } from '../../tests/aws-fakes';
 import { CloudFrontInvalidator } from './cdn';
-import { lambdaRequestInfo, loadStageParameters } from './lambda';
+import { lambdaRequestInfo, loadOriginSecret, loadStageParameters } from './lambda';
+import { S3ExportStore } from './exports';
+import { fakeS3 } from '../../tests/aws-fakes';
 import { DynamoRateLimiter, MemoryRateLimiter } from './rate-limit';
 
 describe('loadStageParameters', () => {
@@ -77,8 +80,12 @@ describe('lambdaRequestInfo', () => {
     ).toBe('2001:db8:85a3::8a2e:370:7334');
   });
 
-  it('falls back to the source IP', () => {
-    expect(lambdaRequestInfo(request({}, '192.0.2.1')).ip).toBe('192.0.2.1');
+  it('never takes the IP from anything else (X-Forwarded-For, the source IP)', () => {
+    const forged = request({ 'x-forwarded-for': '203.0.113.99' }, '192.0.2.1');
+    expect(lambdaRequestInfo(forged).ip).toBe('unknown');
+    expect(lambdaRequestInfo(request({ 'cloudfront-viewer-address': 'garbage' })).ip).toBe(
+      'unknown',
+    );
   });
 });
 
@@ -129,5 +136,45 @@ describe('rate limiters', () => {
     expect((await limiter.hit('auth/abc', 10, 600_000)).allowed).toBe(true);
     const update = dynamo.calls().find((c) => c.command === 'UpdateItemCommand');
     expect(update?.input).toMatchObject({ TableName: 'table', ReturnValues: 'UPDATED_NEW' });
+  });
+});
+
+describe('loadOriginSecret', () => {
+  it('reads the secret string once', async () => {
+    const secrets = mockClient(SecretsManagerClient);
+    secrets.on(GetSecretValueCommand).resolves({ SecretString: 'shared-secret' });
+    const value = await loadOriginSecret(
+      new SecretsManagerClient({ region: 'us-east-1' }),
+      'arn:x',
+    );
+    expect(value).toBe('shared-secret');
+    expect(secrets.commandCalls(GetSecretValueCommand)[0]?.args[0].input).toEqual({
+      SecretId: 'arn:x',
+    });
+    secrets.restore();
+  });
+});
+
+describe('S3ExportStore', () => {
+  it('uploads the zip under exports/ and returns a short-lived presigned link', async () => {
+    const s3 = fakeS3('site-bucket');
+    // Presigning is local; the fake credentials never leave the test.
+    const client = s3.client;
+    client.config.credentials = () =>
+      Promise.resolve({ accessKeyId: 'AKIDEXAMPLE', secretAccessKey: 'example-secret' });
+    const store = new S3ExportStore({ client, bucket: 'site-bucket', now: () => 0 });
+    const zip = new Uint8Array([80, 75, 3, 4, 1, 2, 3]);
+    const link = await store.save(zip, 'longtweet-rico-2026-11-29.zip');
+    const [key, object] = [...s3.objects.entries()][0] ?? [];
+    expect(key).toMatch(/^exports\/[A-Za-z0-9_-]{32}\.zip$/);
+    expect(object?.body).toEqual(zip);
+    expect(object?.contentType).toBe('application/zip');
+    expect(object?.contentDisposition).toBe('attachment; filename="longtweet-rico-2026-11-29.zip"');
+    const url = new URL(link.url);
+    expect(url.hostname).toContain('site-bucket');
+    expect(url.pathname).toBe(`/${key ?? ''}`);
+    expect(url.searchParams.get('X-Amz-Expires')).toBe('300');
+    expect(url.searchParams.get('X-Amz-Signature')).toMatch(/^[0-9a-f]{64}$/);
+    expect(link.expiresAt).toBe(new Date(300_000).toISOString());
   });
 });

@@ -11,7 +11,13 @@ import { createJsonLogger } from './logger';
 import { MemoryRateLimiter } from './rate-limit';
 import { POST_CACHE_CONTROL, RESPONSE_SECURITY_HEADERS, ROBOTS_NOINDEX } from '../shared/constants';
 import { renderNotFoundPage } from '../shared/render/not-found-page';
-import { LEGACY_PREFIX, routeRequest } from '../shared/routing';
+import { renderHealthFixture } from '../shared/render/health-fixture';
+import {
+  HEALTH_FIXTURE_KEY,
+  LEGACY_PREFIX,
+  redirectLocation,
+  routeRequest,
+} from '../shared/routing';
 
 // Local server for development and end-to-end tests. It plays the part of
 // CloudFront + S3 + API Gateway + Lambda on one port:
@@ -41,6 +47,13 @@ const config: AppConfig = {
   ...baseConfigFromEnv(process.env),
   // Never report a deployed stage name from a local server.
   stage: 'local',
+  limits: {
+    ...baseConfigFromEnv(process.env).limits,
+    // The end-to-end tests sign in many times from one address.
+    ...(process.env.AUTH_ATTEMPTS_PER_WINDOW
+      ? { authAttemptsPerWindow: Number(process.env.AUTH_ATTEMPTS_PER_WINDOW) }
+      : {}),
+  },
   x:
     process.env.X_CONSUMER_KEY && process.env.X_CONSUMER_SECRET
       ? { consumerKey: process.env.X_CONSUMER_KEY, consumerSecret: process.env.X_CONSUMER_SECRET }
@@ -132,13 +145,19 @@ async function main() {
 
   const server = http.createServer((req, res) => {
     void (async () => {
-      const url = new URL(req.url ?? '/', 'http://localhost');
-      const route = routeRequest(url.pathname);
+      // Route the raw path, exactly as CloudFront sees it: URL parsing would
+      // resolve "/assets/../content/x" to "/content/x" before routing.
+      const raw = req.url ?? '/';
+      const queryStart = raw.indexOf('?');
+      const rawPath = queryStart === -1 ? raw : raw.slice(0, queryStart);
+      const rawQuery = queryStart === -1 ? '' : raw.slice(queryStart + 1);
+      const url = new URL(raw, 'http://localhost');
+      const route = routeRequest(rawPath);
 
       if (route.kind === 'api') return api(req, res);
 
       if (route.kind === 'redirect') {
-        return send(res, 301, '', { Location: route.location + url.search });
+        return send(res, 301, '', { Location: redirectLocation(route.location, rawQuery) });
       }
 
       if (route.kind === 'app') {
@@ -152,6 +171,14 @@ async function main() {
         return send(res, 200, html, {
           'Content-Type': 'text/html; charset=utf-8',
           'Cache-Control': 'no-cache',
+        });
+      }
+
+      if (route.kind === 'post' && route.key === HEALTH_FIXTURE_KEY) {
+        return send(res, 200, renderHealthFixture(config.siteUrl ?? url.origin, config.siteName), {
+          'Content-Type': 'text/html; charset=utf-8',
+          'Cache-Control': POST_CACHE_CONTROL,
+          'X-Robots-Tag': ROBOTS_NOINDEX,
         });
       }
 

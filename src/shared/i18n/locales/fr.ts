@@ -113,6 +113,8 @@ export const fr: Catalog = {
   },
   'posts.accountDeleted': 'Votre compte et vos publications ont été supprimés.',
 
+  'export.empty': "Vous n'avez encore aucune publication.",
+  'posts.deletingAccount': 'Suppression de votre compte. Cela peut prendre jusqu’à une minute…',
   'post.untitled': 'Publication de @{handle}',
   'post.yours': 'Cette publication est la vôtre. Vous seul voyez ces boutons.',
   'post.delete': 'Supprimer',
@@ -161,7 +163,7 @@ export const fr: Catalog = {
   'privacy.control':
     'Vous pouvez supprimer une publication à tout moment, télécharger toutes vos publications dans un fichier zip et supprimer votre compte avec tout son contenu depuis la page Mes publications.',
   'privacy.backups':
-    'Les publications supprimées disparaissent du site immédiatement et sont effacées des sauvegardes sous 30 jours.',
+    "Une publication supprimée disparaît du site en quelques minutes, le temps que les caches se vident. Les sauvegardes conservent les publications et comptes supprimés jusqu'à 35 jours, puis ils sont effacés.",
   'privacy.contact': 'Des questions ? Ouvrez une issue sur la page du projet.',
 
   'terms.title': 'Conditions',
@@ -196,5 +198,7 @@ export const fr: Catalog = {
   'errors.x_failed': "Nous n'avons pas pu terminer la connexion avec X. Veuillez réessayer.",
   'errors.payload_too_large': 'La publication est trop volumineuse pour être envoyée.',
   'errors.internal': 'Un problème est survenu de notre côté. Veuillez réessayer.',
+  'errors.account_deleting': 'Ce compte est en cours de suppression.',
+  'errors.forbidden': "Cette requête n'est pas autorisée.",
   'errors.network': 'Impossible de joindre le serveur. Vérifiez votre connexion et réessayez.',
 };

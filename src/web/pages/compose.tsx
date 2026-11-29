@@ -48,6 +48,8 @@ export function Compose() {
     }
     setSaveState('unsaved');
     const timer = window.setTimeout(() => {
+      // A save still pending when the post is published must not bring the draft back.
+      if (published.current) return;
       setSaveState(writeJson(STORAGE_KEYS.draft, { title, markdown, lang }) ? 'saved' : 'unsaved');
     }, AUTOSAVE_MS);
     return () => window.clearTimeout(timer);

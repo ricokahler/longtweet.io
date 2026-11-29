@@ -1,7 +1,8 @@
 // API error codes. The web app translates them (errors.<code> in the
-// catalogs). There is deliberately no 403: CloudFront turns S3's 403 for a
-// missing object into the 404 page, so the API answers 404 when someone
-// tries to touch a post that is not theirs.
+// catalogs). The API answers 404, never 403, when someone tries to touch a
+// post that is not theirs: CloudFront turns 403s into the 404 page. The only
+// 403 is "forbidden", for requests that did not come through CloudFront
+// (missing origin secret), which never reach a browser.
 
 export const ERROR_CODES = [
   'bad_request',
@@ -21,11 +22,13 @@ export const ERROR_CODES = [
   'x_failed',
   'payload_too_large',
   'internal',
+  'account_deleting',
+  'forbidden',
 ] as const;
 
 export type ErrorCode = (typeof ERROR_CODES)[number];
 
-export type ErrorStatus = 400 | 401 | 404 | 409 | 413 | 429 | 500 | 502;
+export type ErrorStatus = 400 | 401 | 403 | 404 | 409 | 413 | 429 | 500 | 502;
 
 export class ApiError extends Error {
   readonly status: ErrorStatus;

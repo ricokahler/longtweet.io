@@ -2,13 +2,22 @@ import { Hono, type Context, type MiddlewareHandler } from 'hono';
 import { bodyLimit } from 'hono/body-limit';
 import { matchedRoutes } from 'hono/route';
 import { timingSafeEqual } from 'node:crypto';
+import {
+  abortPublish,
+  beginPublish,
+  deleteAccount,
+  finishPublish,
+  handleKey,
+  recordSignIn,
+  updateUser,
+  userKey,
+} from './accounts';
 import type { BlobStore, KeyValueStore } from './adapters/types';
 import { dummyPasswordHash, hashPassword, verifyPassword } from './auth/password';
 import {
   bearerToken,
   createSession,
   resolveSession,
-  revokeAllSessions,
   revokeSession,
   type SessionDeps,
 } from './auth/sessions';
@@ -23,6 +32,7 @@ import {
 import type { CdnInvalidator } from './cdn';
 import type { AppConfig } from './config';
 import { ApiError } from './errors';
+import { LocalExportStore, type ExportStore } from './exports';
 import {
   defaultRandomBytes,
   newPostId,
@@ -43,10 +53,11 @@ import {
   toSummary,
 } from './posts/store';
 import type { RateLimiter } from './rate-limit';
-import { isLocale, DEFAULT_LOCALE } from '../shared/i18n';
+import { isLocale, DEFAULT_LOCALE, matchLocale, parseAcceptLanguage } from '../shared/i18n';
 import { renderMarkdown } from '../shared/render/markdown';
 import { postUrl } from '../shared/render/post-page';
 import { excerptFromHtml } from '../shared/render/text';
+import { ORIGIN_SECRET_HEADER } from '../shared/constants';
 import { isPostId } from '../shared/routing';
 import {
   LIMITS,
@@ -74,12 +85,21 @@ export interface RequestLike {
   req: { header(name: string): string | undefined };
 }
 
+export { ORIGIN_SECRET_HEADER };
+
 export interface AppDeps {
   kv: KeyValueStore;
   blobs: BlobStore;
   config: AppConfig;
   rateLimiter: RateLimiter;
   cdn: CdnInvalidator;
+  /** Where "download all" archives go. Defaults to a local store served by this app. */
+  exports?: ExportStore;
+  /**
+   * When set, every request must carry this value in the x-origin-verify
+   * header (CloudFront adds it), so API Gateway cannot be called directly.
+   */
+  originSecret?: string;
   logger?: Logger;
   fetch?: FetchLike;
   now?: () => number;
@@ -102,9 +122,6 @@ const HANDLE_PATTERN = /^[a-z0-9_]{3,30}$/;
 export const MAX_POST_BODY_BYTES = 2 * 1024 * 1024;
 const MAX_SMALL_BODY_BYTES = 16 * 1024;
 
-const handleKey = (provider: 'local' | 'x', handle: string) =>
-  `handles/${provider}:${handle.toLowerCase()}`;
-const userKey = (userId: string) => `users/${userId}`;
 const xLoginKey = (state: string) => `x-login/${sha256Hex(state)}`;
 
 function routeLabel(c: Context): string {
@@ -158,6 +175,9 @@ export function createApp(deps: AppDeps): Hono<AppEnv> {
   const requestInfo = (c: Context): RequestInfo =>
     getRequestInfo({ env: c.env as unknown, req: { header: (name) => c.req.header(name) } });
   const sessions: SessionDeps = { kv, now, random };
+  const accountStores = { kv, blobs, cdn };
+  const localExports = deps.exports ? null : new LocalExportStore(blobs, kv, now, random);
+  const exportStore: ExportStore = deps.exports ?? new LocalExportStore(blobs, kv, now, random);
   const nowIso = () => new Date(now()).toISOString();
   const siteUrlFor = (c: Context) => config.siteUrl ?? new URL(c.req.url).origin;
 
@@ -187,6 +207,16 @@ export function createApp(deps: AppDeps): Hono<AppEnv> {
     });
   });
 
+  // Only CloudFront knows the origin secret; anything else is turned away.
+  if (deps.originSecret) {
+    const secret = deps.originSecret;
+    app.use('*', async (c, next) => {
+      const presented = c.req.header(ORIGIN_SECRET_HEADER) ?? '';
+      if (!safeEqual(presented, secret)) throw new ApiError(403, 'forbidden');
+      await next();
+    });
+  }
+
   app.onError((error, c) => {
     if (error instanceof ApiError) {
       if (error.retryAfterSeconds !== undefined) {
@@ -209,14 +239,24 @@ export function createApp(deps: AppDeps): Hono<AppEnv> {
     onError: (c) => c.json({ error: 'payload_too_large' }, 413),
   });
 
-  const requireUser: MiddlewareHandler<AppEnv> = async (c, next) => {
-    const token = bearerToken(c.req.header('Authorization'));
-    const session = token ? await resolveSession(sessions, token) : null;
-    if (!session) throw new ApiError(401, 'unauthorized');
-    c.set('user', session.user);
-    c.set('tokenHash', session.tokenHash);
-    await next();
-  };
+  /**
+   * Requires a valid session. An account that is being deleted can only
+   * continue its deletion (DELETE /api/me).
+   */
+  function requireUser(options: { allowDeleting?: boolean } = {}): MiddlewareHandler<AppEnv> {
+    return async (c, next) => {
+      const token = bearerToken(c.req.header('Authorization'));
+      const session = token ? await resolveSession(sessions, token) : null;
+      if (!session) throw new ApiError(401, 'unauthorized');
+      if (session.user.status === 'deleting' && !options.allowDeleting) {
+        throw new ApiError(409, 'account_deleting');
+      }
+      c.set('user', session.user);
+      c.set('tokenHash', session.tokenHash);
+      await next();
+    };
+  }
+  const signedIn = requireUser();
 
   async function limitAuth(c: Context): Promise<void> {
     const ip = requestInfo(c).ip;
@@ -231,7 +271,11 @@ export function createApp(deps: AppDeps): Hono<AppEnv> {
 
   // Public ----------------------------------------------------------------
 
-  app.get('/api/health', (c) => c.json({ ok: true }));
+  // For uptime checks: no auth, one cheap read (a GetItem on a fixed key).
+  app.get('/api/health', async (c) => {
+    await kv.get('health/probe');
+    return c.json({ ok: true, stage: config.stage });
+  });
 
   app.get('/api/config', (c) => {
     const body: PublicConfig = {
@@ -289,7 +333,9 @@ export function createApp(deps: AppDeps): Hono<AppEnv> {
     const hash = user?.provider === 'local' && user.passwordHash ? user.passwordHash : null;
     const valid = await verifyPassword(password, hash ?? (await dummyPasswordHash()));
     if (!user || !hash || !valid) throw new ApiError(401, 'invalid_credentials');
-    return c.json(await createSession(sessions, user));
+    // A conditional write on the user: refuses accounts that are being deleted.
+    const current = await recordSignIn(kv, user.id, nowIso());
+    return c.json(await createSession(sessions, current));
   });
 
   // Sign in with X ----------------------------------------------------------
@@ -316,26 +362,32 @@ export function createApp(deps: AppDeps): Hono<AppEnv> {
 
   async function upsertXUser(identity: XIdentity): Promise<UserRecord> {
     const id = `x-${identity.userId}`;
-    const existing = await kv.get<UserRecord>(userKey(id));
-    if (existing) {
-      if (existing.handle === identity.handle) return existing;
-      const oldIndex = await kv.get<HandleRecord>(handleKey('x', existing.handle));
-      if (oldIndex?.userId === id) await kv.delete(handleKey('x', existing.handle));
-      const updated = { ...existing, handle: identity.handle };
-      await kv.set<UserRecord>(userKey(id), updated);
-      await kv.set<HandleRecord>(handleKey('x', identity.handle), { userId: id });
-      return updated;
-    }
-    const user: UserRecord = {
+    const fresh: UserRecord = {
       id,
       provider: 'x',
       providerId: identity.userId,
       handle: identity.handle,
       createdAt: nowIso(),
+      lastSignInAt: nowIso(),
     };
-    await kv.set<UserRecord>(userKey(id), user);
+    if (await kv.setIfAbsent<UserRecord>(userKey(id), fresh)) {
+      await kv.set<HandleRecord>(handleKey('x', identity.handle), { userId: id });
+      return fresh;
+    }
+    // An object, so TypeScript does not narrow it to its initial value.
+    const previous: { handle: string | null } = { handle: null };
+    const updated = await updateUser(kv, id, (u) => {
+      if (u.status === 'deleting') throw new ApiError(409, 'account_deleting');
+      previous.handle = u.handle;
+      return { ...u, handle: identity.handle, lastSignInAt: nowIso() };
+    });
+    if (!updated) throw new ApiError(502, 'x_failed');
+    if (previous.handle !== null && previous.handle !== identity.handle) {
+      const oldIndex = await kv.get<HandleRecord>(handleKey('x', previous.handle));
+      if (oldIndex?.userId === id) await kv.delete(handleKey('x', previous.handle));
+    }
     await kv.set<HandleRecord>(handleKey('x', identity.handle), { userId: id });
-    return user;
+    return updated;
   }
 
   app.post('/api/auth/x/callback', smallBody, async (c) => {
@@ -346,9 +398,9 @@ export function createApp(deps: AppDeps): Hono<AppEnv> {
     const oauthToken = optionalString(body, 'oauthToken');
     const oauthVerifier = optionalString(body, 'oauthVerifier');
     if (!state || !oauthToken || !oauthVerifier) throw new ApiError(400, 'bad_request');
-    const login = await kv.get<XLoginRecord>(xLoginKey(state));
-    // Single use: the login state is gone whatever happens next.
-    await kv.delete(xLoginKey(state));
+    // Atomic consume: of two simultaneous callbacks with the same state, only
+    // one gets the request token secret; the item is gone either way.
+    const login = await kv.take<XLoginRecord>(xLoginKey(state));
     if (!login || !safeEqual(login.oauthToken, oauthToken)) throw new ApiError(400, 'x_failed');
     let identity: XIdentity;
     try {
@@ -363,48 +415,61 @@ export function createApp(deps: AppDeps): Hono<AppEnv> {
 
   // Session and account -----------------------------------------------------
 
-  app.post('/api/auth/sign-out', requireUser, async (c) => {
+  app.post('/api/auth/sign-out', requireUser({ allowDeleting: true }), async (c) => {
     await revokeSession(sessions, c.get('user').id, c.get('tokenHash'));
     return c.body(null, 204);
   });
 
-  app.get('/api/me', requireUser, (c) => c.json({ user: toPublicUser(c.get('user')) }));
+  app.get('/api/me', signedIn, (c) => c.json({ user: toPublicUser(c.get('user')) }));
 
-  app.delete('/api/me', requireUser, async (c) => {
-    const user = c.get('user');
-    for (const post of await listUserPosts(kv, user.id)) {
-      await deletePost({ kv, blobs, cdn }, post);
+  // Resumable: answers 202 with Retry-After while publishes are still in
+  // flight, and picks up where it stopped after a failure.
+  app.delete('/api/me', requireUser({ allowDeleting: true }), async (c) => {
+    const result = await deleteAccount(accountStores, c.get('user').id, now);
+    if (!result.done) {
+      c.header('Retry-After', String(result.retryAfterSeconds));
+      return c.json({ status: 'pending', retryAfterSeconds: result.retryAfterSeconds }, 202);
     }
-    await revokeAllSessions(sessions, user.id);
-    const index = await kv.get<HandleRecord>(handleKey(user.provider, user.handle));
-    if (index?.userId === user.id) await kv.delete(handleKey(user.provider, user.handle));
-    await kv.delete(userKey(user.id));
     return c.body(null, 204);
   });
 
-  app.get('/api/me/export', requireUser, async (c) => {
+  app.get('/api/me/export', signedIn, async (c) => {
     const user = c.get('user');
+    const requested = c.req.query('locale');
+    const locale = isLocale(requested)
+      ? requested
+      : matchLocale(parseAcceptLanguage(c.req.header('Accept-Language')));
     const posts = await listUserPosts(kv, user.id);
     const entries = await mapLimit(posts, 8, async (post) => ({
       post,
       content: (await getPostContent(blobs, post.id)) ?? { markdown: '' },
     }));
-    const zip = buildExportZip(entries, siteUrlFor(c), new Date(now()));
+    const zip = buildExportZip(entries, siteUrlFor(c), new Date(now()), locale);
     const fileName = `longtweet-${user.handle.replace(/[^A-Za-z0-9_]/g, '')}-${nowIso().slice(0, 10)}.zip`;
-    c.header('Content-Type', 'application/zip');
-    c.header('Content-Disposition', `attachment; filename="${fileName}"`);
-    return c.body(zip.slice().buffer);
+    const link = await exportStore.save(zip, fileName);
+    return c.json({ ...link, fileName });
   });
+
+  if (localExports) {
+    // Local development only: on AWS the archive is a presigned S3 link.
+    app.get('/api/exports/:id', async (c) => {
+      const archive = await localExports.open(c.req.param('id'));
+      if (!archive) throw new ApiError(404, 'not_found');
+      c.header('Content-Type', 'application/zip');
+      c.header('Content-Disposition', archive.contentDisposition);
+      return c.body(archive.zip.slice().buffer);
+    });
+  }
 
   // Posts -------------------------------------------------------------------
 
-  app.get('/api/posts', requireUser, async (c) => {
+  app.get('/api/posts', signedIn, async (c) => {
     const siteUrl = siteUrlFor(c);
     const posts = await listUserPosts(kv, c.get('user').id);
     return c.json({ posts: posts.map((post) => toSummary(post, siteUrl)) });
   });
 
-  app.post('/api/posts', postBody, requireUser, async (c) => {
+  app.post('/api/posts', postBody, signedIn, async (c) => {
     const user = c.get('user');
     const limit = await rateLimiter.hit(`posts/${user.id}`, config.limits.postsPerHour, HOUR_MS);
     if (!limit.allowed) throw new ApiError(429, 'rate_limited', limit.retryAfterSeconds);
@@ -422,8 +487,11 @@ export function createApp(deps: AppDeps): Hono<AppEnv> {
     const siteUrl = siteUrlFor(c);
     const excerpt = excerptFromHtml(renderMarkdown(markdown));
     for (let attempt = 0; attempt < 5; attempt++) {
+      const id = newPostId(random);
+      // Ids the router reserves (such as the health fixture) are skipped.
+      if (!isPostId(id)) continue;
       const post: PostRecord = {
-        id: newPostId(random),
+        id,
         authorId: user.id,
         authorHandle: user.handle,
         provider: user.provider,
@@ -434,18 +502,33 @@ export function createApp(deps: AppDeps): Hono<AppEnv> {
         createdAt: nowIso(),
         excerpt,
       };
-      const { created } = await publishPost(
-        { kv, blobs },
-        { siteUrl, siteName: config.siteName },
-        post,
-        { markdown },
-      );
-      if (created) return c.json({ id: post.id, url: postUrl(siteUrl, post.id) }, 201);
+      // Registered on the user first (fails if the account is being deleted).
+      await beginPublish(kv, user.id, post.id, post.createdAt);
+      let created: boolean;
+      try {
+        ({ created } = await publishPost(
+          { kv, blobs },
+          { siteUrl, siteName: config.siteName },
+          post,
+          { markdown },
+        ));
+      } catch (error) {
+        await abortPublish(kv, user.id, post.id);
+        throw error;
+      }
+      if (!created) {
+        await abortPublish(kv, user.id, post.id);
+        continue;
+      }
+      if ((await finishPublish(accountStores, user.id, post)) === 'rolled-back') {
+        throw new ApiError(409, 'account_deleting');
+      }
+      return c.json({ id: post.id, url: postUrl(siteUrl, post.id) }, 201);
     }
     throw new Error('Could not allocate a post id');
   });
 
-  app.delete('/api/posts/:id', requireUser, async (c) => {
+  app.delete('/api/posts/:id', signedIn, async (c) => {
     const id = c.req.param('id');
     const post = isPostId(id) ? await getPost(kv, id) : null;
     // Someone else's post looks exactly like a missing one (404, never 403).
