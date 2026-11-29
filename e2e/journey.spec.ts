@@ -1,4 +1,7 @@
+import { readFileSync } from 'node:fs';
+import http from 'node:http';
 import { expect, test, type Page } from '@playwright/test';
+import { strFromU8, unzipSync } from 'fflate';
 import { createFsStorage } from '../src/server/adapters/fs';
 import { publishPost } from '../src/server/posts/store';
 import { POST_CSP } from '../src/shared/render/post-page';
@@ -132,6 +135,20 @@ test('my posts lists, downloads and deletes my posts', async ({ page }) => {
   await page.getByRole('button', { name: 'Download all posts (.zip)' }).click();
   const download = await downloadPromise;
   expect(download.suggestedFilename()).toMatch(/^longtweet-e2e_.*\.zip$/);
+  // Check what is inside, not just that a file arrived.
+  const files = unzipSync(new Uint8Array(readFileSync(await download.path())));
+  const texts = Object.values(files).map((bytes) => strFromU8(bytes));
+  expect(Object.keys(files)).toHaveLength(2);
+  expect(
+    Object.keys(files).every((name) => /^\d{4}-\d{2}-\d{2}-[A-Za-z0-9_-]{9}\.md$/.test(name)),
+  ).toBe(true);
+  for (const title of ['First post', 'Second post']) {
+    const text = texts.find((t) => t.includes(`title: "${title}"`));
+    expect(text, title).toBeDefined();
+    expect(text).toContain('lang: "en"');
+    expect(text).toMatch(/url: "http:\/\/127\.0\.0\.1:\d+\/[A-Za-z0-9_-]{9}"/);
+    expect(text?.trimEnd().endsWith(`Body of ${title}.`)).toBe(true);
+  }
 
   page.once('dialog', (dialog) => void dialog.accept());
   await page.getByRole('button', { name: 'Delete', exact: true }).first().click();
@@ -229,7 +246,101 @@ test('warns before leaving with unpublished text', async ({ page }) => {
   expect(await dialog).toBe('beforeunload');
 });
 
-test('signed-out visitors are sent to sign in, then back', async ({ page }) => {
-  await page.goto('/compose');
-  await expect(page).toHaveURL(/\/sign-in\?next=%2Fcompose$/);
+test('signed-out visitors are sent to sign in, then back to where they were', async ({
+  page,
+  request,
+}) => {
+  const handle = uniqueHandle();
+  const created = await request.post('/api/auth/local/sign-up', {
+    data: { handle, password: 'e2e password 123' },
+  });
+  expect(created.status()).toBe(201);
+
+  await page.goto('/posts');
+  await expect(page).toHaveURL(/\/sign-in\?next=%2Fposts$/);
+  await page.getByLabel('Handle').fill(handle);
+  await page.getByLabel('Password').fill('e2e password 123');
+  await page.locator('form').getByRole('button', { name: 'Sign in' }).click();
+  await expect(page).toHaveURL(/\/posts$/);
+  await expect(page.getByRole('heading', { level: 1 })).toHaveText('My posts');
+
+  // A next= that points off the site is ignored.
+  await page.evaluate(() => window.localStorage.clear());
+  await page.goto('/sign-in?next=https://evil.example/');
+  await page.getByLabel('Handle').fill(handle);
+  await page.getByLabel('Password').fill('e2e password 123');
+  await page.locator('form').getByRole('button', { name: 'Sign in' }).click();
+  await expect(page).toHaveURL(/\/compose$/);
+});
+
+test('deleting the account removes the posts and the sign-in', async ({ page, request }) => {
+  const handle = await signUp(page);
+  await page.getByLabel('Your post').fill('A post that will go away with the account.');
+  page.once('dialog', (dialog) => void dialog.accept());
+  await page.getByRole('button', { name: 'Publish' }).click();
+  await page.waitForURL(/\/[A-Za-z0-9_-]{9}$/);
+  const postPath = new URL(page.url()).pathname;
+  expect((await request.get(postPath)).status()).toBe(200);
+
+  await page.goto('/posts');
+  await expect(page.getByText('1 post')).toBeVisible();
+  // Accept the confirmation, then the "deleted" notice.
+  page.on('dialog', (dialog) => void dialog.accept());
+  await page.getByRole('button', { name: 'Delete my account' }).click();
+  await expect(page).toHaveURL(/\/$/);
+  await expect(page.getByRole('link', { name: 'Sign in' }).first()).toBeVisible();
+
+  expect((await request.get(postPath)).status()).toBe(404);
+  const signIn = await request.post('/api/auth/local/sign-in', {
+    data: { handle, password: 'e2e password 123' },
+  });
+  expect(signIn.status()).toBe(401);
+  // The handle is free again.
+  const again = await request.post('/api/auth/local/sign-up', {
+    data: { handle, password: 'e2e password 123' },
+  });
+  expect(again.status()).toBe(201);
+});
+
+test('raw paths are routed before any normalization, like at the edge', async () => {
+  // Node's URL parsing would turn these into /content/... before routing;
+  // the server must route the raw path, exactly as CloudFront does.
+  for (const rawPath of [
+    '/assets/../content/x.json',
+    '/assets/%2e%2e/content/x.json',
+    '/app/404.html',
+    '/posts/3hiz8afxa',
+  ]) {
+    const status = await new Promise<number>((resolve, reject) => {
+      const req = http.request(`${E2E_BASE_URL}${rawPath}`, { path: rawPath }, (res) => {
+        res.resume();
+        resolve(res.statusCode ?? 0);
+      });
+      req.on('error', reject);
+      req.end();
+    });
+    expect(status, rawPath).toBe(404);
+  }
+});
+
+test('the trailing-slash redirect keeps the query string (the X callback relies on it)', async ({
+  request,
+}) => {
+  const response = await request.get('/callback/?oauth_token=abc&oauth_verifier=def', {
+    maxRedirects: 0,
+  });
+  expect(response.status()).toBe(301);
+  expect(response.headers().location).toBe('/callback?oauth_token=abc&oauth_verifier=def');
+});
+
+test('uptime checks: the health route and the fixture post page', async ({ request }) => {
+  const health = await request.get('/api/health');
+  expect(health.status()).toBe(200);
+  expect(await health.json()).toEqual({ ok: true, stage: 'local' });
+  const fixture = await request.get('/healthchk');
+  expect(fixture.status()).toBe(200);
+  expect(fixture.headers()['x-robots-tag']).toBe('noindex, nofollow');
+  const html = await fixture.text();
+  expect(html).toContain('longtweet-health-fixture');
+  expect(html).toContain('<meta name="robots" content="noindex, nofollow">');
 });

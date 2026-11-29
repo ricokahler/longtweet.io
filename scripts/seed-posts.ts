@@ -3,7 +3,9 @@
 // The English post is Rico Kahler's own 2020 post that explains how Long
 // Tweet works (https://longtweet.io/3hiz8afxa, also in legacy/blog.md). Two
 // small edits for this repo's house style: em dashes became other
-// punctuation, and its images, which lived on longtweet.io, are links.
+// punctuation, and its images, which lived on longtweet.io, are links. It
+// also says X where the 2020 text said Twitter, and its links to other
+// people's X profiles and posts are plain text.
 // The Spanish, French and Portuguese posts were written for this repo.
 
 export interface SamplePost {
@@ -19,11 +21,11 @@ On-demand static site generation.
 
 ---
 
-Recently on Twitter, [I've seen a lot of people use TwitLonger](https://twitter.com/search?q=tl.gd&src=typed_query). TwitLonger is a site separate from Twitter that lets users log in with their Twitter account and create longer, more traditional blog-style type of posts.
+Recently on X, I've seen a lot of people use TwitLonger. TwitLonger is a site separate from X that lets users log in with their X account and create longer, more traditional blog-style type of posts.
 
-TwitLonger is a free-to-use service, however, it's littered with ads to pay for the server maintenance costs. TwitLonger is a self-funded project run by [one person](https://twitter.com/stuartgibson), so I mostly believe their claim that the ads are required to keep the site alive.
+TwitLonger is a free-to-use service, however, it's littered with ads to pay for the server maintenance costs. TwitLonger is a self-funded project run by one person, so I mostly believe their claim that the ads are required to keep the site alive.
 
-Oh also: TwitLonger is also [well over 10 years old](https://twitter.com/twitlonger/status/18896126622?s=20) (crazy)!
+Oh also: TwitLonger is also well over 10 years old (crazy)!
 
 Given that, the question that comes in mind is: **Can we make a TwitLonger alternative that is ad-free in the year 2020?**
 

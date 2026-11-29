@@ -4,13 +4,21 @@ import path from 'node:path';
 import { chromium, type Browser, type Page } from '@playwright/test';
 import { POST_CSP } from '../src/shared/render/post-page';
 
-// Live eval: the real writer and reader journey against a deployed stack,
-// through the real surface (browser + CloudFront), checking state after
+// Live eval: the real writer and reader journey against a deployed stage,
+// through the real surface (a browser and CloudFront), checking state after
 // every write. Nothing is faked; cleanup always runs.
 //
 //   LONGTWEET_EVAL_URL=https://d123.cloudfront.net npm run eval:staging
 //
-// Writes a JSON trace to eval-results/. Refuses to run against longtweet.io.
+// Safety:
+//  - LONGTWEET_EVAL_URL must be set explicitly; longtweet.io hosts are refused.
+//  - Before any write, GET /api/config must report stage "staging"
+//    (LONGTWEET_EVAL_STAGE overrides the expected stage, never to production).
+//    That also catches a production cloudfront.net hostname.
+//  - The browser may not leave the origin, and HTTP calls refuse redirects.
+//  - The trace holds only allowlisted diagnostics: no password, token or
+//    raw tool output.
+// Writes a JSON trace to eval-results/.
 
 const REFUSED_HOSTS = new Set(['longtweet.io', 'www.longtweet.io', 'api.longtweet.io']);
 const PAGE_BUDGET_BYTES = 10 * 1024;
@@ -19,7 +27,9 @@ const POLL_TIMEOUT_MS = 5 * 60_000;
 
 type FailureClass =
   | 'config'
+  | 'wrong-stage'
   | 'unreachable'
+  | 'off-origin'
   | 'sign-up'
   | 'publish'
   | 'read-back'
@@ -37,7 +47,8 @@ interface Step {
   durationMs: number;
   url?: string;
   status?: number;
-  details?: Record<string, unknown>;
+  details?: Record<string, string | number | boolean | null>;
+  /** Allowlisted only: a validator name, or an error class such as TimeoutError. */
   error?: string;
 }
 
@@ -45,15 +56,24 @@ interface Trace {
   kind: 'longtweet-staging-eval';
   runId: string;
   baseUrl: string;
+  expectedStage: string;
   startedAt: string;
   finishedAt?: string;
-  result: 'pass' | 'fail' | 'skipped';
+  result: 'pass' | 'fail';
   failureClass?: FailureClass;
   steps: Step[];
   validators: Record<string, { ok: boolean; expected?: unknown; actual?: unknown }>;
-  cleanup: { attempted: boolean; ok: boolean; status?: number; error?: string };
+  blockedRequests: string[];
+  cleanup: {
+    attempted: boolean;
+    ok: boolean;
+    via?: 'session' | 'sign-in';
+    status?: number;
+    error?: string;
+  };
 }
 
+/** An error whose message is safe to record (written by this script, never by a tool). */
 class StepError extends Error {
   readonly failureClass: FailureClass;
   constructor(failureClass: FailureClass, message: string) {
@@ -62,13 +82,20 @@ class StepError extends Error {
   }
 }
 
+/** What may go into the trace for an error: our own messages, or just a class name. */
+export function safeErrorText(error: unknown): string {
+  if (error instanceof StepError) return error.message;
+  if (error instanceof Error) return error.name || 'Error';
+  return 'Error';
+}
+
 export function checkTarget(raw: string | undefined): URL {
   if (!raw) throw new StepError('config', 'LONGTWEET_EVAL_URL is not set');
   let url: URL;
   try {
     url = new URL(raw);
   } catch {
-    throw new StepError('config', `LONGTWEET_EVAL_URL is not a URL: ${raw}`);
+    throw new StepError('config', 'LONGTWEET_EVAL_URL is not a URL');
   }
   const host = url.hostname.toLowerCase().replace(/\.$/, '');
   if (REFUSED_HOSTS.has(host)) {
@@ -84,22 +111,43 @@ export function checkTarget(raw: string | undefined): URL {
   return new URL(url.origin);
 }
 
+export function expectedStage(env: NodeJS.ProcessEnv = process.env): string {
+  const stage = env.LONGTWEET_EVAL_STAGE ?? 'staging';
+  if (stage === 'production')
+    throw new StepError('config', 'The eval never runs against production.');
+  return stage;
+}
+
+/** fetch that never follows redirects: a 3xx is reported, not followed. */
+async function originFetch(url: string, init: RequestInit = {}): Promise<Response> {
+  const response = await fetch(url, { ...init, redirect: 'manual' });
+  if (response.status >= 300 && response.status < 400) {
+    throw new StepError(
+      'off-origin',
+      `Unexpected redirect (${response.status}) from ${new URL(url).pathname}`,
+    );
+  }
+  return response;
+}
+
 function chromiumPath(): string | undefined {
   if (process.env.PLAYWRIGHT_CHROMIUM_PATH) return process.env.PLAYWRIGHT_CHROMIUM_PATH;
   if (!process.env.CI && existsSync('/usr/bin/chromium')) return '/usr/bin/chromium';
   return undefined;
 }
 
-export async function runEval(base: URL, outDir = 'eval-results'): Promise<Trace> {
+export async function runEval(base: URL, stage: string, outDir = 'eval-results'): Promise<Trace> {
   const runId = `${new Date().toISOString().replace(/[:.]/g, '-')}-${randomBytes(3).toString('hex')}`;
   const trace: Trace = {
     kind: 'longtweet-staging-eval',
     runId,
     baseUrl: base.origin,
+    expectedStage: stage,
     startedAt: new Date().toISOString(),
     result: 'fail',
     steps: [],
     validators: {},
+    blockedRequests: [],
     cleanup: { attempted: false, ok: false },
   };
   const handle = `eval_${randomBytes(5).toString('hex')}`;
@@ -107,15 +155,15 @@ export async function runEval(base: URL, outDir = 'eval-results'): Promise<Trace
   const marker = `eval-marker-${randomBytes(6).toString('hex')}`;
   const title = `Long Tweet eval ${runId}`;
   const at = (p: string) => new URL(p, base).toString();
+  // Objects, so values set inside step callbacks are visible afterwards.
+  const account: { created: boolean; token: string | null } = { created: false, token: null };
+  const post: { id: string | null } = { id: null };
   let browser: Browser | undefined;
-  // Set inside a step callback; an object so TypeScript does not narrow it to null.
-  const session: { token: string | null } = { token: null };
-  let postId: string | null = null;
 
   async function step<T>(
     name: string,
     failureClass: FailureClass,
-    work: (record: Pick<Step, 'url' | 'status' | 'details'>) => Promise<T>,
+    work: (record: Step) => Promise<T>,
   ): Promise<T> {
     const started = Date.now();
     const record: Step = {
@@ -130,7 +178,7 @@ export async function runEval(base: URL, outDir = 'eval-results'): Promise<Trace
       record.ok = true;
       return value;
     } catch (error) {
-      record.error = error instanceof Error ? error.message : String(error);
+      record.error = safeErrorText(error);
       throw error instanceof StepError ? error : new StepError(failureClass, record.error);
     } finally {
       record.durationMs = Date.now() - started;
@@ -139,22 +187,45 @@ export async function runEval(base: URL, outDir = 'eval-results'): Promise<Trace
 
   function validate(name: string, ok: boolean, expected?: unknown, actual?: unknown): void {
     trace.validators[name] = { ok, expected, actual };
-    if (!ok)
-      throw new Error(
-        `${name} failed (expected ${JSON.stringify(expected)}, got ${JSON.stringify(actual)})`,
-      );
+    if (!ok) throw new StepError('content', `${name} failed`);
   }
 
-  async function readSession(page: Page): Promise<string | null> {
-    return page.evaluate(() => {
-      const raw = window.localStorage.getItem('longtweet.session');
-      return raw ? ((JSON.parse(raw) as { token?: string }).token ?? null) : null;
+  async function guardOrigin(page: Page): Promise<void> {
+    // Every request the browser makes must stay on the stage's origin,
+    // including navigations and redirects.
+    await page.route('**/*', async (route) => {
+      const url = new URL(route.request().url());
+      if (url.origin === base.origin || url.protocol === 'data:' || url.protocol === 'blob:') {
+        await route.continue();
+      } else {
+        trace.blockedRequests.push(url.origin);
+        await route.abort('blockedbyclient');
+      }
     });
   }
 
   try {
+    await step('check the target reports the expected stage', 'wrong-stage', async (r) => {
+      r.url = at('/api/config');
+      const response = await originFetch(r.url);
+      r.status = response.status;
+      validate('config status', response.status === 200, 200, response.status);
+      const config = (await response.json()) as { stage?: unknown };
+      const actual = typeof config.stage === 'string' ? config.stage : null;
+      r.details = { stage: actual };
+      if (actual !== stage) {
+        trace.validators['stage matches'] = { ok: false, expected: stage, actual };
+        throw new StepError(
+          'wrong-stage',
+          `Refusing: the target reports stage "${String(actual)}"`,
+        );
+      }
+      trace.validators['stage matches'] = { ok: true, expected: stage, actual };
+    });
+
     browser = await chromium.launch({ executablePath: chromiumPath() });
     const page = await (await browser.newContext()).newPage();
+    await guardOrigin(page);
 
     await step('open home page', 'unreachable', async (r) => {
       r.url = at('/');
@@ -171,10 +242,22 @@ export async function runEval(base: URL, outDir = 'eval-results'): Promise<Trace
       await page.getByRole('button', { name: 'Create account' }).first().click();
       await page.getByLabel('Handle').fill(handle);
       await page.getByLabel('Password').fill(password);
+      // Capture the sign-up response itself, so cleanup has the token even if
+      // the page never navigates.
+      const signUp = page.waitForResponse(
+        (response) => new URL(response.url()).pathname === '/api/auth/local/sign-up',
+      );
       await page.locator('form').getByRole('button', { name: 'Create account' }).click();
+      const response = await signUp;
+      r.status = response.status();
+      if (response.ok()) {
+        account.created = true;
+        const body = (await response.json()) as { token?: unknown };
+        account.token = typeof body.token === 'string' ? body.token : null;
+      }
+      validate('sign-up status', response.status() === 201, 201, response.status());
+      validate('session token received', account.token !== null, true, account.token !== null);
       await page.waitForURL(/\/compose$/, { timeout: 20_000 });
-      session.token = await readSession(page);
-      validate('session stored', session.token !== null, 'token', session.token ? 'token' : null);
       r.details = { handle };
     });
 
@@ -184,48 +267,37 @@ export async function runEval(base: URL, outDir = 'eval-results'): Promise<Trace
         .getByLabel('Your post')
         .fill(`## Heading ${marker}\n\nThis post checks the live publish path. **${marker}**`);
       await page.getByRole('tab', { name: 'Preview' }).click();
-      validate(
-        'preview renders the heading',
-        (await page.getByRole('heading', { name: `Heading ${marker}` }).count()) === 1,
-        1,
-        await page.getByRole('heading', { name: `Heading ${marker}` }).count(),
-      );
+      const headings = await page.getByRole('heading', { name: `Heading ${marker}` }).count();
+      validate('preview renders the heading', headings === 1, 1, headings);
       page.once('dialog', (dialog) => void dialog.accept());
       await page.getByRole('button', { name: 'Publish' }).click();
       await page.waitForURL(/\/[A-Za-z0-9_-]{9}$/, { timeout: 30_000 });
-      postId = new URL(page.url()).pathname.slice(1);
+      post.id = new URL(page.url()).pathname.slice(1);
       r.url = page.url();
-      r.details = { postId };
+      r.details = { postId: post.id };
     });
 
     await step('read the page back through CloudFront', 'read-back', async (r) => {
-      r.url = at(`/${postId ?? ''}`);
-      const response = await fetch(r.url, { headers: { 'Accept-Encoding': 'identity' } });
+      r.url = at(`/${post.id ?? ''}`);
+      const response = await originFetch(r.url, { headers: { 'Accept-Encoding': 'identity' } });
       r.status = response.status;
       const body = new Uint8Array(await response.arrayBuffer());
       const html = new TextDecoder().decode(body);
       validate('post status', response.status === 200, 200, response.status);
-      validate(
-        'post content type',
-        (response.headers.get('content-type') ?? '').startsWith('text/html'),
-        'text/html',
-        response.headers.get('content-type'),
-      );
+      const contentType = response.headers.get('content-type') ?? '';
+      validate('post content type', contentType.startsWith('text/html'), 'text/html', contentType);
       validate('post contains title', html.includes(title), true, html.includes(title));
       validate('post contains body marker', html.includes(marker), true, html.includes(marker));
-      validate(
-        'post CSP meta tag',
-        html.includes(`<meta http-equiv="Content-Security-Policy" content="${POST_CSP}">`),
-        POST_CSP,
-        /Content-Security-Policy" content="([^"]*)"/.exec(html)?.[1] ?? null,
-      );
+      const csp = /Content-Security-Policy" content="([^"]*)"/.exec(html)?.[1] ?? null;
+      validate('post CSP meta tag', csp === POST_CSP, POST_CSP, csp);
       const robotsMeta = html.includes('<meta name="robots" content="noindex, nofollow">');
       validate('post robots meta', robotsMeta, true, robotsMeta);
+      const robotsHeader = response.headers.get('x-robots-tag');
       validate(
         'post X-Robots-Tag header',
-        response.headers.get('x-robots-tag') === 'noindex, nofollow',
+        robotsHeader === 'noindex, nofollow',
         'noindex, nofollow',
-        response.headers.get('x-robots-tag'),
+        robotsHeader,
       );
       validate(
         'post size under 10 kB',
@@ -248,7 +320,8 @@ export async function runEval(base: URL, outDir = 'eval-results'): Promise<Trace
       await page.goto(r.url);
       const item = page.getByRole('link', { name: title }).first();
       await item.waitFor({ timeout: 15_000 });
-      validate('post listed', (await item.count()) === 1, 1, await item.count());
+      const count = await item.count();
+      validate('post listed', count === 1, 1, count);
     });
 
     await step('delete the post', 'delete', async () => {
@@ -258,13 +331,13 @@ export async function runEval(base: URL, outDir = 'eval-results'): Promise<Trace
     });
 
     await step('poll until the post URL answers 404', 'invalidation', async (r) => {
-      r.url = at(`/${postId ?? ''}`);
+      r.url = at(`/${post.id ?? ''}`);
       const started = Date.now();
       let attempts = 0;
       let status = 0;
       while (Date.now() - started < POLL_TIMEOUT_MS) {
         attempts += 1;
-        status = (await fetch(r.url, { redirect: 'manual' })).status;
+        status = (await originFetch(r.url)).status;
         if (status === 404) break;
         await new Promise((resolve) => setTimeout(resolve, POLL_INTERVAL_MS));
       }
@@ -278,27 +351,7 @@ export async function runEval(base: URL, outDir = 'eval-results'): Promise<Trace
     trace.result = 'fail';
     trace.failureClass = error instanceof StepError ? error.failureClass : 'unexpected';
   } finally {
-    const token = session.token;
-    if (token) {
-      trace.cleanup.attempted = true;
-      try {
-        const response = await fetch(at('/api/me'), {
-          method: 'DELETE',
-          headers: { Authorization: `Bearer ${token}` },
-        });
-        trace.cleanup.status = response.status;
-        const after = await fetch(at('/api/me'), { headers: { Authorization: `Bearer ${token}` } });
-        trace.cleanup.ok = response.status === 204 && after.status === 401;
-        if (!trace.cleanup.ok)
-          trace.cleanup.error = `delete ${response.status}, then /api/me ${after.status}`;
-      } catch (error) {
-        trace.cleanup.error = error instanceof Error ? error.message : String(error);
-      }
-      if (!trace.cleanup.ok && trace.result === 'pass') {
-        trace.result = 'fail';
-        trace.failureClass = 'cleanup';
-      }
-    }
+    await cleanup();
     await browser?.close();
     trace.finishedAt = new Date().toISOString();
     mkdirSync(outDir, { recursive: true });
@@ -307,28 +360,73 @@ export async function runEval(base: URL, outDir = 'eval-results'): Promise<Trace
     console.log(`Trace written to ${file}`);
   }
   return trace;
+
+  /** Deletes the throwaway account, signing in again if the token was lost. */
+  async function cleanup(): Promise<void> {
+    if (!account.created && !account.token) return;
+    trace.cleanup.attempted = true;
+    try {
+      let token = account.token;
+      trace.cleanup.via = 'session';
+      if (!token) {
+        trace.cleanup.via = 'sign-in';
+        const signIn = await originFetch(at('/api/auth/local/sign-in'), {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ handle, password }),
+        });
+        if (signIn.ok) {
+          const body = (await signIn.json()) as { token?: unknown };
+          token = typeof body.token === 'string' ? body.token : null;
+        }
+      }
+      if (!token) throw new StepError('cleanup', 'Could not get a session to delete the account');
+      const headers = { Authorization: `Bearer ${token}` };
+      let response = await originFetch(at('/api/me'), { method: 'DELETE', headers });
+      // Deletion answers 202 while a publish is still settling; retry briefly.
+      for (let i = 0; i < 12 && response.status === 202; i++) {
+        await new Promise((resolve) => setTimeout(resolve, 5_000));
+        response = await originFetch(at('/api/me'), { method: 'DELETE', headers });
+      }
+      trace.cleanup.status = response.status;
+      const after = await originFetch(at('/api/me'), { headers });
+      trace.cleanup.ok = response.status === 204 && after.status === 401;
+      if (!trace.cleanup.ok) {
+        trace.cleanup.error = `delete answered ${response.status}, then /api/me ${after.status}`;
+      }
+    } catch (error) {
+      trace.cleanup.error = safeErrorText(error);
+    }
+    if (!trace.cleanup.ok && trace.result === 'pass') {
+      trace.result = 'fail';
+      trace.failureClass = 'cleanup';
+    }
+  }
 }
 
 async function main(): Promise<void> {
   if (!process.env.LONGTWEET_EVAL_URL) {
     console.log(
       'Skipping the staging eval: LONGTWEET_EVAL_URL is not set.\n' +
-        'Set it to a deployed stack, for example LONGTWEET_EVAL_URL=https://d1234.cloudfront.net npm run eval:staging',
+        'Set it to a deployed staging stack, for example LONGTWEET_EVAL_URL=https://d1234.cloudfront.net npm run eval:staging',
     );
     return;
   }
   let base: URL;
+  let stage: string;
   try {
     base = checkTarget(process.env.LONGTWEET_EVAL_URL);
+    stage = expectedStage();
   } catch (error) {
-    console.error(error instanceof Error ? error.message : String(error));
+    console.error(safeErrorText(error));
     process.exit(2);
   }
-  const trace = await runEval(base);
-  for (const s of trace.steps)
+  const trace = await runEval(base, stage);
+  for (const s of trace.steps) {
     console.log(
       `${s.ok ? 'PASS' : 'FAIL'}  ${s.name} (${s.durationMs} ms)${s.error ? `: ${s.error}` : ''}`,
     );
+  }
   console.log(
     `Cleanup: ${trace.cleanup.ok ? 'ok' : `not ok${trace.cleanup.error ? ` (${trace.cleanup.error})` : ''}`}`,
   );

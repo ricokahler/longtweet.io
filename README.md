@@ -31,21 +31,21 @@ flowchart LR
 
 ### Each AWS service and why it is there
 
-| Service                    | Role                                                                                                                                                                                                                                                                                                              |
-| -------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **CloudFront**             | The only public entry point. Caches post pages at the edge, adds security headers, and sends `/api/*` to the API so everything is same-origin (no CORS).                                                                                                                                                          |
-| **CloudFront Functions**   | Routing at the edge: app routes to `app/index.html`, `/assets/*` to `app/assets/*`, post ids to `posts/{id}`, anything else to the 404 page. A second function marks post pages `X-Robots-Tag: noindex`. The same routing module runs in the local dev server ([`src/shared/routing.ts`](src/shared/routing.ts)). |
-| **S3**                     | A private, versioned, encrypted bucket reachable only through CloudFront (Origin Access Control). `app/` holds the web app, `posts/` the rendered pages, `content/` the post bodies (never served).                                                                                                               |
-| **API Gateway (HTTP API)** | Puts the Lambda behind CloudFront's `/api/*` behavior, with stage throttling as a safety net.                                                                                                                                                                                                                     |
-| **Lambda**                 | One function running the [Hono](https://hono.dev) API: accounts, publishing (the one-time render), deleting (which also invalidates the CDN copy), export. Bundled with esbuild, Node 24 on arm64, structured JSON logs kept 30 days.                                                                             |
-| **DynamoDB**               | One on-demand table with point-in-time recovery: users, handles, sessions, the per-user post index and rate-limit counters (which expire through TTL). Every key is `pk` (up to the last `/`) plus `sk`, so listing a user's posts is one Query.                                                                  |
-| **SSM Parameter Store**    | Optional X API keys (SecureString) and the values CloudFront only knows after it exists (site URL, distribution id), read at cold start.                                                                                                                                                                          |
+| Service                                  | Role                                                                                                                                                                                                                                                                                                                                                                        |
+| ---------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **CloudFront**                           | The only public entry point. Caches post pages at the edge, adds security headers, and sends `/api/*` to the API so everything is same-origin (no CORS).                                                                                                                                                                                                                    |
+| **CloudFront Functions**                 | Routing at the edge: app routes to `app/index.html`, `/assets/*` to `app/assets/*`, post ids to `posts/{id}`, anything else to the 404 page. A second function marks post pages `X-Robots-Tag: noindex`. The same routing module runs in the local dev server ([`src/shared/routing.ts`](src/shared/routing.ts)).                                                           |
+| **S3**                                   | A private, versioned, encrypted bucket reachable only through CloudFront (Origin Access Control). `app/` holds the web app, `posts/` the rendered pages, `content/` the post bodies (never served).                                                                                                                                                                         |
+| **API Gateway (HTTP API)**               | Puts the Lambda behind CloudFront's `/api/*` behavior, with stage throttling as a safety net. CloudFront adds a secret header (from Secrets Manager) to every request, and the Lambda refuses requests without it, so the API cannot be called around CloudFront.                                                                                                           |
+| **Lambda**                               | One function running the [Hono](https://hono.dev) API: accounts, publishing (the one-time render), deleting (which also invalidates the CDN copy), "download all" (a zip stored under `exports/` for a day and handed out as a five-minute link). Bundled with esbuild, Node 24 on arm64, its own IAM role with no AWS managed policies, structured JSON logs kept 30 days. |
+| **DynamoDB**                             | One on-demand table with point-in-time recovery: users, handles, sessions, the per-user post index and rate-limit counters (which expire through TTL). Every key is `pk` (up to the last `/`) plus `sk`, so listing a user's posts is one Query.                                                                                                                            |
+| **SSM Parameter Store, Secrets Manager** | Optional X API keys (SecureString), the values CloudFront only knows after it exists (site URL, distribution id), and the CloudFront-to-API secret, read at cold start.                                                                                                                                                                                                     |
 
 ### How it scales
 
 Reads never touch Lambda or DynamoDB. A post that goes viral is one object in S3 served from CloudFront's cache, so the read path scales with the CDN and costs about what serving a small static file costs. Writes are rare in comparison and go through one small Lambda. All of it is pay per request, so an idle stage costs close to nothing.
 
-Security and privacy, briefly: post pages carry a strict Content-Security-Policy in a meta tag (`default-src 'none'`, the one inline script allowed by hash), `noindex`, and `no-referrer`. Sessions are bearer tokens kept in `localStorage` (there are no cookies anywhere) and stored server-side only as SHA-256 hashes. Local account passwords are hashed with scrypt and a per-user salt. Sign in with X reads the X user id and handle once and never stores an X token.
+Security and privacy, briefly: post pages carry a strict Content-Security-Policy in a meta tag (`default-src 'none'`, the one inline script allowed by hash), `noindex`, and `no-referrer`; imported HTML is cleaned with a strict allowlist. Sessions are bearer tokens kept in `localStorage` (there are no cookies anywhere) and stored server-side only as SHA-256 hashes. Local account passwords are hashed with scrypt and a per-user salt. Sign in with X reads the X user id and handle once and never stores an X token; the temporary OAuth request token is kept at most 10 minutes and consumed atomically. Deleting a post removes it from CloudFront within a few minutes (browsers revalidate post pages every time); backups keep deleted data for up to 35 days.
 
 ## Run your own on AWS in one command
 
@@ -59,9 +59,10 @@ npm run deploy
 That builds the web app, bootstraps the AWS CDK in your account if needed, deploys the stack `LongTweet-dev-<your user name>` to `us-east-1`, and prints the site URL (a `https://….cloudfront.net` address). Open it, create an account and publish.
 
 - **Pick a stage:** `npm run deploy -- --stage staging`. Each stage is a separate stack (`LongTweet-<stage>`) built from the same code. Stage settings live in [`infra/config.ts`](infra/config.ts).
+- **Site deploys** only write under `app/`: the deployment runs with its own role that cannot touch `posts/`, `content/` or anything else. Hashed files in `app/assets/` are never pruned, so people with the previous version open keep working during a deploy. They are small; to clear out old ones, delete `app/assets/` objects older than a few weeks by hand (the current `index.html` lists the ones in use).
 - **Throwaway stage:** `npm run deploy -- --stage dev-test --destroy-on-removal` lets `npm run destroy -- --stage dev-test` delete the bucket and table too. Without that flag, data is retained when a stack is deleted.
 - **Look before you deploy:** `npm run synth -- --stage staging` writes the CloudFormation template to `cdk.out/` without touching AWS.
-- **Production** (`--stage production`) is only deployed by the manual promote workflow and is never destroyed by these scripts.
+- **Production** (`--stage production`) changes only through the manual promote workflow and its deploy role (added in the ops PR). The CDK app refuses to render production unless that workflow's marker (`LONGTWEET_ALLOW_PRODUCTION_DEPLOY=yes`) is set, the deploy script accepts no pass-through CDK arguments, the production stack has CloudFormation termination protection, and these scripts never destroy it.
 
 ### Configuration
 
@@ -88,9 +89,9 @@ The function reads them at cold start; X sign-in turns on when both exist. Local
 
 ## Operations, cost and load testing
 
-- **Operations:** alarms, dashboards, deploys and incident steps are in [docs/runbook.md](docs/runbook.md).
-- **Cost:** the cost model is in [docs/cost.md](docs/cost.md). The main drivers are CloudFront requests and data transfer for readers; Lambda, API Gateway and DynamoDB only see writers.
-- **Load testing:** how capacity was measured is in [docs/load-test.md](docs/load-test.md).
+- **Operations:** alarms, dashboards, deploys and incident steps: `docs/runbook.md` (added in the ops PR). Uptime checks can use `GET /api/health` (no auth, one cheap read, reports the stage) and `/healthchk`, a fixed post page from the real renderer that ships with every site deploy.
+- **Cost:** the cost model: `docs/cost.md` (added in the ops PR). The main drivers are CloudFront requests and data transfer for readers; Lambda, API Gateway and DynamoDB only see writers.
+- **Load testing:** how capacity was measured: `docs/load-test.md` (added in the ops PR).
 
 ## Develop locally
 
@@ -113,7 +114,7 @@ The local server plays the part of CloudFront, S3, API Gateway and Lambda on one
 | `npm run screenshots`            | Saves home, compose, post and my-posts screenshots to `screenshots/`             |
 | `npm run eval:staging`           | The live journey against a deployed stage; see below                             |
 
-**Live eval.** `LONGTWEET_EVAL_URL=https://<your stage> npm run eval:staging` signs up a throwaway account in a real browser, publishes, reads the page back through CloudFront (content, CSP, `noindex`, size under 10 kB), finds it in My posts, deletes it, waits until the URL answers 404, deletes the account, and writes a JSON trace to `eval-results/`. It refuses to run against longtweet.io.
+**Live eval.** `LONGTWEET_EVAL_URL=https://<your staging stage> npm run eval:staging` first checks that `/api/config` reports stage `staging` (so it cannot write to production, even through a cloudfront.net address), then signs up a throwaway account in a real browser that may not leave the site's origin, publishes, reads the page back through CloudFront (content, CSP, `noindex`, size under 10 kB), finds it in My posts, deletes it, waits until the URL answers 404, deletes the account (signing in again if needed), and writes a JSON trace to `eval-results/` with no password or token in it. It refuses longtweet.io outright.
 
 ### Code map
 

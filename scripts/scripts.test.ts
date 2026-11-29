@@ -4,19 +4,32 @@ import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { createFsStorage } from '../src/server/adapters/fs';
 import { listUserPosts } from '../src/server/posts/store';
+import { spawnSync } from 'node:child_process';
 import { checkSafety, defaultStage, parseArgs } from './cdk';
-import { checkTarget } from './eval-staging';
+import { checkTarget, expectedStage, safeErrorText } from './eval-staging';
 import { seed } from './seed';
 import { SAMPLE_POSTS } from './seed-posts';
 
 describe('deploy script safety', () => {
-  it('parses the stage and passes extra CDK arguments through', () => {
-    expect(parseArgs(['deploy', '--stage', 'staging', '--yes', '--', '--hotswap'])).toMatchObject({
+  it('accepts only its own flags, so nothing can pass through to the CDK CLI', () => {
+    expect(parseArgs(['deploy', '--stage', 'staging', '--yes'])).toEqual({
       command: 'deploy',
       stage: 'staging',
+      destroyOnRemoval: false,
       yes: true,
-      extra: ['--hotswap'],
     });
+    for (const extra of [
+      ['--', '-c', 'stage=production'],
+      ['-c', 'stage=production'],
+      ['--context', 'stage=production'],
+      ['LongTweet-production'],
+      ['--all'],
+      ['--hotswap'],
+    ]) {
+      expect(() => parseArgs(['deploy', '--stage', 'staging', ...extra]), extra.join(' ')).toThrow(
+        /Unknown argument/,
+      );
+    }
     expect(parseArgs(['synth', '--stage=production']).stage).toBe('production');
     expect(() => parseArgs(['deploy', '--stage', 'Bad Stage'])).toThrow();
     expect(() => parseArgs(['launch'])).toThrow();
@@ -29,7 +42,6 @@ describe('deploy script safety', () => {
       stage: 'production',
       destroyOnRemoval: false,
       yes: true,
-      extra: [],
       ...extra,
     });
     expect(() => checkSafety(production('deploy'), {})).toThrow(/promote workflow/);
@@ -91,5 +103,39 @@ describe('seed', () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+});
+
+describe('CDK app production guard', () => {
+  it('refuses to synthesize production without the promote marker, whatever the CLI passes', () => {
+    const env = { ...process.env, LONGTWEET_ALLOW_PRODUCTION_DEPLOY: '' };
+    for (const extraEnv of [
+      { STAGE: 'production' },
+      { CDK_CONTEXT_JSON: JSON.stringify({ stage: 'production' }) },
+    ]) {
+      const result = spawnSync('npx', ['tsx', 'infra/bin/longtweet.ts'], {
+        env: { ...env, ...extraEnv },
+        encoding: 'utf8',
+      });
+      expect(result.status).not.toBe(0);
+      expect(result.stderr).toContain('Refusing to synthesize LongTweet-production');
+    }
+  }, 60_000);
+});
+
+describe('staging eval guards', () => {
+  it('expects the staging stage and never production', () => {
+    expect(expectedStage({})).toBe('staging');
+    expect(expectedStage({ LONGTWEET_EVAL_STAGE: 'local' })).toBe('local');
+    expect(() => expectedStage({ LONGTWEET_EVAL_STAGE: 'production' })).toThrow(/never/);
+  });
+
+  it('records only an error class for tool errors, never their messages', () => {
+    const playwrightLike = new Error(
+      'locator.fill: Timeout 30000ms exceeded. value: "hunter2-password"',
+    );
+    playwrightLike.name = 'TimeoutError';
+    expect(safeErrorText(playwrightLike)).toBe('TimeoutError');
+    expect(safeErrorText('a string')).toBe('Error');
   });
 });

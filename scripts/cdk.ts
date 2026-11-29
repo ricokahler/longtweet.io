@@ -14,8 +14,12 @@ import { DEPLOY_REGION, isValidStageName, PRODUCTION_STAGE, stackName } from '..
 //   npm run synth -- --stage production    synthesize only, no AWS calls
 //   npm run destroy -- --stage dev-x       delete a stage's stack
 //
-// Production is only deployed by the manual promote workflow, which sets
-// LONGTWEET_ALLOW_PRODUCTION_DEPLOY=yes. Production is never destroyed.
+// Production is only deployed by the manual promote workflow, which runs
+// with the promote role (added in the ops PR) and sets
+// LONGTWEET_ALLOW_PRODUCTION_DEPLOY=yes. Production is never destroyed here,
+// and its stack has CloudFormation termination protection. Only the flags
+// below are accepted; nothing is passed through to the CDK CLI, so no extra
+// argument can select another stack or context.
 
 type Command = 'synth' | 'deploy' | 'destroy';
 
@@ -24,8 +28,9 @@ interface Options {
   stage: string;
   destroyOnRemoval: boolean;
   yes: boolean;
-  extra: string[];
 }
+
+export const PRODUCTION_MARKER = 'LONGTWEET_ALLOW_PRODUCTION_DEPLOY';
 
 export function defaultStage(): string {
   let name: string;
@@ -46,14 +51,15 @@ export function defaultStage(): string {
 export function parseArgs(argv: string[]): Options {
   const [command, ...rest] = argv;
   if (command !== 'synth' && command !== 'deploy' && command !== 'destroy') {
-    throw new Error('Usage: tsx scripts/cdk.ts <synth|deploy|destroy> [--stage <name>] [--yes]');
+    throw new Error(
+      'Usage: tsx scripts/cdk.ts <synth|deploy|destroy> [--stage <name>] [--destroy-on-removal] [--yes]',
+    );
   }
   const options: Options = {
     command,
     stage: process.env.STAGE ?? defaultStage(),
     destroyOnRemoval: false,
     yes: false,
-    extra: [],
   };
   for (let i = 0; i < rest.length; i++) {
     const arg = rest[i] ?? '';
@@ -61,10 +67,10 @@ export function parseArgs(argv: string[]): Options {
     else if (arg.startsWith('--stage=')) options.stage = arg.slice('--stage='.length);
     else if (arg === '--destroy-on-removal') options.destroyOnRemoval = true;
     else if (arg === '--yes' || arg === '-y') options.yes = true;
-    else if (arg === '--') {
-      options.extra.push(...rest.slice(i + 1));
-      break;
-    } else options.extra.push(arg);
+    else
+      throw new Error(
+        `Unknown argument "${arg}". Allowed: --stage <name>, --destroy-on-removal, --yes.`,
+      );
   }
   if (!isValidStageName(options.stage)) {
     throw new Error(
@@ -83,7 +89,7 @@ export function checkSafety(options: Options, env: NodeJS.ProcessEnv = process.e
   if (options.destroyOnRemoval) {
     throw new Error('Refusing --destroy-on-removal for production.');
   }
-  if (options.command === 'deploy' && env.LONGTWEET_ALLOW_PRODUCTION_DEPLOY !== 'yes') {
+  if (options.command === 'deploy' && env[PRODUCTION_MARKER] !== 'yes') {
     throw new Error(
       'Production is only deployed by the manual promote workflow ' +
         '(it sets LONGTWEET_ALLOW_PRODUCTION_DEPLOY=yes). Use --stage staging or a dev stage.',
@@ -91,9 +97,10 @@ export function checkSafety(options: Options, env: NodeJS.ProcessEnv = process.e
   }
 }
 
-function run(command: string, args: string[]): void {
+function run(command: string, args: string[], extraEnv: Record<string, string> = {}): void {
   console.log(`\n$ ${[command, ...args].join(' ')}`);
   const result = spawnSync(command, args, {
+    env: { ...process.env, ...extraEnv },
     stdio: 'inherit',
     shell: process.platform === 'win32',
   });
@@ -124,14 +131,7 @@ async function main(): Promise<void> {
   if (options.destroyOnRemoval) context.push('-c', 'destroyOnRemoval=true');
 
   if (options.command === 'destroy') {
-    run('npx', [
-      'cdk',
-      'destroy',
-      name,
-      ...context,
-      ...(options.yes ? ['--force'] : []),
-      ...options.extra,
-    ]);
+    run('npx', ['cdk', 'destroy', name, ...context, ...(options.yes ? ['--force'] : [])]);
     console.log(
       `\n${name} deleted. Unless it was deployed with --destroy-on-removal, its bucket and table were retained; delete them in the AWS console if you no longer need the data.`,
     );
@@ -141,7 +141,9 @@ async function main(): Promise<void> {
   run('npm', ['run', 'build']);
 
   if (options.command === 'synth') {
-    run('npx', ['cdk', 'synth', name, ...context, '--quiet', ...options.extra]);
+    // Synthesizing is read-only, so it may render production (the CDK app
+    // otherwise refuses to without the promote marker).
+    run('npx', ['cdk', 'synth', name, ...context, '--quiet'], { [PRODUCTION_MARKER]: 'yes' });
     console.log(`\nSynthesized ${name} into cdk.out/`);
     return;
   }
@@ -163,7 +165,6 @@ async function main(): Promise<void> {
     outputsFile,
     '--require-approval',
     options.yes ? 'never' : 'broadening',
-    ...options.extra,
   ]);
 
   if (existsSync(outputsFile)) {

@@ -23,6 +23,7 @@ export default defineConfig({
       HOST: '127.0.0.1',
       SITE_URL: E2E_BASE_URL,
       SIGNUPS: 'open',
+      AUTH_ATTEMPTS_PER_WINDOW: '200',
     },
   },
 });
