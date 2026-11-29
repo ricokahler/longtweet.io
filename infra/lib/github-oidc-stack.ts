@@ -17,8 +17,15 @@
  * (deploy, file publishing, image publishing, lookup) in this account. All real
  * permissions come from those roles, which `cdk bootstrap` created and which
  * CloudFormation uses to deploy. That keeps this policy short and reviewable.
+ *
+ * The bootstrap roles can deploy any stack in the account. So if staging and
+ * production share an account, the staging role could change production and
+ * skip the production approval. Production therefore gets its own AWS account:
+ * this stack refuses to put the production role next to another environment's
+ * role unless `sharedAccount` says that risk is accepted.
  */
-import { Aws, CfnOutput, Duration, RemovalPolicy, Stack, StackProps } from 'aws-cdk-lib';
+import { Annotations, Aws, CfnOutput, Duration, RemovalPolicy, Stack } from 'aws-cdk-lib';
+import type { StackProps } from 'aws-cdk-lib';
 import * as iam from 'aws-cdk-lib/aws-iam';
 import { Construct } from 'constructs';
 
@@ -41,12 +48,18 @@ export interface GitHubOidcStackProps extends StackProps {
    */
   readonly repository?: string;
   /**
-   * GitHub environments that get a deploy role in this account. If staging and
-   * production live in different AWS accounts, deploy this stack in each
-   * account with only that account's environment.
-   * @default ['staging', 'production']
+   * GitHub environments that get a deploy role in this account, usually one:
+   * deploy this stack in the staging account with ['staging'] and in the
+   * production account with ['production'].
    */
-  readonly environments?: readonly string[];
+  readonly environments: readonly string[];
+  /**
+   * Allow the production role in the same account as another environment's
+   * role. The other role can then deploy production through the shared CDK
+   * bootstrap roles, without the production approval. Off by default.
+   * @default false
+   */
+  readonly sharedAccount?: boolean;
   /**
    * An AWS account can have only one OIDC provider per URL. If this account
    * already has one for token.actions.githubusercontent.com, pass its ARN and
@@ -71,7 +84,7 @@ export class GitHubOidcStack extends Stack {
   /** Deploy role per GitHub environment name. */
   public readonly deployRoles: Record<string, iam.Role> = {};
 
-  constructor(scope: Construct, id: string, props: GitHubOidcStackProps = {}) {
+  constructor(scope: Construct, id: string, props: GitHubOidcStackProps) {
     super(scope, id, {
       description:
         'Long Tweet: GitHub Actions OIDC provider and per-environment deploy roles (deployed by hand, once per account)',
@@ -82,9 +95,22 @@ export class GitHubOidcStack extends Stack {
     if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repository)) {
       throw new Error(`GitHubOidcStack: repository must be owner/name, got "${repository}"`);
     }
-    const environments = props.environments ?? ['staging', 'production'];
+    const environments = [...new Set(props.environments)];
     if (environments.length === 0) {
       throw new Error('GitHubOidcStack: give at least one GitHub environment');
+    }
+    if (environments.includes('production') && environments.length > 1) {
+      if (!props.sharedAccount) {
+        throw new Error(
+          `GitHubOidcStack: production shares this account with ${environments.filter((e) => e !== 'production').join(', ')}. ` +
+            'Their roles could deploy production through the shared CDK bootstrap roles. ' +
+            'Use a separate AWS account for production, or pass sharedAccount (-c githubOidcSharedAccount=true) to accept that.',
+        );
+      }
+      Annotations.of(this).addWarningV2(
+        'longtweet:github-oidc-shared-account',
+        'GitHubOidcStack: production shares an account with another environment, so that role can deploy production without the production approval.',
+      );
     }
     for (const env of environments) {
       // GitHub allows more, but these names end up in role names and claims.

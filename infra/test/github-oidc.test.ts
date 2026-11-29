@@ -1,12 +1,15 @@
 import { App } from 'aws-cdk-lib';
-import { Match, Template } from 'aws-cdk-lib/assertions';
+import { Annotations, Match, Template } from 'aws-cdk-lib/assertions';
 import { describe, expect, it } from 'vitest';
 import { GitHubOidcStack, type GitHubOidcStackProps } from '../lib/github-oidc-stack';
 
-function synth(props: GitHubOidcStackProps = {}) {
+/** Both roles in one account, so the tests can check both side by side. */
+function synth(props: Partial<GitHubOidcStackProps> = {}) {
   const app = new App();
   const stack = new GitHubOidcStack(app, 'LongTweet-GitHubOidc', {
     env: { account: '111111111111', region: 'us-east-1' },
+    environments: ['staging', 'production'],
+    sharedAccount: true,
     ...props,
   });
   return { stack, template: Template.fromStack(stack) };
@@ -115,6 +118,24 @@ describe('GitHubOidcStack', () => {
         expect.stringContaining('AWS_PRODUCTION_ROLE_ARN'),
       ]),
     );
+  });
+
+  it('refuses production next to another environment unless the shared account is accepted', () => {
+    expect(() => synth({ sharedAccount: false })).toThrow(/separate AWS account for production/);
+    expect(() => synth({ sharedAccount: undefined })).toThrow(/separate AWS account for production/);
+    const { stack } = synth({ sharedAccount: true });
+    Annotations.fromStack(stack).hasWarning(
+      '*',
+      Match.stringLikeRegexp('can deploy production without the production approval'),
+    );
+  });
+
+  it('needs no opt-in for one environment per account', () => {
+    for (const env of ['staging', 'production']) {
+      const { template, stack } = synth({ environments: [env], sharedAccount: undefined });
+      expect(roles(template).map((r) => r.RoleName)).toEqual([`longtweet-github-deploy-${env}`]);
+      Annotations.fromStack(stack).hasNoWarning('*', Match.anyValue());
+    }
   });
 
   it('rejects bad input', () => {

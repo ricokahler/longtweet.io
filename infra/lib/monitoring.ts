@@ -47,9 +47,9 @@ export const RUNBOOK_URL =
   'https://github.com/ricokahler/longtweet.io/blob/master/docs/runbook.md';
 
 /**
- * The DynamoDB operations the app uses. DynamoDB reports SystemErrors per
- * operation, and every metric in an alarm is billed, so the alarm sums only
- * these.
+ * The DynamoDB operations the app uses (the same five its IAM policy allows).
+ * DynamoDB reports SystemErrors per operation, and every metric in an alarm
+ * is billed, so the alarm sums only these.
  */
 export const DYNAMODB_OPERATIONS: readonly dynamodb.Operation[] = [
   dynamodb.Operation.GET_ITEM,
@@ -57,7 +57,6 @@ export const DYNAMODB_OPERATIONS: readonly dynamodb.Operation[] = [
   dynamodb.Operation.UPDATE_ITEM,
   dynamodb.Operation.DELETE_ITEM,
   dynamodb.Operation.QUERY,
-  dynamodb.Operation.BATCH_WRITE_ITEM,
 ];
 
 /**
@@ -432,7 +431,7 @@ export class Monitoring extends Construct {
         title: 'Writes: API requests, 4xx, 5xx',
         width: 6,
         height: h,
-        left: [api.metricCount({ statistic: cloudwatch.Stats.SUM, period: FIVE_MINUTES, label: 'Requests' })],
+        left: [api.metricCount({ period: FIVE_MINUTES, label: 'Requests' })],
         right: [
           api.metricClientError({ statistic: cloudwatch.Stats.SUM, period: FIVE_MINUTES, label: '4xx' }),
           api.metricServerError({ statistic: cloudwatch.Stats.SUM, period: FIVE_MINUTES, label: '5xx' }),
@@ -555,7 +554,8 @@ export function buildAlarmSpecs(
         expression: 'IF(requests >= 20, 100 * FILL(errors, 0) / requests, 0)',
         usingMetrics: {
           errors: api.metricServerError({ statistic: cloudwatch.Stats.SUM, period: FIVE_MINUTES }),
-          requests: api.metricCount({ statistic: cloudwatch.Stats.SUM, period: FIVE_MINUTES }),
+          // SampleCount, the HTTP API construct's default for Count.
+          requests: api.metricCount({ period: FIVE_MINUTES }),
         },
         period: FIVE_MINUTES,
         label: 'API 5xx rate (%)',
@@ -599,11 +599,13 @@ export function buildAlarmSpecs(
     },
     {
       id: 'dynamodb-throttles',
-      title: 'DynamoDB: any throttled read or write in 5 minutes',
+      title: 'DynamoDB: any throttled read or write in the last 10 minutes',
       metric: dynamoThrottles(table),
       threshold: 1,
       comparisonOperator: GTE,
-      evaluationPeriods: 1,
+      // 1 of 2: FILL() turns a datapoint that has not arrived yet into 0, so a
+      // second period lets a late throttle datapoint still fire the alarm.
+      evaluationPeriods: 2,
       datapointsToAlarm: 1,
       reason:
         'The table is on-demand, so throttling should not happen. If it does, one key is hot (for example a rate-limit counter under attack) or the table hit an on-demand limit, and the request fails.',
@@ -674,5 +676,44 @@ function s3Metric(
     statistic: cloudwatch.Stats.AVERAGE,
     period: Duration.days(1),
     label,
+  });
+}
+
+/**
+ * The parts of the Long Tweet app stack that monitoring attaches to. Typed by
+ * shape, so this file does not depend on the stack class.
+ */
+export interface MonitoredStack extends Construct {
+  readonly config: {
+    readonly stage: string;
+    readonly alarmEmail?: string;
+    readonly monthlyBudgetUsd?: number;
+    readonly cloudFrontAdditionalMetrics?: boolean;
+  };
+  readonly fn: lambda.IFunction;
+  readonly logGroup: logs.ILogGroup;
+  readonly api: apigwv2.IHttpApi;
+  readonly table: dynamodb.ITable;
+  readonly bucket: s3.IBucket;
+  readonly distribution: cloudfront.IDistribution;
+}
+
+/**
+ * Adds monitoring to an app stack from its stage config. The CDK app wires it
+ * in one line: `new LongTweetStack(app, id, { ..., monitoring: monitorStack })`.
+ */
+export function monitorStack(stack: MonitoredStack): Monitoring {
+  const { config } = stack;
+  return new Monitoring(stack, 'Monitoring', {
+    stage: config.stage,
+    fn: stack.fn,
+    logGroup: stack.logGroup,
+    api: stack.api,
+    table: stack.table,
+    bucket: stack.bucket,
+    distribution: stack.distribution,
+    alarmEmail: config.alarmEmail,
+    monthlyBudgetUsd: config.monthlyBudgetUsd,
+    cloudFrontAdditionalMetrics: config.cloudFrontAdditionalMetrics ?? false,
   });
 }
