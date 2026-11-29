@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import {
   cpSync,
   mkdirSync,
@@ -37,9 +38,16 @@ interface AssetManifest {
   >;
   dockerImages?: Record<string, unknown>;
 }
+interface Artifact {
+  type: string;
+  properties?: Record<string, unknown>;
+  metadata?: Record<string, unknown[]>;
+  additionalMetadataFile?: string;
+  [key: string]: unknown;
+}
 interface Manifest {
   version: string;
-  artifacts: Record<string, { type: string; properties?: Record<string, unknown> }>;
+  artifacts: Record<string, Artifact>;
   [key: string]: unknown;
 }
 
@@ -88,6 +96,31 @@ function editManifest(dir: string, edit: (manifest: Manifest) => void) {
   edit(manifest);
   writeFileSync(file, JSON.stringify(manifest));
 }
+function stackArtifact(manifest: Manifest): Artifact {
+  const stack = manifest.artifacts['LongTweet-staging'];
+  if (!stack?.properties) throw new Error('no stack artifact');
+  return stack;
+}
+function editMetadataFile(dir: string, edit: (metadata: Record<string, unknown[]>) => void) {
+  const manifest = JSON.parse(readFileSync(path.join(dir, 'manifest.json'), 'utf8')) as Manifest;
+  const file = path.join(dir, stackArtifact(manifest).additionalMetadataFile ?? '');
+  const metadata = JSON.parse(readFileSync(file, 'utf8')) as Record<string, unknown[]>;
+  edit(metadata);
+  writeFileSync(file, JSON.stringify(metadata));
+}
+const templateFile = (dir: string) => path.join(dir, 'LongTweet-staging.template.json');
+const sha256 = (bytes: Buffer | string) => createHash('sha256').update(bytes).digest('hex');
+/** A legacy asset entry the CLI would build with Docker and publish. */
+const LEGACY_DOCKER_ASSET = {
+  type: 'aws:cdk:asset',
+  data: {
+    id: 'a'.repeat(64),
+    packaging: 'container-image',
+    path: 'asset.legacy',
+    sourceHash: 'a'.repeat(64),
+    imageNameParameter: 'AssetParametersImageName',
+  },
+};
 function firstFile(assets: AssetManifest) {
   const [entry] = Object.values(assets.files);
   if (!entry) throw new Error('no file assets');
@@ -240,6 +273,128 @@ describe('validate-cloud-assembly', () => {
         }),
       ).join('\n'),
     ).toMatch(/unexpected source key extra/);
+  });
+
+  it('refuses legacy asset metadata, in the metadata file or the manifest', () => {
+    // The synthesized stack keeps its metadata in a separate file.
+    const manifest = JSON.parse(
+      readFileSync(path.join(good.staging ?? '', 'manifest.json'), 'utf8'),
+    ) as Manifest;
+    expect(stackArtifact(manifest).additionalMetadataFile).toBe('LongTweet-staging.metadata.json');
+    expect(
+      tampered((dir) =>
+        editMetadataFile(dir, (metadata) => {
+          metadata['/LongTweet-staging/Legacy'] = [LEGACY_DOCKER_ASSET];
+        }),
+      ).join('\n'),
+    ).toMatch(/legacy asset metadata \(aws:cdk:asset\) is not allowed/);
+    expect(
+      tampered((dir) =>
+        editManifest(dir, (edited) => {
+          stackArtifact(edited).metadata = {
+            '/LongTweet-staging/Legacy': [{ ...LEGACY_DOCKER_ASSET, data: { packaging: 'file' } }],
+          };
+        }),
+      ).join('\n'),
+    ).toMatch(/legacy asset metadata \(aws:cdk:asset\) is not allowed/);
+  });
+
+  it('allows only known metadata types and artifact keys', () => {
+    expect(
+      tampered((dir) =>
+        editMetadataFile(dir, (metadata) => {
+          metadata['/LongTweet-staging'] = [{ type: 'aws:cdk:something-new', data: 'x' }];
+        }),
+      ).join('\n'),
+    ).toMatch(/unexpected metadata type aws:cdk:something-new/);
+    expect(
+      tampered((dir) =>
+        editMetadataFile(dir, (metadata) => {
+          metadata['/LongTweet-staging'] = [{ type: 'aws:cdk:error', data: 'x' }];
+        }),
+      ).join('\n'),
+    ).toMatch(/unexpected metadata type aws:cdk:error/);
+    expect(
+      tampered((dir) =>
+        editManifest(dir, (edited) => {
+          stackArtifact(edited).additionalMetadataFile = '../elsewhere.json';
+        }),
+      ).join('\n'),
+    ).toMatch(/missing or unsafe file: \.\.\/elsewhere\.json/);
+    expect(
+      tampered((dir) =>
+        editManifest(dir, (edited) => {
+          stackArtifact(edited).somethingNew = true;
+        }),
+      ).join('\n'),
+    ).toMatch(/unexpected key on artifact LongTweet-staging: somethingNew/);
+    expect(
+      tampered((dir) =>
+        editManifest(dir, (edited) => {
+          stackArtifact(edited).dependencies = ['LongTweet-staging.assets', 'Other'];
+        }),
+      ).join('\n'),
+    ).toMatch(/unexpected stack dependencies/);
+  });
+
+  it('binds the template object key to the sha256 of the template file', () => {
+    const bucket = `cdk-hnb659fds-assets-${ACCOUNT}-us-east-1`;
+    // The real assembly names the template by its hash.
+    const real = readFileSync(templateFile(good.staging ?? ''));
+    const manifest = JSON.parse(
+      readFileSync(path.join(good.staging ?? '', 'manifest.json'), 'utf8'),
+    ) as Manifest;
+    expect(stackArtifact(manifest).properties?.stackTemplateAssetObjectUrl).toBe(
+      `s3://${bucket}/${sha256(real)}.json`,
+    );
+    // A key for an object that is already in the bucket, not this template.
+    const otherKey = sha256('another template');
+    expect(
+      tampered((dir) =>
+        editManifest(dir, (edited) => {
+          const properties = stackArtifact(edited).properties ?? {};
+          properties.stackTemplateAssetObjectUrl = `s3://${bucket}/${otherKey}.json`;
+        }),
+      ).join('\n'),
+    ).toMatch(/template URL is not the bootstrap bucket object named by the sha256/);
+    // The template changed after synthesis, with the old key left in place.
+    expect(
+      tampered((dir) => writeFileSync(templateFile(dir), `${real.toString('utf8')}\n`)).join('\n'),
+    ).toMatch(/template URL is not the bootstrap bucket object named by the sha256/);
+    // The template's upload entry points at another file.
+    expect(
+      tampered((dir) =>
+        editAssets(dir, (assets) => {
+          const entry = assets.files[sha256(real)];
+          if (entry) entry.source.path = 'tree.json';
+        }),
+      ).join('\n'),
+    ).toMatch(/does not upload the template file under its sha256/);
+    // Another asset's object key is not its own id.
+    const mismatched = tampered((dir) =>
+      editAssets(dir, (assets) => {
+        const [destination] = Object.values(firstFile(assets).destinations);
+        if (destination) destination.objectKey = `${otherKey}.zip`;
+      }),
+    );
+    expect(mismatched.join('\n')).toMatch(/unexpected object key/);
+    // A .json upload that is not the template.
+    const extraJson = tampered((dir) =>
+      editAssets(dir, (assets) => {
+        const entry = firstFile(assets);
+        writeFileSync(path.join(dir, 'other.json'), '{}');
+        assets.files[otherKey] = {
+          source: { path: 'other.json', packaging: 'file' },
+          destinations: Object.fromEntries(
+            Object.entries(entry.destinations).map(([key, destination]) => [
+              key,
+              { ...destination, objectKey: `${otherKey}.json` },
+            ]),
+          ),
+        };
+      }),
+    );
+    expect(extraJson.join('\n')).toMatch(/a plain file asset other than the template/);
   });
 
   it('requires the placeholder account unless a test names one', () => {

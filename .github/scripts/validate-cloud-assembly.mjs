@@ -12,13 +12,20 @@
 //
 // - a known manifest schema version;
 // - one stack, LongTweet-<stage>, deployed through that stage's own roles;
+// - stack metadata of known, informational types only. The CLI still turns
+//   legacy "aws:cdk:asset" metadata into file or Docker assets outside the
+//   asset manifest, so that type (and any type not listed) is refused;
 // - one asset manifest whose entries are plain files or directories to zip,
 //   at relative paths inside the assembly, uploaded to the CDK bootstrap
 //   bucket through the file publishing role;
+// - a stack template bound to the bytes checked here: its S3 object key must
+//   be the sha256 of the template file (CDK asset keys are content hashes),
+//   so the CLI cannot deploy another object already in the bucket;
 // - no Docker images, no executable sources, no nested assemblies, no
 //   missing context, no symlinks, no unknown keys.
 //
 //   node validate-cloud-assembly.mjs <assembly dir> --stage <staging|production>
+import { createHash } from 'node:crypto';
 import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -39,6 +46,35 @@ const ARTIFACT_TYPES = [
   'cdk:feature-flag-report',
 ];
 const MANIFEST_KEYS = ['version', 'artifacts', 'minimumCliVersion'];
+const STACK_ARTIFACT_KEYS = [
+  'type',
+  'environment',
+  'properties',
+  'dependencies',
+  'metadata',
+  'additionalMetadataFile',
+  'displayName',
+];
+const OTHER_ARTIFACT_KEYS = ['type', 'properties'];
+/**
+ * Stack metadata the CLI only prints, records or ignores. Everything else is
+ * refused, above all "aws:cdk:asset" (legacy assets the CLI builds and
+ * publishes itself, Docker images included) and "aws:cdk:error".
+ */
+const METADATA_TYPES = [
+  'aws:cdk:logicalId',
+  'aws:cdk:stack-tags',
+  'aws:cdk:templateFile',
+  'aws:cdk:info',
+  'aws:cdk:warning',
+  'aws:cdk:creationStack',
+  'aws:cdk:analytics:construct',
+  'aws:cdk:analytics:method',
+  'aws:cdk:is-custom-resource-handler-logGroup',
+  'aws:cdk:is-custom-resource-handler-singleton',
+  'aws:cdk:is-custom-resource-handler-runtime-family',
+];
+const METADATA_ENTRY_KEYS = ['type', 'data', 'trace'];
 const STACK_PROPERTY_KEYS = [
   'templateFile',
   'terminationProtection',
@@ -66,6 +102,44 @@ const DESTINATION_KEYS = ['bucketName', 'objectKey', 'region', 'assumeRoleArn'];
 const isObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
 const unknownKeys = (object, allowed) =>
   Object.keys(object).filter((key) => !allowed.includes(key));
+const sha256 = (bytes) => createHash('sha256').update(bytes).digest('hex');
+
+/** Problems with one stack's metadata, in the manifest or its metadata file. */
+function metadataProblems(metadata, where) {
+  if (!isObject(metadata)) return [`${where}: metadata is not an object`];
+  const problems = [];
+  for (const [constructPath, entries] of Object.entries(metadata)) {
+    if (!Array.isArray(entries)) {
+      problems.push(`${where}: metadata for ${constructPath} is not a list`);
+      continue;
+    }
+    for (const entry of entries) {
+      if (!isObject(entry)) {
+        problems.push(`${where}: malformed metadata entry at ${constructPath}`);
+        continue;
+      }
+      for (const key of unknownKeys(entry, METADATA_ENTRY_KEYS)) {
+        problems.push(`${where}: unexpected metadata entry key ${key} at ${constructPath}`);
+      }
+      if (entry.type === 'aws:cdk:asset') {
+        problems.push(
+          `${where}: legacy asset metadata (aws:cdk:asset) is not allowed, at ${constructPath}`,
+        );
+      } else if (!METADATA_TYPES.includes(entry.type)) {
+        problems.push(
+          `${where}: unexpected metadata type ${String(entry.type)} at ${constructPath}`,
+        );
+      }
+      if (
+        entry.trace !== undefined &&
+        !(Array.isArray(entry.trace) && entry.trace.every((line) => typeof line === 'string'))
+      ) {
+        problems.push(`${where}: malformed metadata trace at ${constructPath}`);
+      }
+    }
+  }
+  return problems;
+}
 
 /**
  * Returns the absolute path of a relative path inside the assembly, or null
@@ -132,19 +206,24 @@ export function validateCloudAssembly(dir, options) {
 
   problems.push(...findSpecialFiles(root));
 
-  const readJson = (relative) => {
+  const readBytes = (relative) => {
     const file = insideAssembly(root, relative);
     if (!file || !existsSync(file) || !lstatSync(file).isFile()) {
       fail(`missing or unsafe file: ${String(relative)}`);
       return null;
     }
+    return readFileSync(file);
+  };
+  const parseJson = (bytes, relative) => {
+    if (bytes === null) return null;
     try {
-      return JSON.parse(readFileSync(file, 'utf8'));
+      return JSON.parse(bytes.toString('utf8'));
     } catch {
       fail(`not JSON: ${relative}`);
       return null;
     }
   };
+  const readJson = (relative) => parseJson(readBytes(relative), relative);
 
   const manifest = readJson('manifest.json');
   if (!isObject(manifest)) return problems;
@@ -157,15 +236,39 @@ export function validateCloudAssembly(dir, options) {
   let stacks = 0;
   let assetManifests = 0;
   let assetManifestFile = null;
+  // The template the stack deploys: its file and the sha256 of its bytes.
+  let template = null;
   for (const [id, artifact] of Object.entries(manifest.artifacts)) {
     if (!isObject(artifact) || !ARTIFACT_TYPES.includes(artifact.type)) {
       fail(`unexpected artifact type for ${id}: ${String(artifact?.type)}`);
       continue;
     }
+    const isStack = artifact.type === 'aws:cloudformation:stack';
+    for (const key of unknownKeys(artifact, isStack ? STACK_ARTIFACT_KEYS : OTHER_ARTIFACT_KEYS)) {
+      fail(`unexpected key on artifact ${id}: ${key}`);
+    }
     const properties = isObject(artifact.properties) ? artifact.properties : {};
-    if (artifact.type === 'aws:cloudformation:stack') {
+    if (isStack) {
       stacks += 1;
       if (id !== stack) fail(`unexpected stack: ${id}`);
+      if (artifact.metadata !== undefined) {
+        problems.push(...metadataProblems(artifact.metadata, `${id} manifest`));
+      }
+      if (artifact.additionalMetadataFile !== undefined) {
+        const metadata = readJson(artifact.additionalMetadataFile);
+        if (metadata !== null) {
+          problems.push(...metadataProblems(metadata, String(artifact.additionalMetadataFile)));
+        }
+      }
+      if (
+        artifact.dependencies !== undefined &&
+        !(
+          Array.isArray(artifact.dependencies) &&
+          artifact.dependencies.every((dependency) => dependency === `${stack}.assets`)
+        )
+      ) {
+        fail(`unexpected stack dependencies: ${JSON.stringify(artifact.dependencies)}`);
+      }
       if (!new RegExp(`^aws://(unknown-account|\\d{12})/${region}$`).test(artifact.environment)) {
         fail(`unexpected stack environment: ${String(artifact.environment)}`);
       }
@@ -184,11 +287,22 @@ export function validateCloudAssembly(dir, options) {
       if (properties.bootstrapStackVersionSsmParameter !== bootstrapVersion) {
         fail('unexpected bootstrap version parameter');
       }
-      if (
-        typeof properties.stackTemplateAssetObjectUrl !== 'string' ||
-        !properties.stackTemplateAssetObjectUrl.startsWith(`s3://${bucket}/`)
-      ) {
-        fail('the stack template is not uploaded to the bootstrap bucket');
+      if (properties.templateFile !== `${stack}.template.json`) {
+        fail(`unexpected template file: ${String(properties.templateFile)}`);
+      }
+      const templateBytes = readBytes(properties.templateFile);
+      if (templateBytes !== null) {
+        template = { file: properties.templateFile, hash: sha256(templateBytes) };
+        // CDK names the template's S3 object by the sha256 of its bytes. Any
+        // other key could be an object already in the bucket, which the CLI
+        // would deploy without uploading the template checked here.
+        if (properties.stackTemplateAssetObjectUrl !== `s3://${bucket}/${template.hash}.json`) {
+          fail(
+            'the stack template URL is not the bootstrap bucket object named by the sha256 of the template file',
+          );
+        }
+        const body = parseJson(templateBytes, properties.templateFile);
+        if (body !== null && !isObject(body?.Resources)) fail('the template has no Resources');
       }
       if (
         properties.lookupRole !== undefined &&
@@ -196,9 +310,6 @@ export function validateCloudAssembly(dir, options) {
       ) {
         fail('unexpected lookup role');
       }
-      const template = readJson(properties.templateFile);
-      if (template !== null && !isObject(template?.Resources))
-        fail('the template has no Resources');
     } else if (artifact.type === 'cdk:asset-manifest') {
       assetManifests += 1;
       if (id !== `${stack}.assets`) fail(`unexpected asset manifest: ${id}`);
@@ -233,11 +344,34 @@ export function validateCloudAssembly(dir, options) {
   if (!isObject(assets.files) || Object.keys(assets.files).length === 0) {
     return fail('the asset manifest has no files');
   }
+  if (template !== null) {
+    const entry = assets.files[template.hash];
+    if (
+      !isObject(entry) ||
+      !isObject(entry.source) ||
+      entry.source.path !== template.file ||
+      entry.source.packaging !== 'file'
+    ) {
+      fail('the asset manifest does not upload the template file under its sha256');
+    }
+  }
   for (const [id, entry] of Object.entries(assets.files)) {
     const label = `asset ${id.slice(0, 12)}`;
     if (!isObject(entry) || !isObject(entry.source) || !isObject(entry.destinations)) {
       fail(`${label}: malformed entry`);
       continue;
+    }
+    if (!/^[a-f0-9]{64}$/.test(id)) fail(`${label}: asset id is not a sha256`);
+    // Only the template is uploaded as .json, under the hash checked above.
+    // Everything else is a zip: a directory CDK zips, or a file already zipped.
+    const isTemplate = template !== null && id === template.hash;
+    const objectKey = `${id}${isTemplate ? '.json' : '.zip'}`;
+    if (
+      !isTemplate &&
+      entry.source.packaging === 'file' &&
+      !String(entry.source.path).endsWith('.zip')
+    ) {
+      fail(`${label}: a plain file asset other than the template`);
     }
     for (const key of unknownKeys(entry, FILE_ENTRY_KEYS)) fail(`${label}: unexpected key ${key}`);
     const { source } = entry;
@@ -286,8 +420,8 @@ export function validateCloudAssembly(dir, options) {
       ) {
         fail(`${label}: not published through the file publishing role`);
       }
-      if (!/^[a-f0-9]{64}\.(zip|json)$/.test(String(destination.objectKey))) {
-        fail(`${label}: unexpected object key`);
+      if (destination.objectKey !== objectKey) {
+        fail(`${label}: unexpected object key ${String(destination.objectKey)}`);
       }
     }
   }
