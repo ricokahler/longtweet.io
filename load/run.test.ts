@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -9,7 +9,14 @@ import {
   newAccount,
   parseRecoveryFile,
 } from './lib/accounts.js';
-import { accountsNeeded, parseArgs, writeRecoveryFile } from './run.mjs';
+import {
+  accountsNeeded,
+  checkPassthrough,
+  cleanupConfirmed,
+  markerPath,
+  parseArgs,
+  writeRecoveryFile,
+} from './run.mjs';
 
 const dirs: string[] = [];
 afterEach(() => {
@@ -76,11 +83,59 @@ describe('load/run.mjs', () => {
       command: 'read',
       target: 'https://x.example',
       file: undefined,
+      expectStage: 'staging',
       extra: ['--quiet'],
     });
+    expect(parseArgs(['write', '--expect-stage', 'dev-rico']).expectStage).toBe('dev-rico');
+    expect(() => parseArgs(['write', '--expect-stage', 'production'])).toThrow(/non-production/);
     expect(parseArgs(['cleanup', '--file', 'f.json']).file).toBe('f.json');
     expect(() => parseArgs(['delete-everything'])).toThrow(/Usage/);
     expect(() => parseArgs(['read', '--force'])).toThrow(/Unknown argument/);
+  });
+
+  it('passes only output options through to k6, never the target, stage or files', () => {
+    expect(
+      checkPassthrough([
+        '--quiet',
+        '--summary-export=load-results/read.json',
+        '--out',
+        'json=out.json',
+        '--no-color',
+      ]),
+    ).toHaveLength(5);
+    for (const bad of [
+      ['-e', 'TARGET_URL=https://longtweet.io'],
+      ['--env', 'ACCOUNTS_FILE=/tmp/x.json'],
+      ['--env=EXPECT_STAGE=production'],
+      ['-e', 'PEAK_RPS=10'],
+      ['--config', 'k6.json'],
+      ['--vus', '1000'],
+      ['--summary-export'],
+    ]) {
+      expect(() => checkPassthrough(bad), bad.join(' ')).toThrow();
+    }
+  });
+
+  it('removes a recovery file only with a zero exit and a matching completion marker', () => {
+    const dir = tempDir();
+    const record = {
+      test: 'read',
+      target: 'https://d1234abcdef.cloudfront.net',
+      expectStage: 'staging',
+      createdAt: '2026-11-29T12:00:00.000Z',
+      accounts: [newAccount()],
+    };
+    const file = writeRecoveryFile(dir, record);
+    // No marker: cleanup may have stopped early, even with exit 0.
+    expect(cleanupConfirmed(file, 0)).toBe(false);
+    writeFileSync(markerPath(file), JSON.stringify({ file: path.resolve(file), confirmed: 1 }));
+    expect(cleanupConfirmed(file, 0)).toBe(true);
+    expect(cleanupConfirmed(file, 108)).toBe(false);
+    // A marker for another file or a different count does not count.
+    writeFileSync(markerPath(file), JSON.stringify({ file: '/other.json', confirmed: 1 }));
+    expect(cleanupConfirmed(file, 0)).toBe(false);
+    writeFileSync(markerPath(file), JSON.stringify({ file: path.resolve(file), confirmed: 0 }));
+    expect(cleanupConfirmed(file, 0)).toBe(false);
   });
 
   it('keeps recovery files out of git', () => {

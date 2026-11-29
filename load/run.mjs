@@ -17,7 +17,7 @@
 // Settings for the tests (PEAK_RPS, PUBLISH_PER_MINUTE, EXPECT_STAGE, ...) are
 // read from the environment, as k6 does. K6_BIN picks the k6 binary.
 import { spawnSync } from 'node:child_process';
-import { chmodSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { accountsForWrite, MAX_ACCOUNTS, newAccount, parseRecoveryFile } from './lib/accounts.js';
@@ -26,22 +26,64 @@ import { parseTarget, positiveNumber } from './lib/target.js';
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 export const RECOVERY_DIR = path.join(HERE, '.recovery');
 
+/**
+ * k6 options that may follow `--`. Only output and display options: nothing
+ * that can set the target, the stage, the recovery file or the script's
+ * environment (-e, --env, --config and the rest are refused). Test settings
+ * such as PEAK_RPS are read from the environment instead.
+ */
+const PASSTHROUGH_FLAGS = new Set(['-q', '--quiet', '--no-color']);
+const PASSTHROUGH_WITH_VALUE = new Set(['--summary-export', '--out', '-o', '--summary-mode']);
+
+export function checkPassthrough(args) {
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i];
+    if (PASSTHROUGH_FLAGS.has(arg)) continue;
+    const [name, inline] = arg.startsWith('--') ? arg.split(/=(.*)/s, 2) : [arg, undefined];
+    if (PASSTHROUGH_WITH_VALUE.has(name)) {
+      if (inline === undefined) {
+        const value = args[i + 1];
+        if (value === undefined || value.startsWith('-')) throw new Error(`${name} needs a value`);
+        i += 1;
+      }
+      continue;
+    }
+    throw new Error(
+      `k6 option ${JSON.stringify(arg)} is not allowed after --. Allowed: ${[...PASSTHROUGH_FLAGS, ...PASSTHROUGH_WITH_VALUE].join(', ')}. Set test settings as environment variables.`,
+    );
+  }
+  return args;
+}
+
 export function parseArgs(argv) {
   const [command, ...rest] = argv;
   if (!['read', 'write', 'cleanup'].includes(command)) {
     throw new Error(
-      'Usage: node load/run.mjs <read|write|cleanup> --target <url> | --file <path> [-- <k6 args>]',
+      'Usage: node load/run.mjs <read|write|cleanup> --target <url> [--expect-stage <name>] | --file <path> [-- <k6 output options>]',
     );
   }
-  const options = { command, target: undefined, file: undefined, extra: [] };
+  const options = {
+    command,
+    target: undefined,
+    file: undefined,
+    expectStage: 'staging',
+    extra: [],
+  };
   for (let i = 0; i < rest.length; i += 1) {
     const arg = rest[i];
     if (arg === '--target') options.target = rest[++i];
     else if (arg === '--file') options.file = rest[++i];
+    else if (arg === '--expect-stage') options.expectStage = rest[++i];
     else if (arg === '--') {
-      options.extra = rest.slice(i + 1);
+      options.extra = checkPassthrough(rest.slice(i + 1));
       break;
     } else throw new Error(`Unknown argument: ${arg}`);
+  }
+  if (
+    !/^[a-z][a-z0-9-]{1,23}$/.test(options.expectStage ?? '') ||
+    options.expectStage === 'production'
+  ) {
+    throw new Error('--expect-stage must name a non-production stage, for example staging.');
   }
   return options;
 }
@@ -77,9 +119,29 @@ function k6(args) {
   return result.status ?? 1;
 }
 
+/** cleanup.js writes this only after it confirmed every account is gone. */
+export function markerPath(file) {
+  return `${path.resolve(file)}.done`;
+}
+
+/** True only for a marker that cleanup.js wrote for exactly this file. */
+export function cleanupConfirmed(file, status) {
+  const marker = markerPath(file);
+  if (status !== 0 || !existsSync(marker)) return false;
+  try {
+    const done = JSON.parse(readFileSync(marker, 'utf8'));
+    const record = parseRecoveryFile(readFileSync(file, 'utf8'));
+    return done.file === path.resolve(file) && done.confirmed === record.accounts.length;
+  } catch {
+    return false;
+  }
+}
+
 export function runCleanup(file) {
   const record = parseRecoveryFile(readFileSync(file, 'utf8'));
   const { origin } = parseTarget(record.target);
+  const marker = markerPath(file);
+  if (existsSync(marker)) unlinkSync(marker);
   console.log(`\nCleanup: checking ${record.accounts.length} throwaway account(s) from ${file}`);
   const status = k6([
     'run',
@@ -88,17 +150,25 @@ export function runCleanup(file) {
     `TARGET_URL=${origin}`,
     '-e',
     `ACCOUNTS_FILE=${path.resolve(file)}`,
+    '-e',
+    `MARKER_FILE=${marker}`,
+    '-e',
+    `EXPECT_STAGE=${record.expectStage ?? 'staging'}`,
     path.join(HERE, 'cleanup.js'),
   ]);
-  if (status === 0) {
+  // Removed only with both a zero exit and the completion marker: a crash,
+  // a thrown error or a k6 that exits 0 early leaves the file in place.
+  if (cleanupConfirmed(file, status)) {
     unlinkSync(file);
+    unlinkSync(marker);
     console.log('Cleanup: every throwaway account is gone; recovery file removed.');
+    return 0;
   } else {
     console.error(
       `Cleanup incomplete. The recovery file is kept: ${file}\nTry again with: node load/run.mjs cleanup --file ${file}`,
     );
   }
-  return status;
+  return status === 0 ? 1 : status;
 }
 
 function main() {
@@ -114,6 +184,7 @@ function main() {
   const file = writeRecoveryFile(RECOVERY_DIR, {
     test: options.command,
     target: origin,
+    expectStage: options.expectStage,
     createdAt: new Date().toISOString(),
     accounts,
   });
@@ -128,6 +199,8 @@ function main() {
     `TARGET_URL=${origin}`,
     '-e',
     `ACCOUNTS_FILE=${file}`,
+    '-e',
+    `EXPECT_STAGE=${options.expectStage}`,
     ...options.extra,
     path.join(HERE, `${options.command}.js`),
   ]);

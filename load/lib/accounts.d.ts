@@ -6,6 +6,7 @@ export interface LoadAccount {
 export interface RecoveryFile {
   test: string;
   target: string;
+  expectStage?: string;
   createdAt: string;
   accounts: LoadAccount[];
 }
