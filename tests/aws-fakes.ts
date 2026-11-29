@@ -15,6 +15,7 @@ import {
   GetBucketVersioningCommand,
   GetObjectCommand,
   HeadObjectCommand,
+  ListObjectsV2Command,
   ListObjectVersionsCommand,
   NoSuchKey,
   PutObjectCommand,
@@ -181,10 +182,18 @@ export interface FakeS3Options {
   /** Like the site bucket, versioned by default. */
   versioned?: boolean;
   /**
-   * Whether the caller has s3:ListBucket. Without it S3 answers 403
-   * AccessDenied, not 404, when asked for a key that does not exist.
+   * Whether the caller has s3:ListBucket on the whole bucket. Without it S3
+   * answers 403 AccessDenied, not 404, when asked for a key that does not
+   * exist.
    */
   listBucket?: boolean;
+  /**
+   * s3:ListBucket only for these prefixes (an s3:prefix condition, like the
+   * API's role): ListObjectsV2 works when its Prefix starts with one of
+   * them and is denied otherwise, and a missing key still answers 403,
+   * because a GET carries no s3:prefix. Implies listBucket: false.
+   */
+  listPrefixes?: string[];
   /** Entries per ListObjectVersions page (to exercise pagination). */
   versionsPageSize?: number;
 }
@@ -198,7 +207,8 @@ export interface FakeS3Options {
  */
 export function fakeS3(bucket: string, options: FakeS3Options = {}): FakeS3 {
   const versioned = options.versioned ?? true;
-  const listBucket = options.listBucket ?? true;
+  const listPrefixes = options.listPrefixes;
+  const listBucket = listPrefixes ? false : (options.listBucket ?? true);
   const versionsPageSize = options.versionsPageSize ?? 1000;
   const client = new S3Client({ region: 'us-east-1' });
   const mock = mockClient(client);
@@ -285,7 +295,8 @@ export function fakeS3(bucket: string, options: FakeS3Options = {}): FakeS3 {
     const existing = objects.get(key);
     if (input.IfNoneMatch === '*' && existing) throw preconditionFailed();
     if (input.IfMatch !== undefined) {
-      if (!existing) throw noSuchKey();
+      // A conditional request on a missing key: 404, or 403 without s3:ListBucket.
+      if (!existing) throw missingForGet();
       if (existing.etag !== input.IfMatch) throw preconditionFailed();
     }
     // S3's ETag for a single-part upload: the quoted MD5 of the body.
@@ -331,6 +342,22 @@ export function fakeS3(bucket: string, options: FakeS3Options = {}): FakeS3 {
       Metadata: { ...object.metadata },
       ETag: object.etag,
       ...(versionId === undefined ? {} : { VersionId: versionId }),
+    };
+  });
+
+  mock.on(ListObjectsV2Command).callsFake((input: ListObjectsV2Command['input']) => {
+    checkBucket(input.Bucket);
+    const prefix = input.Prefix ?? '';
+    const allowed = listBucket || (listPrefixes ?? []).some((p) => prefix.startsWith(p));
+    if (!allowed) throw accessDenied();
+    const keys = [...objects.keys()]
+      .filter((key) => key.startsWith(prefix))
+      .sort((a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b)));
+    const page = keys.slice(0, input.MaxKeys ?? 1000);
+    return {
+      Contents: page.map((key) => ({ Key: key, ETag: objects.get(key)?.etag })),
+      KeyCount: page.length,
+      IsTruncated: page.length < keys.length,
     };
   });
 
@@ -406,7 +433,8 @@ export function fakeS3(bucket: string, options: FakeS3Options = {}): FakeS3 {
     }
     const existing = objects.get(key);
     if (input.IfMatch !== undefined) {
-      if (!existing) throw noSuchKey();
+      // A conditional request on a missing key: 404, or 403 without s3:ListBucket.
+      if (!existing) throw missingForGet();
       if (existing.etag !== input.IfMatch) throw preconditionFailed();
     }
     if (!versioned) {

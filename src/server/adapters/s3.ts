@@ -2,6 +2,7 @@ import {
   DeleteObjectCommand,
   GetObjectCommand,
   HeadObjectCommand,
+  ListObjectsV2Command,
   ListObjectVersionsCommand,
   PutObjectCommand,
   type PutObjectCommandOutput,
@@ -29,11 +30,14 @@ import {
 // needs s3:ListBucketVersions and s3:GetObjectVersion, also not given to the
 // API: the version-addressed calls are for the migration, under its own role.
 //
-// A missing object is reported as missing only when S3 says 404. S3 answers
-// 403 instead to a caller without s3:ListBucket, and a 403 is never taken
-// for "missing" here (it would hide real permission problems, and "is the
-// object gone?" checks would pass by mistake). The API's role therefore has
-// s3:ListBucket on the bucket.
+// Missing objects. S3 answers 404 for a missing key only to a caller with
+// s3:ListBucket on the whole bucket; the API's role has it only for some
+// prefixes (an s3:prefix condition), so S3 answers 403 there. A 403 is never
+// taken for "missing" on its own: it would hide real permission problems,
+// and "is the object gone?" checks would pass by mistake. Instead the store
+// lists exactly that key (ListObjectsV2, Prefix = the key, one result, which
+// the prefix condition allows): not listed means missing, listed means the
+// 403 was real and is thrown.
 
 export interface S3BlobStoreOptions {
   client: S3Client;
@@ -55,6 +59,12 @@ function isConditionFailure(error: unknown): boolean {
   );
 }
 
+/** S3's "access denied", which for a GET, HEAD or conditional write may also mean "no such key". */
+function isDenied(error: unknown): boolean {
+  if (!(error instanceof Error)) return false;
+  return error.name === 'AccessDenied' || status(error) === 403;
+}
+
 function isMissing(error: unknown): boolean {
   if (!(error instanceof Error)) return false;
   return (
@@ -72,6 +82,23 @@ export class S3BlobStore implements BlobStore {
   constructor(options: S3BlobStoreOptions) {
     this.#client = options.client;
     this.#bucket = options.bucket;
+  }
+
+  /**
+   * Whether the key exists right now, by listing exactly that key. Keys that
+   * merely start with it sort after it, so the first result is enough.
+   */
+  async #exists(key: string): Promise<boolean> {
+    const page = await this.#client.send(
+      new ListObjectsV2Command({ Bucket: this.#bucket, Prefix: key, MaxKeys: 1 }),
+    );
+    return page.Contents?.[0]?.Key === key;
+  }
+
+  /** True when `error` means the key is missing: a 404, or a 403 for a key that is not there. */
+  async #isMissingKey(key: string, error: unknown): Promise<boolean> {
+    if (isMissing(error)) return true;
+    return isDenied(error) && !(await this.#exists(key));
   }
 
   #putCommand(
@@ -105,10 +132,9 @@ export class S3BlobStore implements BlobStore {
     try {
       return await this.#client.send(this.#putCommand(key, body, options));
     } catch (error) {
-      // If-Match on a missing object answers 404: also "not your version".
-      if (isConditionFailure(error) || (options.ifMatch !== undefined && isMissing(error))) {
-        return null;
-      }
+      // If-Match on a missing object answers 404 (or 403): also "not your version".
+      if (isConditionFailure(error)) return null;
+      if (options.ifMatch !== undefined && (await this.#isMissingKey(key, error))) return null;
       throw error;
     }
   }
@@ -164,7 +190,7 @@ export class S3BlobStore implements BlobStore {
         ...(result.CacheControl ? { cacheControl: result.CacheControl } : {}),
       };
     } catch (error) {
-      if (isMissing(error)) return null;
+      if (await this.#isMissingKey(key, error)) return null;
       throw error;
     }
   }
@@ -186,7 +212,7 @@ export class S3BlobStore implements BlobStore {
       );
       return true;
     } catch (error) {
-      if (isConditionFailure(error) || isMissing(error)) return false;
+      if (isConditionFailure(error) || (await this.#isMissingKey(key, error))) return false;
       throw error;
     }
   }

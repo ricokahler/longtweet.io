@@ -54,6 +54,20 @@ blobContract(
     }),
 );
 
+// The API's own role: s3:ListBucket only under posts/, content/ and exports/,
+// so S3 answers 403 for a missing key and the store has to look closer.
+blobContract(
+  's3 with s3:ListBucket only for posts/, content/ and exports/',
+  () =>
+    new S3BlobStore({
+      client: fakeS3('bucket', {
+        listPrefixes: ['posts/', 'content/', 'exports/'],
+        versionsPageSize: 3,
+      }).client,
+      bucket: 'bucket',
+    }),
+);
+
 describe('DynamoKeyValueStore', () => {
   it('splits keys at the last slash so list() is one partition', () => {
     expect(splitKey('user-posts/l-abc/Xy12_ab-9')).toEqual({
@@ -201,6 +215,27 @@ describe('S3BlobStore', () => {
     });
     await withoutList.put('posts/abc123xyz', 'there');
     expect(await withoutList.get('posts/abc123xyz')).not.toBeNull();
+  });
+
+  it('tells a missing key from a forbidden one by listing exactly that key', async () => {
+    const s3 = fakeS3('bucket', { listPrefixes: ['posts/', 'content/', 'exports/'] });
+    const blobs = new S3BlobStore({ client: s3.client, bucket: 'bucket' });
+    await blobs.put('posts/abc123xyzlonger', 'a longer key that shares the prefix');
+    const before = s3.calls().length;
+    expect(await blobs.get('posts/abc123xyz')).toBeNull();
+    // A GET that S3 refused with 403, then one exact-key listing.
+    expect(s3.calls().slice(before)).toEqual([
+      { command: 'GetObjectCommand', input: { Bucket: 'bucket', Key: 'posts/abc123xyz' } },
+      {
+        command: 'ListObjectsV2Command',
+        input: { Bucket: 'bucket', Prefix: 'posts/abc123xyz', MaxKeys: 1 },
+      },
+    ]);
+    // Conditional writes and deletes on a missing key are plain "no".
+    expect(await blobs.write('posts/abc123xyz', 'x', { ifMatch: '"nope"' })).toBe(false);
+    expect(await blobs.deleteIfMatch('posts/abc123xyz', '"nope"')).toBe(false);
+    // Outside the listed prefixes the listing is refused too: that stays an error.
+    await expect(blobs.get('app/index.html')).rejects.toMatchObject({ name: 'AccessDenied' });
   });
 
   it('treats a missing version as done, and other errors as errors', async () => {
