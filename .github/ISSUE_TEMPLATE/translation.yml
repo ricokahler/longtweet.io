@@ -1,0 +1,24 @@
+name: Translation
+description: Fix a translation or add a new language.
+labels: [translation]
+body:
+  - type: input
+    id: language
+    attributes:
+      label: Language
+      placeholder: For example "pt-BR" or "German"
+    validations:
+      required: true
+  - type: textarea
+    id: change
+    attributes:
+      label: What should change?
+      description: The current text (or its key in src/shared/i18n/locales/), and what it should say instead. For a new language, say whether you can translate it yourself.
+    validations:
+      required: true
+  - type: checkboxes
+    id: native
+    attributes:
+      label: About you
+      options:
+        - label: I am a native or fluent speaker of this language.
