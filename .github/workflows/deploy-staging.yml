@@ -8,9 +8,10 @@
 # role in AWS_STAGING_ROLE_ARN, which only trusts this workflow file on master
 # in the "staging" GitHub environment. Only that job can request an OIDC
 # token, and it runs no repository code: the build job synthesizes the stack
-# into an artifact, and the deploy job hands it to a pinned CDK CLI. If the
-# role is not set, the deploy is skipped with a notice. See
-# docs/runbook.md, "One-time setup".
+# into an artifact; the deploy job validates that artifact with a script from
+# its own commit (plain files only, nothing that could run code), then hands
+# it to a CDK CLI pinned by lockfile on that commit. If the role is not set,
+# the deploy is skipped with a notice. See docs/runbook.md, "One-time setup".
 name: Deploy staging
 
 on:
@@ -92,7 +93,6 @@ jobs:
     permissions:
       contents: read
     outputs:
-      cdk_version: ${{ steps.cdk.outputs.version }}
       # Named by the attempt that built it, so re-running only the deploy
       # job still finds it.
       artifact: cdk-out-staging-${{ github.sha }}-attempt-${{ github.run_attempt }}
@@ -108,9 +108,6 @@ jobs:
       - run: npm run build
       - name: Synthesize ${{ env.STACK }}
         run: npx cdk synth "$STACK" -c stage="$STAGE" --quiet
-      - name: Record the CDK CLI version for the deploy job
-        id: cdk
-        run: echo "version=$(node -p "require('aws-cdk/package.json').version")" >> "$GITHUB_OUTPUT"
       # Templates and bundled code only. The alarm email is a deploy-time
       # parameter, so no secret is in here.
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -139,6 +136,25 @@ jobs:
     outputs:
       site_url: ${{ steps.outputs.outputs.site_url }}
     steps:
+      # Everything this job runs comes from the workflow's own commit on
+      # master (the trusted ref), never from the build artifact: the checks,
+      # the assembly validator and the CDK CLI lockfile. They are copied out
+      # of the workspace before the artifact is downloaded.
+      - name: Get the deploy tooling from the trusted commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          path: trusted
+          sparse-checkout: |
+            .github/scripts
+            .github/cdk-cli
+          persist-credentials: false
+      - name: Keep it outside the workspace
+        run: |
+          mkdir "$RUNNER_TEMP/trusted"
+          cp -R trusted/.github/scripts trusted/.github/cdk-cli "$RUNNER_TEMP/trusted/"
+          rm -rf trusted
+
       - name: Check the alarm email is configured
         env:
           ALARM_EMAIL: ${{ secrets.LONGTWEET_ALARM_EMAIL }}
@@ -147,21 +163,27 @@ jobs:
             echo "::error::LONGTWEET_ALARM_EMAIL is not set on the staging environment. Setup: docs/runbook.md#one-time-setup"
             exit 1
           fi
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      # The CDK CLI, pinned by version and integrity in a lockfile on the
+      # trusted commit (.github/cdk-cli), installed before any AWS
+      # credentials exist. npm ci fails if the package does not match.
+      - name: Install the pinned CDK CLI
+        working-directory: ${{ runner.temp }}/trusted/cdk-cli
+        run: npm ci --ignore-scripts --no-audit --no-fund
+
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: ${{ needs.build.outputs.artifact }}
           path: cdk.out
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        with:
-          node-version: ${{ env.NODE_VERSION }}
-      # The same CDK CLI version the build used, installed before any AWS
-      # credentials exist. No repository code runs in this job.
-      - name: Install the CDK CLI
-        env:
-          CDK_VERSION: ${{ needs.build.outputs.cdk_version }}
-        run: |
-          [[ "$CDK_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::Unexpected CDK version"; exit 1; }
-          npm install --global --ignore-scripts "aws-cdk@${CDK_VERSION}"
+      # The build job has no AWS access, but its output is about to be used
+      # by one that does. Refuse anything that could run code: executable
+      # asset sources, Docker builds, paths out of the assembly, symlinks,
+      # other stacks or roles, unknown schema versions.
+      - name: Validate the cloud assembly
+        run: node "$RUNNER_TEMP/trusted/scripts/validate-cloud-assembly.mjs" cdk.out --stage "$STAGE"
 
       - name: Get short-lived AWS credentials (OIDC)
         uses: aws-actions/configure-aws-credentials@45666896f5d8e0f10ae255413f3a4cdd03bdc8f5 # v6.3.1
@@ -174,7 +196,7 @@ jobs:
         env:
           ALARM_EMAIL: ${{ secrets.LONGTWEET_ALARM_EMAIL }}
         run: |
-          cdk deploy "$STACK" --app cdk.out \
+          "$RUNNER_TEMP/trusted/cdk-cli/node_modules/.bin/cdk" deploy "$STACK" --app cdk.out \
             --require-approval never \
             --parameters "AlarmEmail=${ALARM_EMAIL}" \
             --outputs-file cdk-outputs.json

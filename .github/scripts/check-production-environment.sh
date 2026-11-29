@@ -4,8 +4,9 @@
 # no admin bypass, and exactly one deployment branch rule, master.
 #
 # Run by promote-production.yml in the verify job and again in the deploy job
-# right before it asks AWS for credentials, on every attempt (a re-run of only
-# the deploy job does not reuse the first check).
+# before anything else, on every attempt (a re-run of only the deploy job does
+# not reuse the first check). The deploy job runs the copy from the workflow's
+# own commit, never one from the commit being promoted.
 #
 # Needs GH_TOKEN and GITHUB_REPOSITORY. Reads only.
 set -euo pipefail

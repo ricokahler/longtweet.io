@@ -1,0 +1,8 @@
+{
+  "name": "longtweet-deploy-cdk-cli",
+  "private": true,
+  "description": "The CDK CLI the deploy jobs run, pinned by version and by integrity (package-lock.json) on the trusted workflow commit, independent of the build artifact. Keep the version equal to aws-cdk in the root package-lock.json; a unit test checks it.",
+  "dependencies": {
+    "aws-cdk": "2.1149.0"
+  }
+}
