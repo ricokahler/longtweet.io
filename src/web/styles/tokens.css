@@ -1,0 +1,66 @@
+/*
+ * Design tokens. A visual design swaps these values (and app.css) without
+ * touching components. Post pages use the matching tokens in
+ * src/shared/render/post-css.ts.
+ */
+:root {
+  color-scheme: light dark;
+
+  --color-bg: #fdfcfa;
+  --color-surface: #ffffff;
+  --color-text: #1d1d1f;
+  --color-muted: #5f6368;
+  --color-border: #e3e1dc;
+  --color-link: #1a56db;
+  --color-primary: #1a56db;
+  --color-primary-hover: #1546b3;
+  --color-on-primary: #ffffff;
+  --color-x: #0f1419;
+  --color-on-x: #ffffff;
+  --color-danger: #b42318;
+  --color-danger-bg: #fdecea;
+  --color-ok-bg: #e7f6ec;
+  --color-ok: #1b6e3a;
+  --color-code-bg: #f1efea;
+  --color-focus: #f59e0b;
+
+  --font-sans: system-ui, -apple-system, 'Segoe UI', Roboto, 'Noto Sans', Ubuntu, sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  --text-base: 1.0625rem;
+  --text-small: 0.9rem;
+  --leading: 1.6;
+
+  --space-1: 0.25rem;
+  --space-2: 0.5rem;
+  --space-3: 0.75rem;
+  --space-4: 1rem;
+  --space-6: 1.5rem;
+  --space-8: 2rem;
+  --space-12: 3rem;
+
+  --radius: 8px;
+  --radius-pill: 999px;
+  --measure: 42rem;
+  --shadow: 0 1px 2px rgb(0 0 0 / 6%), 0 4px 16px rgb(0 0 0 / 4%);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --color-bg: #16171a;
+    --color-surface: #1e2024;
+    --color-text: #e8e6e3;
+    --color-muted: #a3a3a3;
+    --color-border: #33353a;
+    --color-link: #8ab4f8;
+    --color-primary: #3b74f0;
+    --color-primary-hover: #5a8bf5;
+    --color-x: #e7e9ea;
+    --color-on-x: #0f1419;
+    --color-danger: #ff8a80;
+    --color-danger-bg: #3b1d1b;
+    --color-ok-bg: #173323;
+    --color-ok: #8fd19e;
+    --color-code-bg: #24262b;
+    --shadow: none;
+  }
+}
