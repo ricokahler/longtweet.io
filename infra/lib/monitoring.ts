@@ -66,11 +66,11 @@ export const DEFAULT_PUBLISH_FILTER_PATTERN: logs.IFilterPattern = logs.FilterPa
 );
 
 /**
- * The app's health fixture: a fixed page from the real post renderer, shipped
- * with every site deploy (app/healthchk.html) and served at /healthchk
- * through the same CloudFront function and S3 path as post pages. It is not a
- * post. The check must find this exact text in the body, so a redirect or the
- * 404 page can never pass.
+ * The app's health fixture: a fixed page from the real post renderer, stored
+ * at posts/healthchk like any post page (the app stack writes it on every
+ * deploy) and served at /healthchk through the same CloudFront function and
+ * S3 path. It is not a post. The check must find this exact text in the
+ * body, so a redirect or the 404 page can never pass.
  */
 export const HEALTH_FIXTURE_PATH = '/healthchk';
 export const HEALTH_FIXTURE_TEXT = 'longtweet-health-fixture';

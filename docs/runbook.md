@@ -25,7 +25,7 @@ aws cloudformation describe-stacks --stack-name LongTweet-<stage> --query "Stack
 - **No access logs, on purpose.** CloudFront access logging is off and there is no per-post view tracking. Reads are visible only as totals on the dashboard.
 - **Deploy history:** GitHub Actions, workflows "Deploy staging" and "Promote to production". CloudFormation, stack `LongTweet-<stage>`, Events tab, for what changed.
 - **Live eval traces:** each "Deploy staging" run uploads `eval-staging-<sha>-attempt-<n>` (kept 30 days) with every step, URL, status code and the cleanup result.
-- **Health checks:** Route 53, Health checks, `LongTweet-<stage>-site-health-check` (the app's health fixture page, `/healthchk`, served from `app/healthchk.html` through the same CloudFront function and S3 path as post pages; the body must contain `longtweet-health-fixture`) and `LongTweet-<stage>-api-health-check` (`/api/health?deep=1` through CloudFront, API Gateway and the Lambda, which reads DynamoDB and S3; the body must contain `"deep":"ok"`, which only the deep route returns). They run every 30 seconds from 3 regions whatever the traffic. They are on for production and off by default for staging and dev stages (`healthChecks` in `infra/config.ts`), because they are the largest fixed cost of a small stage ([cost.md](cost.md)); staging is checked by the live eval on every deploy instead. The fixture page ships with every site deploy. It is not a post: no account owns it and it says so.
+- **Health checks:** Route 53, Health checks, `LongTweet-<stage>-site-health-check` (the app's health fixture page, `/healthchk`, stored at `posts/healthchk` and served through the same CloudFront function and S3 path as every post page; the body must contain `longtweet-health-fixture`) and `LongTweet-<stage>-api-health-check` (`/api/health?deep=1` through CloudFront, API Gateway and the Lambda, which reads DynamoDB and S3; the body must contain `"deep":"ok"`, which only the deep route returns). They run every 30 seconds from 3 regions whatever the traffic. They are on for production and off by default for staging and dev stages (`healthChecks` in `infra/config.ts`), because they are the largest fixed cost of a small stage ([cost.md](cost.md)); staging is checked by the live eval on every deploy instead. The app stack writes the fixture page on every deploy. It is not a post: no account owns it and it says so.
 
 Useful Logs Insights queries (pick the Lambda's log group):
 
@@ -64,25 +64,46 @@ In each account (staging account with `staging`, production account with `produc
 
    It creates:
    - the GitHub OIDC identity provider (add `-c githubOidcProviderArn=<ARN>` if the account already has one; only one is allowed per account);
-   - `longtweet-permissions-boundary`: every role in the stage carries it. It allows only the services Long Tweet uses and denies creating a role without the boundary, removing a boundary, editing the guardrail policies, touching the deploy roles, and creating IAM users or access keys;
-   - `longtweet-cfn-execution-<env>`: what CloudFormation may do for that stage. Changes reach only the stage's own resources: by name (`LongTweet-<env>-*` functions, tables, roles, log groups, topics, alarms, budget; `longtweet-<env>-*` buckets; `/longtweet/<env>/*` parameters) or, for the distribution and the API whose ids are random, by the `longtweet:stage` tag every stage resource carries. The few statements on `*` (configuration reads, creating new untaggable parts, the DynamoDB key through DynamoDB) each say why in `infra/lib/github-oidc-stack.ts`;
-   - `longtweet-github-deploy-<env>`: assumed only by the expected workflow file on `master` in the matching GitHub environment (step 3). It can only assume the two roles below and the CDK file publishing role;
-   - `longtweet-cdk-deploy-<env>`: can change only the `LongTweet-<env>` stack (it cannot delete it) and pass only the next role;
-   - `longtweet-cfn-exec-<env>`: what CloudFormation runs as, with the execution policy and the boundary.
+   - `longtweet-permissions-boundary-<env>`: every role in the stage carries it, the CloudFormation execution role included. It allows only the stage's own resources, and denies: creating a role without it, removing it, attaching any managed policy that is not named for the stage (so no AdministratorAccess), editing the guardrail policies, touching the deploy roles, creating IAM users or access keys, and reading a distribution's configuration (it holds the origin secret) by any role but the execution role;
+   - `longtweet-cfn-execution-<env>-1` and `-2`: what CloudFormation may do for that stage (two policies, because one would pass IAM's size limit). See "Bootstrap and pinned" below;
+   - `longtweet-github-deploy-<env>`: assumed only by the expected workflow file on `master` in the matching GitHub environment (step 4). It can only assume the next role and the CDK file publishing role;
+   - `longtweet-cdk-deploy-<env>`: can change only the `LongTweet-<env>` stack (it cannot delete it or import resources into it) and pass only the next role;
+   - `longtweet-cfn-exec-<env>`: what CloudFormation runs as, with the execution policies and the boundary.
 
 2. **Bootstrap CDK with the same guardrails**, so even a manual deploy cannot use AdministratorAccess. The stack prints this command as its `BootstrapCommand` output:
 
    ```sh
    npx cdk bootstrap aws://<account id>/us-east-1 \
-     --cloudformation-execution-policies arn:aws:iam::<account id>:policy/longtweet-cfn-execution-<env> \
-     --custom-permissions-boundary longtweet-permissions-boundary
+     --cloudformation-execution-policies arn:aws:iam::<account id>:policy/longtweet-cfn-execution-<env>-1,arn:aws:iam::<account id>:policy/longtweet-cfn-execution-<env>-2 \
+     --custom-permissions-boundary longtweet-permissions-boundary-<env>
    ```
 
    If the account was bootstrapped before with the defaults, running this again updates it. GitHub Actions uses only the bootstrap bucket and file publishing role; its deploys go through the stage roles from step 1.
 
+3. **Pin the stage after its first deploy.** See the next section. Do this as soon as the first deploy of the stage has finished.
+
+### Bootstrap and pinned
+
+The deploy access policies have two modes.
+
+- **Bootstrap** (what step 1 creates): for the first deploy of a stage. Most resources are reached by name (`LongTweet-<env>-*` functions, tables, roles, log groups, topics, rules, alarms, budget; `longtweet-<env>-*` buckets; `/longtweet/<env>/*` parameters; the stage's CloudFront Functions and its two secrets). A few have ARNs with a random id that does not exist yet: the CloudFront distribution, the HTTP API, the origin access control, the three CloudFront policies and the health checks. In bootstrap mode those are reached by the `longtweet:stage` tag (distribution, API) or by type (the others). That is wider than it should stay: for example the tag-on-create grant could put the stage tag on another distribution in the account. In an account that holds only this stage there is nothing else to reach.
+- **Pinned** (the steady state): the random-id resources are named by their exact ids, and the tag and type grants are gone. The only statements on `*` are the creates of new things IAM cannot scope, the random string for a new secret, the log group listing, and the DynamoDB key through DynamoDB.
+
+To pin, read the ids from the deployed stack and redeploy the access stack with them (your own credentials, each account):
+
+```sh
+aws cloudformation describe-stack-resources --stack-name LongTweet-<env> > stack-resources.json
+npx cdk deploy LongTweet-GitHubOidc -c githubEnvironments=<env> -c stageResources=stack-resources.json
+rm stack-resources.json
+```
+
+The file is only read on your machine; do not commit it. `cdk diff` first shows the tag and type grants being replaced by ids.
+
+A deploy that **adds or replaces** one of the random-id resources (a new health check, a renamed CloudFront policy, a replaced distribution or API) fails in pinned mode with `AccessDenied`, on purpose. For that deploy: run the first command of step 1 again (no `stageResources`, back to bootstrap), deploy, then pin again. Everyday deploys (code, alarms, config) never need this.
+
 Once for the repository:
 
-3. **Put the workflow file in GitHub's OIDC token.** The deploy roles trust a subject that names the environment and the exact workflow file on `master`, for example `repo:ricokahler/longtweet.io:environment:production:job_workflow_ref:ricokahler/longtweet.io/.github/workflows/promote-production.yml@refs/heads/master`. GitHub only puts the workflow in the subject after this one call (until then every token is refused, which is the safe failure):
+4. **Put the workflow file in GitHub's OIDC token.** The deploy roles trust a subject that names the environment and the exact workflow file on `master`, for example `repo:ricokahler/longtweet.io:environment:production:job_workflow_ref:ricokahler/longtweet.io/.github/workflows/promote-production.yml@refs/heads/master`. GitHub only puts the workflow in the subject after this one call (until then every token is refused, which is the safe failure):
 
    ```sh
    gh api -X PUT repos/ricokahler/longtweet.io/actions/oidc/customization/sub --input - <<'JSON'
@@ -90,16 +111,16 @@ Once for the repository:
    JSON
    ```
 
-4. **GitHub environments** (Settings, Environments):
+5. **GitHub environments** (Settings, Environments):
    - `staging`: deployment branches "Selected branches", exactly `master`.
-   - `production`: required reviewers (Rico), deployment branches "Selected branches" with exactly one rule, `master` (no patterns, no tags), and "Allow administrators to bypass configured protection rules" off. "Promote to production" checks all three through the GitHub API and fails if any is missing, for example if the environment was deleted (GitHub would recreate it without protection).
+   - `production`: required reviewers (Rico), deployment branches "Selected branches" with exactly one rule, `master` (no patterns, no tags), and "Allow administrators to bypass configured protection rules" off. "Promote to production" checks all three through the GitHub API, in its first job and again in the deploy job right before it asks AWS for credentials, and fails if any is missing, for example if the environment was deleted (GitHub would recreate it without protection).
 
-5. **GitHub variables and secrets** (role ARNs from step 1's outputs; a role ARN is not secret, the trust policy protects it):
+6. **GitHub variables and secrets** (role ARNs from step 1's outputs; a role ARN is not secret, the trust policy protects it):
    - `AWS_STAGING_ROLE_ARN`: a **repository** variable. "Deploy staging" checks for it before entering the environment; until it is set, it builds and tests, then skips the deploy with a notice.
    - `AWS_PRODUCTION_ROLE_ARN`: a variable of the **`production` environment**, so it disappears with the environment.
-   - `LONGTWEET_ALARM_EMAIL`: a secret in **each** environment. It is never committed (this repository is public). Staging and production refuse to deploy without it.
+   - `LONGTWEET_ALARM_EMAIL`: a secret in **each** environment. It is never committed (this repository is public) and never in a template or build artifact: the deploy step passes it as the CloudFormation parameter `AlarmEmail`. Staging and production refuse to deploy without it.
 
-6. **Confirm the alarm email** after the first deploy of each stage. AWS sends a confirmation email; nothing is delivered until someone clicks the link. Check, then send a test alarm:
+7. **Confirm the alarm email** after the first deploy of each stage. AWS sends a confirmation email; nothing is delivered until someone clicks the link. Check, then send a test alarm:
 
    ```sh
    aws sns list-subscriptions-by-topic --topic-arn <AlarmTopicArn output> \
@@ -110,11 +131,11 @@ Once for the repository:
 
    The test email arrives within a minute, and the alarm returns to OK at its next evaluation.
 
-7. **X sign-in keys (optional):** see [Rotate the X API keys](#rotate-the-x-api-keys). X sign-in turns on when both parameters exist.
+8. **X sign-in keys (optional):** see [Rotate the X API keys](#rotate-the-x-api-keys). X sign-in turns on when both parameters exist.
 
 ## Deploy
 
-- **Staging** deploys itself: every push to `master` runs "Deploy staging", which builds, tests, deploys `LongTweet-staging` through the staging roles, then runs the live eval (`npm run eval:staging`): sign up a throwaway account, publish, read the page through CloudFront, check it, delete it, wait for the 404, delete the account. To redeploy without a new commit, run the workflow from the Actions tab.
+- **Staging** deploys itself: every push to `master` runs "Deploy staging". It builds and tests, synthesizes `LongTweet-staging` in a job that has no way to AWS, deploys that artifact through the staging roles in a job that runs no repository code (only that job can request an OIDC token), then runs the live eval (`npm run eval:staging`): sign up a throwaway account, publish, read the page through CloudFront, check it, delete it, wait for the 404, delete the account. To redeploy without a new commit, run the workflow from the Actions tab.
 - **Your own dev stack** from your laptop: `npm run deploy` (stage `dev-<you>`), `npm run destroy` to remove it. Dev stages use the default bootstrap roles and need no alarm email.
 - **The alarm email is a deploy parameter.** Staging and production templates take it as the NoEcho CloudFormation parameter `AlarmEmail` with no default, so it is never in the repository, a synthesized template or a CI artifact, and a deploy without it fails. The workflows pass it from the environment secret `LONGTWEET_ALARM_EMAIL`; for a deploy from your laptop, set `LONGTWEET_ALARM_EMAIL` and it becomes the default in your local template.
 - **Production is never deployed from a laptop.** Use the promote workflow.
@@ -123,8 +144,8 @@ Once for the repository:
 
 1. Find the commit on `master` whose "Deploy staging" run is green (deploy and eval both passed).
 2. Actions, "Promote to production", Run workflow from `master`, paste the full 40-character SHA.
-3. The workflow checks that the commit is on `master` and passed staging, then waits for a required reviewer to approve the `production` environment.
-4. After approval it deploys that exact commit to `LongTweet-production` and runs a read-only smoke check (GET only, fixed paths, fixed labels in the log): the home page and its HSTS header, `/api/config` reporting `production`, `/api/health?deep=1`, the health fixture page `/healthchk`, and a 404 for an unknown post id. It never reads a real post.
+3. The workflow checks that the commit is on `master` and passed staging (its staging deploy and its live eval both succeeded), synthesizes that exact commit in a job that has no way to AWS, then waits for a required reviewer to approve the `production` environment.
+4. After approval the deploy job first checks the environment's protection rules again, then deploys the synthesized artifact to `LongTweet-production` with a pinned CDK CLI (no repository code runs in that job). A last job runs a read-only smoke check (GET only, fixed paths, fixed labels in the log): the home page and its HSTS header, `/api/config` reporting `production`, `/api/health?deep=1`, the health fixture page `/healthchk`, and a 404 for an unknown post id. It never reads a real post.
 
 ## Roll back
 
@@ -134,7 +155,7 @@ Once for the repository:
 - **Staging:** open the "Deploy staging" run of the last good commit and choose "Re-run all jobs". It deploys that run's commit again.
 - Rolling back the code never touches posts or accounts: post pages live under `posts/` in S3 and the app deploy only writes `app/`.
 
-If a deploy fails halfway, CloudFormation rolls the stack back to the previous version on its own. Check the stack's Events tab for the first failed resource. If it says `AccessDenied` for an action the stage needs (for example after the app starts using a new AWS service), add that action to `executionPolicyStatements` in `infra/lib/github-oidc-stack.ts`, scoped to the stage the same way, and redeploy the deploy access stack by hand.
+If a deploy fails halfway, CloudFormation rolls the stack back to the previous version on its own. Check the stack's Events tab for the first failed resource. If it says `AccessDenied`: when the deploy added or replaced a distribution part, a health check, the distribution or the API, the stage is pinned and needs one deploy in bootstrap mode (see [Bootstrap and pinned](#bootstrap-and-pinned)). When the app started using a new AWS resource type, add a grant for it to `executionPolicyParts` in `infra/lib/github-oidc-stack.ts`, scoped to the stage by name the same way (a test lists the resource types the policy was written for and fails on a new one), and redeploy the deploy access stack by hand.
 
 ### Restore an overwritten or deleted post page (S3 versioning)
 
@@ -276,7 +297,7 @@ Every alarm emails `LongTweet-<stage>-alarms` when it fires and again when it cl
 
 Route 53 could not read the health fixture page `/healthchk` (with its text `longtweet-health-fixture`) through CloudFront for 2 minutes. Readers cannot read posts.
 
-1. `curl -s "$SITE_URL/healthchk" | grep -c longtweet-health-fixture`. A 404 means S3 refused the read (the 403 is shown to readers as 404): check the bucket policy and origin access control from the last deploy, and that `app/healthchk.html` exists (every site deploy writes it).
+1. `curl -s "$SITE_URL/healthchk" | grep -c longtweet-health-fixture`. A 404 means S3 refused the read (the 403 is shown to readers as 404): check the bucket policy and origin access control from the last deploy, and that `posts/healthchk` exists in the bucket (the app stack writes it on every deploy).
 2. A 5xx or timeout: CloudFront or S3 trouble; check the AWS Health Dashboard. Right after a deploy, the routing function may be broken: roll back.
 3. Route 53, Health checks, the check's "Monitoring" tab shows which regions fail. One region alone is usually that region's network, and the alarm needs all of them to agree before it fires.
 

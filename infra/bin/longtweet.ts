@@ -1,9 +1,12 @@
+import { readFileSync } from 'node:fs';
 import { App } from 'aws-cdk-lib';
 import { DEPLOY_REGION, PRODUCTION_STAGE, stackName, stageConfig } from '../config';
 import {
   applyDeployGuardrails,
   deployAccessSynthesizer,
   GitHubOidcStack,
+  pinsFromStackResources,
+  type StageAccess,
 } from '../lib/github-oidc-stack';
 import { LongTweetStack } from '../lib/longtweet-stack';
 import { monitorStack } from '../lib/monitoring';
@@ -51,17 +54,37 @@ applyDeployGuardrails(stack, stage);
 // Deployed by hand with your own credentials, once per AWS account, before
 // `cdk bootstrap`, and only defined when asked for:
 //   npx cdk deploy LongTweet-GitHubOidc -c githubEnvironments=staging
+// After a stage's first deploy, pin its policies to the deployed ids:
+//   aws cloudformation describe-stack-resources --stack-name LongTweet-staging > stack-resources.json
+//   npx cdk deploy LongTweet-GitHubOidc -c githubEnvironments=staging -c stageResources=stack-resources.json
 // See docs/runbook.md, "One-time setup".
 const githubEnvironments = app.node.tryGetContext('githubEnvironments') as string | undefined;
 if (githubEnvironments) {
+  const environments = githubEnvironments
+    .split(',')
+    .map((name) => name.trim())
+    .filter(Boolean);
+  const context = (key: string) => app.node.tryGetContext(key) as string | undefined;
+  const stages: Record<string, StageAccess> = {};
+  for (const env of environments) {
+    // -c stageResources=<file>, or -c stageResources.<env>=<file> when one
+    // account holds more than one stage.
+    const file =
+      context(`stageResources.${env}`) ??
+      (environments.length === 1 ? context('stageResources') : undefined);
+    stages[env] = {
+      domain: stageConfig(env).domain,
+      pins: file
+        ? pinsFromStackResources(env, JSON.parse(readFileSync(file, 'utf8')) as unknown)
+        : undefined,
+    };
+  }
   new GitHubOidcStack(app, 'LongTweet-GitHubOidc', {
     env: { account: process.env.CDK_DEFAULT_ACCOUNT, region: DEPLOY_REGION },
-    environments: githubEnvironments
-      .split(',')
-      .map((name) => name.trim())
-      .filter(Boolean),
-    existingProviderArn: app.node.tryGetContext('githubOidcProviderArn') as string | undefined,
-    sharedAccount: String(app.node.tryGetContext('githubOidcSharedAccount') ?? '') === 'true',
+    environments,
+    stages,
+    existingProviderArn: context('githubOidcProviderArn'),
+    sharedAccount: context('githubOidcSharedAccount') === 'true',
     tags: { project: 'longtweet' },
   });
 }

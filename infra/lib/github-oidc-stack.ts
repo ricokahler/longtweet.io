@@ -5,37 +5,33 @@
  * A small stack, deployed by hand once per AWS account with the deployer's own
  * credentials (see docs/runbook.md, "One-time setup"). It needs no CDK
  * bootstrap, so it can create the policies that bootstrap then uses. Per
- * account it creates:
+ * GitHub environment (staging, production) it creates:
  *
- * - the IAM OIDC identity provider for GitHub Actions, unless the account
- *   already has one;
- * - `longtweet-permissions-boundary`, a permissions boundary that every role in
- *   a Long Tweet stage carries. It allows only the AWS services Long Tweet
- *   uses, and denies creating a role without the boundary, removing a
- *   boundary, editing these guardrail policies, touching the deploy access
- *   roles, and creating IAM users or access keys;
- * - `longtweet-cfn-execution-<env>`, the CloudFormation execution policy for
- *   each stage: changes only to that stage's resources, by name or by the
- *   `longtweet:stage` tag (see `executionPolicyStatements`). `cdk bootstrap`
- *   can use it too (`--cloudformation-execution-policies`), instead of
- *   AdministratorAccess.
- *
- * And per GitHub environment (staging, production):
- *
+ * - `longtweet-permissions-boundary-<env>`: the boundary every role in that
+ *   stage carries, including the CloudFormation execution role. It allows
+ *   only the stage's own resources (by name, by ID once pinned, or by the
+ *   `longtweet:stage` tag) plus the few list, create and key calls that need
+ *   `*`. It denies creating a role without it, removing it, attaching any
+ *   managed policy but AWSLambdaBasicExecutionRole or a stage-prefixed one,
+ *   editing the guardrail policies, touching the deploy access roles,
+ *   creating IAM users or keys, and reading distribution configs (which hold
+ *   the origin secret) by anyone but the execution role;
+ * - `longtweet-cfn-execution-<env>-<n>`: what CloudFormation may do for that
+ *   stage, in two policies so each fits IAM's size limit. `cdk bootstrap` can
+ *   use them too (`--cloudformation-execution-policies`);
  * - `longtweet-github-deploy-<env>`: assumed only by a GitHub Actions job from
  *   this repository, running the expected workflow file from master in the
- *   matching GitHub environment. It can only assume the two roles below.
- * - `longtweet-cdk-deploy-<env>`: the CDK deploy role for that stage. It can
- *   change only the `LongTweet-<env>` stack (no delete), and can only pass the
- *   execution role below to CloudFormation.
- * - `longtweet-cfn-exec-<env>`: what CloudFormation runs as. It has the
- *   execution policy and the permissions boundary.
+ *   matching GitHub environment. It can only assume the next role and the CDK
+ *   file publishing role;
+ * - `longtweet-cdk-deploy-<env>`: the CDK deploy role. It can change only the
+ *   `LongTweet-<env>` stack (no delete) and pass only the next role;
+ * - `longtweet-cfn-exec-<env>`: what CloudFormation runs as.
+ *
+ * Plus, once per account, the GitHub OIDC identity provider.
  *
  * The app's stage stacks point their CDK synthesizer at these roles (see
  * `deployAccessSynthesizer`), so the CDK bootstrap deploy role and its
  * AdministratorAccess execution role are not used by GitHub Actions at all.
- * Only the bootstrap file publishing role is, to upload the stack's assets to
- * the bootstrap bucket.
  *
  * Production gets its own AWS account: this stack refuses to put the
  * production roles next to another environment's unless `sharedAccount` says
@@ -61,10 +57,15 @@ export const GITHUB_OIDC_HOST = 'token.actions.githubusercontent.com';
 export const GITHUB_OIDC_AUDIENCE = 'sts.amazonaws.com';
 export const DEFAULT_REPOSITORY = 'ricokahler/longtweet.io';
 
+/** Prefixes of the per-stage guardrail policies. */
 export const PERMISSIONS_BOUNDARY_NAME = 'longtweet-permissions-boundary';
-/** Prefix of the per-stage CloudFormation execution policies. */
 export const CFN_EXECUTION_POLICY_NAME = 'longtweet-cfn-execution';
-export const cfnExecutionPolicyName = (env: string) => `${CFN_EXECUTION_POLICY_NAME}-${env}`;
+export const permissionsBoundaryName = (env: string) => `${PERMISSIONS_BOUNDARY_NAME}-${env}`;
+export const cfnExecutionPolicyName = (env: string, part: number) =>
+  `${CFN_EXECUTION_POLICY_NAME}-${env}-${part}`;
+
+/** IAM's limit for one managed policy document, in characters. */
+export const MANAGED_POLICY_MAX_CHARS = 6144;
 
 /** Tag CDK puts on every resource of a stage stack; tag-scoped IAM uses it. */
 export const STAGE_TAG_KEY = 'longtweet:stage';
@@ -82,29 +83,92 @@ export const githubDeployRoleName = (env: string) => `longtweet-github-deploy-${
 export const cdkDeployRoleName = (env: string) => `longtweet-cdk-deploy-${env}`;
 export const cfnExecRoleName = (env: string) => `longtweet-cfn-exec-${env}`;
 
-/**
- * Services a Long Tweet stage uses, at deploy time (CloudFormation) and at run
- * time (the API Lambda and CDK's helper Lambdas). Everything else is out of
- * reach for the execution role and for every role in the stack.
- */
-export const LONGTWEET_SERVICES = [
-  'acm',
-  'apigateway',
-  'budgets',
-  'cloudfront',
-  'cloudwatch',
-  'dynamodb',
-  'kms',
-  'lambda',
-  'logs',
-  'route53',
-  's3',
-  'sns',
-  'ssm',
-] as const;
-
 /** The managed policy CDK attaches to its Lambda roles. */
 const LAMBDA_BASIC_EXECUTION = 'arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole';
+
+/**
+ * The ids of a deployed stage's resources whose ARNs hold a random id. Once
+ * a stage is pinned, changes to them are allowed for exactly these ids and
+ * the tag-scoped and type-wide grants of the first deploy are gone.
+ */
+export interface StagePins {
+  readonly distributionId: string;
+  readonly apiId: string;
+  /** For example `origin-access-control/E2ABC...` or `cache-policy/<uuid>`. */
+  readonly cloudFrontParts: readonly string[];
+  readonly healthCheckIds: readonly string[];
+}
+
+/** What the deploy access stack knows about one stage. */
+export interface StageAccess {
+  /**
+   * The stage's custom domain, if any. DNS changes are limited to this zone,
+   * this record name and A/AAAA records; without it, no DNS changes at all.
+   */
+  readonly domain?: {
+    readonly name: string;
+    readonly certificateArn?: string;
+    readonly hostedZone?: { readonly id: string };
+  };
+  /**
+   * Unset for the first deploy of a stage (bootstrap mode), which creates the
+   * distribution and the API. Set from the deployed stack afterwards (see
+   * `pinsFromStackResources` and docs/runbook.md).
+   */
+  readonly pins?: StagePins;
+}
+
+const CLOUDFRONT_PART_TYPES: Readonly<Record<string, string>> = {
+  'AWS::CloudFront::OriginAccessControl': 'origin-access-control',
+  'AWS::CloudFront::CachePolicy': 'cache-policy',
+  'AWS::CloudFront::OriginRequestPolicy': 'origin-request-policy',
+  'AWS::CloudFront::ResponseHeadersPolicy': 'response-headers-policy',
+};
+const SAFE_ID = /^[A-Za-z0-9-]{1,64}$/;
+
+/**
+ * Builds a stage's pins from `aws cloudformation describe-stack-resources
+ * --stack-name LongTweet-<env>` (the whole JSON output). Refuses output from
+ * any other stack, so one stage can never be pinned to another's resources.
+ */
+export function pinsFromStackResources(env: string, output: unknown): StagePins {
+  const list = (output as { StackResources?: unknown }).StackResources;
+  if (!Array.isArray(list) || list.length === 0) {
+    throw new Error('pinsFromStackResources: expected the output of describe-stack-resources');
+  }
+  let distributionId: string | undefined;
+  let apiId: string | undefined;
+  const cloudFrontParts: string[] = [];
+  const healthCheckIds: string[] = [];
+  for (const item of list as Record<string, unknown>[]) {
+    if (item.StackName !== `LongTweet-${env}`) {
+      throw new Error(`pinsFromStackResources: resources are not from LongTweet-${env}`);
+    }
+    const type = String(item.ResourceType);
+    const id = String(item.PhysicalResourceId);
+    const part = CLOUDFRONT_PART_TYPES[type];
+    const wanted =
+      part !== undefined ||
+      type === 'AWS::CloudFront::Distribution' ||
+      type === 'AWS::ApiGatewayV2::Api' ||
+      type === 'AWS::Route53::HealthCheck';
+    if (!wanted) continue;
+    if (!SAFE_ID.test(id)) throw new Error(`pinsFromStackResources: unexpected id for ${type}`);
+    if (type === 'AWS::CloudFront::Distribution') distributionId = id;
+    else if (type === 'AWS::ApiGatewayV2::Api') apiId = id;
+    else if (type === 'AWS::Route53::HealthCheck') healthCheckIds.push(id);
+    else if (part !== undefined) cloudFrontParts.push(`${part}/${id}`);
+  }
+  if (!distributionId || !apiId) {
+    throw new Error(`pinsFromStackResources: LongTweet-${env} has no distribution or API yet`);
+  }
+  return {
+    distributionId,
+    apiId,
+    cloudFrontParts: cloudFrontParts.sort(),
+    healthCheckIds: healthCheckIds.sort(),
+  };
+}
 
 export interface GitHubOidcStackProps extends StackProps {
   /**
@@ -118,6 +182,8 @@ export interface GitHubOidcStackProps extends StackProps {
    * production account with ['production'].
    */
   readonly environments: readonly string[];
+  /** Per-stage domain and pinned ids. */
+  readonly stages?: Readonly<Record<string, StageAccess>>;
   /**
    * The workflow file (in .github/workflows, on master) allowed to deploy each
    * environment.
@@ -126,8 +192,7 @@ export interface GitHubOidcStackProps extends StackProps {
   readonly workflows?: Readonly<Record<string, string>>;
   /**
    * Allow the production roles in the same account as another environment's.
-   * The guardrails still apply, but both stages then share one account's
-   * permissions. Off by default.
+   * The guardrails still apply, but both stages then share one account.
    * @default false
    */
   readonly sharedAccount?: boolean;
@@ -146,9 +211,10 @@ export interface GitHubOidcStackProps extends StackProps {
 
 export class GitHubOidcStack extends Stack {
   public readonly provider: iam.IOidcProvider;
-  public readonly permissionsBoundary: iam.ManagedPolicy;
-  /** CloudFormation execution policy per environment. */
-  public readonly executionPolicies: Record<string, iam.ManagedPolicy> = {};
+  /** Permissions boundary per environment. */
+  public readonly permissionsBoundaries: Record<string, iam.ManagedPolicy> = {};
+  /** CloudFormation execution policies per environment. */
+  public readonly executionPolicies: Record<string, iam.ManagedPolicy[]> = {};
   /** GitHub Actions role per environment. */
   public readonly deployRoles: Record<string, iam.Role> = {};
   /** CDK deploy role per environment. */
@@ -198,10 +264,8 @@ export class GitHubOidcStack extends Stack {
     const qualifier = props.cdkQualifier ?? 'hnb659fds';
     const region = this.region;
     const account = Aws.ACCOUNT_ID;
-    const arn = (service: string, resource: string, r = '') =>
-      `arn:${Aws.PARTITION}:${service}:${r}:${account}:${resource}`;
-    const roleArn = (name: string) => arn('iam', `role/${name}`);
-    const policyArn = (name: string) => arn('iam', `policy/${name}`);
+    const roleArn = (name: string) => `arn:${Aws.PARTITION}:iam::${account}:role/${name}`;
+    const policyArn = (name: string) => `arn:${Aws.PARTITION}:iam::${account}:policy/${name}`;
 
     this.provider = props.existingProviderArn
       ? iam.OidcProviderNative.fromOidcProviderArn(
@@ -217,102 +281,43 @@ export class GitHubOidcStack extends Stack {
           removalPolicy: RemovalPolicy.RETAIN,
         });
 
-    const serviceActions = LONGTWEET_SERVICES.map((service) => `${service}:*`);
-    const guardedPolicies = [
-      policyArn(PERMISSIONS_BOUNDARY_NAME),
-      policyArn(`${CFN_EXECUTION_POLICY_NAME}-*`),
-    ];
-    const deployAccessRoles = [
-      roleArn('longtweet-github-deploy-*'),
-      roleArn('longtweet-cdk-deploy-*'),
-      roleArn('longtweet-cfn-exec-*'),
-    ];
-
-    this.permissionsBoundary = new iam.ManagedPolicy(this, 'PermissionsBoundary', {
-      managedPolicyName: PERMISSIONS_BOUNDARY_NAME,
-      description:
-        'Long Tweet: the most any role in a Long Tweet stage can do, including the CloudFormation execution role',
-      statements: [
-        new iam.PolicyStatement({
-          sid: 'OnlyLongTweetServices',
-          actions: [...serviceActions, 'iam:*'],
-          resources: ['*'],
-        }),
-        new iam.PolicyStatement({
-          sid: 'NewRolesKeepThisBoundary',
-          effect: iam.Effect.DENY,
-          actions: ['iam:CreateRole', 'iam:PutRolePermissionsBoundary'],
-          resources: ['*'],
-          conditions: {
-            StringNotEquals: { 'iam:PermissionsBoundary': policyArn(PERMISSIONS_BOUNDARY_NAME) },
-          },
-        }),
-        new iam.PolicyStatement({
-          sid: 'NoBoundaryRemoval',
-          effect: iam.Effect.DENY,
-          actions: ['iam:DeleteRolePermissionsBoundary'],
-          resources: ['*'],
-        }),
-        new iam.PolicyStatement({
-          sid: 'NoGuardrailChanges',
-          effect: iam.Effect.DENY,
-          actions: [
-            'iam:CreatePolicyVersion',
-            'iam:DeletePolicy',
-            'iam:DeletePolicyVersion',
-            'iam:SetDefaultPolicyVersion',
-            'iam:TagPolicy',
-            'iam:UntagPolicy',
-          ],
-          resources: guardedPolicies,
-        }),
-        new iam.PolicyStatement({
-          sid: 'NoDeployAccessChanges',
-          effect: iam.Effect.DENY,
-          actions: ['iam:*'],
-          resources: [...deployAccessRoles, arn('iam', `oidc-provider/${GITHUB_OIDC_HOST}`)],
-        }),
-        new iam.PolicyStatement({
-          sid: 'NoLongLivedCredentials',
-          effect: iam.Effect.DENY,
-          actions: [
-            'iam:CreateUser',
-            'iam:CreateAccessKey',
-            'iam:CreateLoginProfile',
-            'iam:UpdateLoginProfile',
-            'iam:AttachUserPolicy',
-            'iam:PutUserPolicy',
-          ],
-          resources: ['*'],
-        }),
-      ],
-    });
-
     const assetsBucket = `arn:${Aws.PARTITION}:s3:::cdk-${qualifier}-assets-${account}-${region}`;
     const filePublishingRole = roleArn(
       `cdk-${qualifier}-file-publishing-role-${account}-${region}`,
     );
+    const bootstrapCommands: string[] = [];
 
     for (const env of environments) {
       const workflow = workflows[env];
       if (!workflow || !/^[A-Za-z0-9_.-]+\.ya?ml$/.test(workflow)) {
         throw new Error(`GitHubOidcStack: no workflow file for environment "${env}"`);
       }
-      const stackArn = arn('cloudformation', `stack/LongTweet-${env}/*`, region);
+      const access = props.stages?.[env] ?? {};
+      const scope = stageScope({ env, region, qualifier, access });
 
-      const executionPolicy = new iam.ManagedPolicy(this, `ExecutionPolicy-${env}`, {
-        managedPolicyName: cfnExecutionPolicyName(env),
-        description: `Long Tweet: what CloudFormation may do when it deploys LongTweet-${env} (use with the permissions boundary)`,
-        statements: executionPolicyStatements({ env, region, qualifier }),
+      const boundary = new iam.ManagedPolicy(this, `PermissionsBoundary-${env}`, {
+        managedPolicyName: permissionsBoundaryName(env),
+        description: `Long Tweet: the most any role in LongTweet-${env} can do, including the CloudFormation execution role`,
+        document: new iam.PolicyDocument({ statements: boundaryStatements(scope) }),
       });
-      this.executionPolicies[env] = executionPolicy;
+      this.permissionsBoundaries[env] = boundary;
+
+      const policies = executionPolicyParts(scope).map(
+        (statements, index) =>
+          new iam.ManagedPolicy(this, `ExecutionPolicy-${env}-${index + 1}`, {
+            managedPolicyName: cfnExecutionPolicyName(env, index + 1),
+            description: `Long Tweet: what CloudFormation may do when it deploys LongTweet-${env} (part ${index + 1})`,
+            document: new iam.PolicyDocument({ statements }),
+          }),
+      );
+      this.executionPolicies[env] = policies;
 
       const executionRole = new iam.Role(this, `ExecutionRole-${env}`, {
         roleName: cfnExecRoleName(env),
         description: `CloudFormation runs as this role to deploy LongTweet-${env}.`,
         assumedBy: new iam.ServicePrincipal('cloudformation.amazonaws.com'),
-        managedPolicies: [executionPolicy],
-        permissionsBoundary: this.permissionsBoundary,
+        managedPolicies: policies,
+        permissionsBoundary: boundary,
       });
 
       // Customized OIDC subject (docs/runbook.md, "One-time setup"): the
@@ -332,6 +337,7 @@ export class GitHubOidcStack extends Stack {
         }),
       });
 
+      const stackArn = `arn:${Aws.PARTITION}:cloudformation:${region}:${account}:stack/LongTweet-${env}/*`;
       const cdkDeployRole = new iam.Role(this, `CdkDeployRole-${env}`, {
         roleName: cdkDeployRoleName(env),
         description: `CDK deploy role for LongTweet-${env} only. Assumed by ${githubDeployRoleName(env)}.`,
@@ -361,6 +367,13 @@ export class GitHubOidcStack extends Stack {
                 resources: [stackArn],
               }),
               new iam.PolicyStatement({
+                sid: 'NoResourceImports',
+                effect: iam.Effect.DENY,
+                actions: ['cloudformation:CreateChangeSet'],
+                resources: ['*'],
+                conditions: { Null: { 'cloudformation:ImportResourceTypes': 'false' } },
+              }),
+              new iam.PolicyStatement({
                 sid: 'PassOnlyThisExecutionRole',
                 actions: ['iam:PassRole'],
                 resources: [executionRole.roleArn],
@@ -382,7 +395,9 @@ export class GitHubOidcStack extends Stack {
               new iam.PolicyStatement({
                 sid: 'ReadBootstrapVersion',
                 actions: ['ssm:GetParameter', 'ssm:GetParameters'],
-                resources: [arn('ssm', `parameter/cdk-bootstrap/${qualifier}/version`, region)],
+                resources: [
+                  `arn:${Aws.PARTITION}:ssm:${region}:${account}:parameter/cdk-bootstrap/${qualifier}/version`,
+                ],
               }),
               new iam.PolicyStatement({
                 sid: 'WhoAmI',
@@ -410,229 +425,212 @@ export class GitHubOidcStack extends Stack {
         description: `Set this as the GitHub variable AWS_${env.toUpperCase().replace(/-/g, '_')}_ROLE_ARN`,
         value: githubRole.roleArn,
       });
+      bootstrapCommands.push(
+        `npx cdk bootstrap aws://${account}/${region} --cloudformation-execution-policies ${policies
+          .map((_, index) => policyArn(cfnExecutionPolicyName(env, index + 1)))
+          .join(',')} --custom-permissions-boundary ${permissionsBoundaryName(env)}`,
+      );
     }
 
     new CfnOutput(this, 'BootstrapCommand', {
       description: 'Run once after this stack, so even manual CDK deploys use the guardrails',
-      value: `npx cdk bootstrap aws://${account}/${region} --cloudformation-execution-policies ${environments.map((env) => policyArn(cfnExecutionPolicyName(env))).join(',')} --custom-permissions-boundary ${PERMISSIONS_BOUNDARY_NAME}`,
+      value: bootstrapCommands.join(' && '),
     });
   }
 }
 
-export interface ExecutionPolicyOptions {
+/** ARNs and conditions that describe one stage's resources. */
+export interface StageScope {
   readonly env: string;
   readonly region: string;
-  readonly qualifier: string;
+  readonly access: StageAccess;
+  readonly pinned: boolean;
+  readonly execRoleArn: string;
+  /** Everything matched by a name CloudFormation or the app gives it. */
+  readonly named: readonly string[];
+  readonly roles: string;
+  readonly managedPolicies: string;
+  readonly assets: string;
+  readonly cloudFrontFunctions: readonly string[];
+  /** Exact ARNs when pinned, otherwise every part of these types. */
+  readonly cloudFrontParts: readonly string[];
+  readonly cloudFrontPartTypes: readonly string[];
+  readonly healthChecks: readonly string[];
+  readonly secrets: readonly string[];
+  /** Exact ARN when pinned, otherwise every distribution (tag-conditioned). */
+  readonly distribution: string;
+  readonly apiCollection: string;
+  readonly apis: readonly string[];
+  readonly apiTags: string;
+  readonly tagged: Record<string, Record<string, string>>;
+  readonly taggedRequest: Record<string, Record<string, string>>;
 }
 
-/**
- * What CloudFormation may do when it deploys LongTweet-<env>.
- *
- * Changes are limited to the stage's own resources:
- * - by name, where the name is predictable: CloudFormation names generated
- *   resources `<stack name>-<logical id>-<suffix>` (S3 buckets in lower
- *   case), and Long Tweet names the rest `LongTweet-<env>-...`;
- * - by the `longtweet:stage` tag where the ARN holds a random id but IAM
- *   supports tag conditions (CloudFront distributions, API Gateway APIs).
- *
- * Statements on `*` are only those the services require, each with its
- * reason below. Every one of them is also capped by the permissions boundary,
- * and staging and production live in separate accounts.
- */
-export function executionPolicyStatements(options: ExecutionPolicyOptions): iam.PolicyStatement[] {
-  const { env, region, qualifier } = options;
+export function stageScope(options: {
+  env: string;
+  region: string;
+  qualifier: string;
+  access: StageAccess;
+}): StageScope {
+  const { env, region, qualifier, access } = options;
   const P = Aws.PARTITION;
   const A = Aws.ACCOUNT_ID;
   const stack = `LongTweet-${env}`;
-  const tagged = { StringEquals: { [`aws:ResourceTag/${STAGE_TAG_KEY}`]: env } };
-  const taggedRequest = { StringEquals: { [`aws:RequestTag/${STAGE_TAG_KEY}`]: env } };
-  // CDK names CloudFront Functions <region><construct path> and shortens
-  // long names in the middle, which can cut the stage name, so they are
-  // matched on the Long Tweet prefix. CloudFront Functions cannot carry tags.
-  const cfFunctions = `arn:${P}:cloudfront::${A}:function/${region}LongTweet*`;
-  const stageRoles = `arn:${P}:iam::${A}:role/${stack}-*`;
-  const apis = `arn:${P}:apigateway:${region}::/apis`;
+  const lower = stack.toLowerCase();
+  const cf = `arn:${P}:cloudfront::${A}:`;
+  const apiCollection = `arn:${P}:apigateway:${region}::/apis`;
+  const pins = access.pins;
+  const partTypes = Object.values(CLOUDFRONT_PART_TYPES).map((type) => `${cf}${type}/*`);
+  return {
+    env,
+    region,
+    access,
+    pinned: pins !== undefined,
+    execRoleArn: `arn:${P}:iam::${A}:role/${cfnExecRoleName(env)}`,
+    // CloudFormation names generated resources <stack name>-<logical id>-<id>
+    // (S3 buckets in lower case); the app names the rest LongTweet-<env>-...
+    named: [
+      `arn:${P}:lambda:${region}:${A}:function:${stack}-*`,
+      // The site deploy helper's layers, named after their logical ids.
+      `arn:${P}:lambda:${region}:${A}:layer:*AwsCliLayer*`,
+      // One pattern for the bucket and its objects: * also matches "/".
+      `arn:${P}:s3:::${lower}-*`,
+      `arn:${P}:dynamodb:${region}:${A}:table/${stack}-*`,
+      `arn:${P}:logs:${region}:${A}:log-group:${stack}-*`,
+      `arn:${P}:logs:${region}:${A}:log-group:/aws/lambda/${stack}-*`,
+      `arn:${P}:sns:${region}:${A}:${stack}-*`,
+      `arn:${P}:events:${region}:${A}:rule/${stack}-*`,
+      `arn:${P}:cloudwatch:${region}:${A}:alarm:${stack}-*`,
+      `arn:${P}:cloudwatch::${A}:dashboard/${stack}`,
+      `arn:${P}:budgets::${A}:budget/${stack}-*`,
+      `arn:${P}:ssm:${region}:${A}:parameter/longtweet/${env}/*`,
+      `arn:${P}:ssm:${region}:${A}:parameter/cdk-bootstrap/${qualifier}/version`,
+    ],
+    roles: `arn:${P}:iam::${A}:role/${stack}-*`,
+    managedPolicies: `arn:${P}:iam::${A}:policy/${stack}-*`,
+    assets: `arn:${P}:s3:::cdk-${qualifier}-assets-${A}-${region}`,
+    // CDK names CloudFront Functions <region><construct path>, and cuts long
+    // names in the middle, which keeps the start of the stage name. The
+    // tests check these patterns against the real stack.
+    cloudFrontFunctions: [
+      `${cf}function/${region}LongTweet${env}*`,
+      `${cf}function/${region}LongTweet-${env.slice(0, 6)}*`,
+    ],
+    cloudFrontParts: pins ? pins.cloudFrontParts.map((part) => `${cf}${part}`) : partTypes,
+    cloudFrontPartTypes: partTypes,
+    healthChecks: pins
+      ? pins.healthCheckIds.map((id) => `arn:${P}:route53:::healthcheck/${id}`)
+      : [`arn:${P}:route53:::healthcheck/*`],
+    // The origin secret and the sign-in state secret. CloudFormation names
+    // them after their logical ids; the LongTweet-<env>- form covers a name
+    // with the stack prefix. Statements on them also require the stage tag.
+    secrets: ['OriginSecret*', 'StateSecret*', `${stack}-*`].map(
+      (name) => `arn:${P}:secretsmanager:${region}:${A}:secret:${name}`,
+    ),
+    distribution: `${cf}distribution/${pins ? pins.distributionId : '*'}`,
+    apiCollection,
+    apis: pins
+      ? [`${apiCollection}/${pins.apiId}`, `${apiCollection}/${pins.apiId}/*`]
+      : [`${apiCollection}/*`],
+    apiTags: `arn:${P}:apigateway:${region}::/tags/*${pins ? `${pins.apiId}*` : ''}`,
+    tagged: { StringEquals: { [`aws:ResourceTag/${STAGE_TAG_KEY}`]: env } },
+    taggedRequest: { StringEquals: { [`aws:RequestTag/${STAGE_TAG_KEY}`]: env } },
+  };
+}
 
-  return [
-    // Reads of configuration and metadata. Most of these List and Describe
-    // calls have no resource-level permissions. No action here reads data:
-    // no s3:GetObject, dynamodb:GetItem, logs:GetLogEvents or secrets.
-    new iam.PolicyStatement({
-      sid: 'ReadConfiguration',
-      actions: [
-        'acm:DescribeCertificate',
-        'acm:ListCertificates',
-        'apigateway:GET',
-        'cloudfront:Describe*',
-        'cloudfront:Get*',
-        'cloudfront:List*',
-        'cloudwatch:Describe*',
-        'cloudwatch:GetDashboard',
-        'cloudwatch:List*',
-        'dynamodb:Describe*',
-        'dynamodb:List*',
-        'lambda:GetAccountSettings',
-        'lambda:GetLayerVersion',
-        'lambda:List*',
-        'logs:Describe*',
-        'logs:List*',
-        'route53:Get*',
-        'route53:List*',
-        's3:ListAllMyBuckets',
-        'sns:List*',
-        'ssm:DescribeParameters',
-      ],
-      resources: ['*'],
-    }),
-    // Creating something new cannot change anything that exists. These
-    // create calls have no resource-level permissions in IAM.
-    new iam.PolicyStatement({
-      sid: 'CreateNewUntaggable',
-      actions: [
-        'cloudfront:CreateFunction',
-        'cloudfront:CreateOriginAccessControl',
-        'cloudfront:CreateResponseHeadersPolicy',
-        'route53:CreateHealthCheck',
-      ],
-      resources: ['*'],
-    }),
-    // Lambda layers (the site deploy helper's AWS CLI layer) get names from
-    // CloudFormation that do not start with the stack name. A layer runs
-    // nothing until a function of this stage uses it.
-    new iam.PolicyStatement({
-      sid: 'LambdaLayers',
-      actions: ['lambda:PublishLayerVersion', 'lambda:DeleteLayerVersion'],
-      resources: [`arn:${P}:lambda:${region}:${A}:layer:*`],
-    }),
-    // Origin access controls and response headers policies have random ids
-    // and cannot carry tags, so IAM cannot tell whose they are. They only
-    // take effect through a distribution, and distributions are tag-scoped.
-    new iam.PolicyStatement({
-      sid: 'UntaggableCloudFrontParts',
-      actions: [
-        'cloudfront:UpdateOriginAccessControl',
-        'cloudfront:DeleteOriginAccessControl',
-        'cloudfront:UpdateResponseHeadersPolicy',
-        'cloudfront:DeleteResponseHeadersPolicy',
-      ],
-      resources: [
-        `arn:${P}:cloudfront::${A}:origin-access-control/*`,
-        `arn:${P}:cloudfront::${A}:response-headers-policy/*`,
-      ],
-    }),
-    // Route 53 has no tag conditions for health checks or record changes.
-    // Records are only written for a stage with a custom domain.
-    new iam.PolicyStatement({
-      sid: 'Route53',
-      actions: [
-        'route53:UpdateHealthCheck',
-        'route53:DeleteHealthCheck',
-        'route53:ChangeTagsForResource',
-        'route53:ChangeResourceRecordSets',
-      ],
-      resources: [`arn:${P}:route53:::healthcheck/*`, `arn:${P}:route53:::hostedzone/*`],
-    }),
-    // The DynamoDB table uses the AWS managed key, whose ARN is not known
-    // here; only DynamoDB may use it on this role's behalf.
-    new iam.PolicyStatement({
+const statement = (props: iam.PolicyStatementProps) => new iam.PolicyStatement(props);
+
+/**
+ * Calls that IAM cannot scope to a resource: creates of brand new things
+ * (a create cannot change anything that already exists), the random string
+ * for a new secret, and the log group listing CloudFormation does. Nothing
+ * here reads data, a secret or a distribution's configuration.
+ */
+const LIST_AND_CREATE = [
+  'cloudfront:CreateCachePolicy',
+  'cloudfront:CreateFunction',
+  'cloudfront:CreateOriginAccessControl',
+  'cloudfront:CreateOriginRequestPolicy',
+  'cloudfront:CreateResponseHeadersPolicy',
+  'logs:DescribeLogGroups',
+  'route53:CreateHealthCheck',
+  'secretsmanager:GetRandomPassword',
+];
+
+const API_METHODS = [
+  'apigateway:GET',
+  'apigateway:POST',
+  'apigateway:PATCH',
+  'apigateway:PUT',
+  'apigateway:DELETE',
+];
+
+/**
+ * What CloudFormation may do when it deploys LongTweet-<env>, in two parts so
+ * each policy fits IAM's 6,144-character limit.
+ *
+ * Pinned (the steady state): every change is to a resource of this stage, by
+ * name or by exact id. The only statements on `*` are LIST_AND_CREATE and the
+ * DynamoDB key used through DynamoDB. Reading the configuration of the
+ * untaggable CloudFront parts stays open to their four types, because
+ * CloudFormation reads a part right after creating it, before its id can be
+ * pinned; those hold no secrets.
+ *
+ * Bootstrap (no pins: the first deploy of a stage, and any deploy that adds
+ * or replaces the distribution, the API, a distribution part or a health
+ * check): those are scoped by the `longtweet:stage` tag or by type, because
+ * their ids do not exist yet. Pin again afterwards.
+ */
+export function executionPolicyParts(scope: StageScope): iam.PolicyStatement[][] {
+  const partOne = [
+    statement({ sid: 'ListAndCreate', actions: LIST_AND_CREATE, resources: ['*'] }),
+    // The table uses the AWS managed key, whose ARN is not known here; only
+    // DynamoDB may use it on this role's behalf.
+    statement({
       sid: 'TableKeyThroughDynamoDb',
       actions: ['kms:DescribeKey', 'kms:CreateGrant', 'kms:Decrypt', 'kms:Encrypt'],
       resources: ['*'],
-      conditions: { StringEquals: { 'kms:ViaService': `dynamodb.${region}.amazonaws.com` } },
+      conditions: {
+        StringEquals: { 'kms:ViaService': `dynamodb.${scope.region}.amazonaws.com` },
+      },
     }),
-
-    // By name -----------------------------------------------------------
-    new iam.PolicyStatement({
-      sid: 'StageFunctions',
-      actions: ['lambda:*'],
-      resources: [`arn:${P}:lambda:${region}:${A}:function:${stack}-*`],
-    }),
-    new iam.PolicyStatement({
-      sid: 'StageBuckets',
-      actions: ['s3:*'],
-      resources: [
-        `arn:${P}:s3:::${stack.toLowerCase()}-*`,
-        `arn:${P}:s3:::${stack.toLowerCase()}-*/*`,
-      ],
-    }),
-    // Lambda reads function code from the CDK bootstrap bucket.
-    new iam.PolicyStatement({
-      sid: 'ReadStagedCode',
-      actions: ['s3:GetObject', 's3:GetObjectVersion'],
-      resources: [`arn:${P}:s3:::cdk-${qualifier}-assets-${A}-${region}/*`],
-    }),
-    new iam.PolicyStatement({
-      sid: 'StageTables',
-      actions: ['dynamodb:*'],
-      resources: [
-        `arn:${P}:dynamodb:${region}:${A}:table/${stack}-*`,
-        `arn:${P}:dynamodb:${region}:${A}:table/${stack}-*/*`,
-      ],
-    }),
-    new iam.PolicyStatement({
-      sid: 'StageLogGroups',
-      actions: ['logs:*'],
-      resources: [
-        `arn:${P}:logs:${region}:${A}:log-group:${stack}-*`,
-        `arn:${P}:logs:${region}:${A}:log-group:/aws/lambda/${stack}-*`,
-      ],
-    }),
-    new iam.PolicyStatement({
-      sid: 'StageTopics',
-      actions: ['sns:*'],
-      resources: [`arn:${P}:sns:${region}:${A}:${stack}-*`],
-    }),
-    new iam.PolicyStatement({
-      sid: 'StageAlarmsAndDashboard',
+    statement({
+      sid: 'StageByName',
       actions: [
+        'lambda:*',
+        's3:*',
+        'dynamodb:*',
+        'logs:*',
+        'sns:*',
+        'events:*',
+        'budgets:*',
         'cloudwatch:PutMetricAlarm',
         'cloudwatch:DeleteAlarms',
+        'cloudwatch:DescribeAlarms',
         'cloudwatch:EnableAlarmActions',
         'cloudwatch:DisableAlarmActions',
         'cloudwatch:TagResource',
         'cloudwatch:UntagResource',
+        'cloudwatch:ListTagsForResource',
         'cloudwatch:PutDashboard',
+        'cloudwatch:GetDashboard',
         'cloudwatch:DeleteDashboards',
-      ],
-      resources: [
-        `arn:${P}:cloudwatch:${region}:${A}:alarm:${stack}-*`,
-        `arn:${P}:cloudwatch::${A}:dashboard/${stack}`,
-      ],
-    }),
-    new iam.PolicyStatement({
-      sid: 'StageBudget',
-      actions: ['budgets:*'],
-      resources: [`arn:${P}:budgets::${A}:budget/${stack}-*`],
-    }),
-    new iam.PolicyStatement({
-      sid: 'StageParameters',
-      actions: [
         'ssm:PutParameter',
         'ssm:DeleteParameter',
-        'ssm:GetParameter',
         'ssm:GetParameters',
         'ssm:AddTagsToResource',
         'ssm:RemoveTagsFromResource',
         'ssm:ListTagsForResource',
       ],
-      resources: [`arn:${P}:ssm:${region}:${A}:parameter/longtweet/${env}/*`],
+      resources: [...scope.named],
     }),
-    new iam.PolicyStatement({
-      sid: 'ReadBootstrapVersion',
-      actions: ['ssm:GetParameter', 'ssm:GetParameters'],
-      resources: [`arn:${P}:ssm:${region}:${A}:parameter/cdk-bootstrap/${qualifier}/version`],
+    // Lambda reads function code and the layer zip from the bootstrap bucket.
+    statement({
+      sid: 'ReadStagedCode',
+      actions: ['s3:GetObject', 's3:GetObjectVersion'],
+      resources: [`${scope.assets}/*`],
     }),
-    new iam.PolicyStatement({
-      sid: 'StageCloudFrontFunctions',
-      actions: [
-        'cloudfront:UpdateFunction',
-        'cloudfront:PublishFunction',
-        'cloudfront:DeleteFunction',
-        'cloudfront:TestFunction',
-      ],
-      resources: [cfFunctions],
-    }),
-    new iam.PolicyStatement({
+    statement({
       sid: 'StageRoles',
       actions: [
         'iam:CreateRole',
@@ -652,72 +650,358 @@ export function executionPolicyStatements(options: ExecutionPolicyOptions): iam.
         'iam:ListAttachedRolePolicies',
         'iam:PutRolePermissionsBoundary',
       ],
-      resources: [stageRoles],
+      resources: [scope.roles],
     }),
-    new iam.PolicyStatement({
-      sid: 'OnlyLambdaBasicExecution',
-      actions: ['iam:AttachRolePolicy'],
-      resources: [stageRoles],
-      conditions: { ArnEquals: { 'iam:PolicyARN': LAMBDA_BASIC_EXECUTION } },
-    }),
-    new iam.PolicyStatement({
+    // No iam:AttachRolePolicy: the stage's roles carry inline policies only.
+    statement({
       sid: 'PassStageRolesToLambda',
       actions: ['iam:PassRole'],
-      resources: [stageRoles],
+      resources: [scope.roles],
       conditions: { StringEquals: { 'iam:PassedToService': 'lambda.amazonaws.com' } },
     }),
+  ];
 
-    // By tag (random ids) -----------------------------------------------
-    // Creating a distribution with tags also needs TagResource. With only a
-    // request-tag condition, TagResource could also tag an untagged
-    // distribution of someone else; a per-stage account has none.
-    new iam.PolicyStatement({
-      sid: 'CreateTaggedDistribution',
-      actions: ['cloudfront:CreateDistribution', 'cloudfront:TagResource'],
-      resources: ['*'],
-      conditions: taggedRequest,
-    }),
-    new iam.PolicyStatement({
-      sid: 'StageDistribution',
+  const distributionActions = [
+    'cloudfront:GetDistribution',
+    'cloudfront:GetDistributionConfig',
+    'cloudfront:UpdateDistribution',
+    'cloudfront:DeleteDistribution',
+    'cloudfront:TagResource',
+    'cloudfront:UntagResource',
+    'cloudfront:ListTagsForResource',
+    'cloudfront:CreateMonitoringSubscription',
+    'cloudfront:DeleteMonitoringSubscription',
+    'cloudfront:GetMonitoringSubscription',
+  ];
+  const partTwo = [
+    statement({
+      sid: 'StageCloudFrontFunctions',
       actions: [
-        'cloudfront:UpdateDistribution',
-        'cloudfront:DeleteDistribution',
+        'cloudfront:DescribeFunction',
+        'cloudfront:GetFunction',
+        'cloudfront:UpdateFunction',
+        'cloudfront:PublishFunction',
+        'cloudfront:DeleteFunction',
         'cloudfront:TagResource',
         'cloudfront:UntagResource',
-        'cloudfront:CreateMonitoringSubscription',
-        'cloudfront:DeleteMonitoringSubscription',
+        'cloudfront:ListTagsForResource',
       ],
-      resources: [`arn:${P}:cloudfront::${A}:distribution/*`],
-      conditions: tagged,
+      resources: [...scope.cloudFrontFunctions],
     }),
-    new iam.PolicyStatement({
-      sid: 'CreateTaggedApi',
-      actions: ['apigateway:POST'],
-      resources: [apis],
-      conditions: taggedRequest,
+    readCloudFrontParts(scope),
+    statement({
+      sid: 'StageCloudFrontParts',
+      actions: [
+        'cloudfront:UpdateOriginAccessControl',
+        'cloudfront:DeleteOriginAccessControl',
+        'cloudfront:UpdateCachePolicy',
+        'cloudfront:DeleteCachePolicy',
+        'cloudfront:UpdateOriginRequestPolicy',
+        'cloudfront:DeleteOriginRequestPolicy',
+        'cloudfront:UpdateResponseHeadersPolicy',
+        'cloudfront:DeleteResponseHeadersPolicy',
+      ],
+      resources: [...scope.cloudFrontParts],
     }),
-    new iam.PolicyStatement({
-      sid: 'StageApi',
-      actions: ['apigateway:PATCH', 'apigateway:PUT', 'apigateway:DELETE'],
-      resources: [`${apis}/*`],
-      conditions: tagged,
+    // The stage's two secrets, by name and by the stage tag. CloudFormation
+    // resolves the origin secret into the distribution's origin header, so
+    // the execution role reads it.
+    statement({
+      sid: 'CreateStageSecrets',
+      actions: ['secretsmanager:CreateSecret', 'secretsmanager:TagResource'],
+      resources: [...scope.secrets],
+      conditions: scope.taggedRequest,
     }),
-    // Routes, integrations, stages and deployments of an HTTP API: IAM
-    // checks their own tags, and CloudFormation cannot tag routes or
-    // integrations. Changing the API itself is tag-scoped above.
-    new iam.PolicyStatement({
-      sid: 'ApiParts',
-      actions: ['apigateway:POST', 'apigateway:PATCH', 'apigateway:PUT', 'apigateway:DELETE'],
-      resources: ['routes', 'integrations', 'stages', 'deployments'].flatMap((part) => [
-        `${apis}/*/${part}`,
-        `${apis}/*/${part}/*`,
-      ]),
+    statement({
+      sid: 'StageSecrets',
+      actions: [
+        'secretsmanager:DescribeSecret',
+        'secretsmanager:GetSecretValue',
+        'secretsmanager:PutSecretValue',
+        'secretsmanager:UpdateSecret',
+        'secretsmanager:DeleteSecret',
+        'secretsmanager:UntagResource',
+      ],
+      resources: [...scope.secrets],
+      conditions: scope.tagged,
     }),
-    new iam.PolicyStatement({
-      sid: 'StageApiTags',
-      actions: ['apigateway:POST', 'apigateway:DELETE'],
-      resources: [`arn:${P}:apigateway:${region}::/tags/*`],
-      conditions: tagged,
+    ...(scope.healthChecks.length > 0
+      ? [
+          statement({
+            sid: 'StageHealthChecks',
+            actions: [
+              'route53:GetHealthCheck',
+              'route53:UpdateHealthCheck',
+              'route53:DeleteHealthCheck',
+              'route53:ChangeTagsForResource',
+              'route53:ListTagsForResource',
+            ],
+            resources: [...scope.healthChecks],
+          }),
+        ]
+      : []),
+    ...dnsStatements(scope),
+    ...(scope.pinned
+      ? [
+          statement({
+            sid: 'StageDistribution',
+            actions: distributionActions,
+            resources: [scope.distribution],
+          }),
+          statement({ sid: 'StageApi', actions: API_METHODS, resources: [...scope.apis] }),
+          statement({
+            sid: 'StageApiTags',
+            actions: ['apigateway:POST', 'apigateway:DELETE'],
+            resources: [scope.apiTags],
+          }),
+        ]
+      : [
+          // Bootstrap only. Creating a distribution with tags needs
+          // TagResource, which IAM can only condition on the request's
+          // tags. Pinning removes these grants.
+          statement({
+            sid: 'CreateTaggedDistribution',
+            actions: ['cloudfront:CreateDistribution', 'cloudfront:TagResource'],
+            resources: ['*'],
+            conditions: scope.taggedRequest,
+          }),
+          statement({
+            sid: 'StageDistribution',
+            actions: distributionActions,
+            resources: [scope.distribution],
+            conditions: scope.tagged,
+          }),
+          statement({
+            sid: 'CreateTaggedApi',
+            actions: ['apigateway:POST'],
+            resources: [scope.apiCollection, scope.apiTags],
+            conditions: scope.taggedRequest,
+          }),
+          statement({
+            sid: 'StageApi',
+            actions: ['apigateway:GET', 'apigateway:PATCH', 'apigateway:PUT', 'apigateway:DELETE'],
+            resources: [...scope.apis],
+            conditions: scope.tagged,
+          }),
+          // Routes, integrations, stages and deployments cannot carry tags
+          // in CloudFormation, and IAM checks their own tags.
+          statement({ sid: 'ApiParts', actions: API_METHODS, resources: apiPartsOf(scope) }),
+        ]),
+  ];
+  return [partOne, partTwo];
+}
+
+/**
+ * Origin access controls and cache, origin request and response headers
+ * policies have random ids and cannot carry tags. Reading one (no secrets in
+ * them) is open to the four types, because CloudFormation reads a new one
+ * before its id can be pinned; changing one is not.
+ */
+function readCloudFrontParts(scope: StageScope): iam.PolicyStatement {
+  return statement({
+    sid: 'ReadCloudFrontParts',
+    actions: [
+      'cloudfront:GetOriginAccessControl',
+      'cloudfront:GetCachePolicy',
+      'cloudfront:GetOriginRequestPolicy',
+      'cloudfront:GetResponseHeadersPolicy',
+    ],
+    resources: [...scope.cloudFrontPartTypes],
+  });
+}
+
+function apiPartsOf(scope: StageScope): string[] {
+  return ['routes', 'integrations', 'stages', 'deployments'].map(
+    (part) => `${scope.apiCollection}/*/${part}*`,
+  );
+}
+
+/** DNS for a custom domain: one zone, one record name, A and AAAA only. */
+function dnsStatements(scope: StageScope): iam.PolicyStatement[] {
+  const domain = scope.access.domain;
+  const P = Aws.PARTITION;
+  const out: iam.PolicyStatement[] = [];
+  if (domain?.certificateArn) {
+    out.push(
+      statement({
+        sid: 'StageCertificate',
+        actions: ['acm:DescribeCertificate'],
+        resources: [domain.certificateArn],
+      }),
+    );
+  }
+  if (domain?.hostedZone) {
+    const zone = `arn:${P}:route53:::hostedzone/${domain.hostedZone.id}`;
+    out.push(
+      statement({
+        sid: 'StageDnsRecords',
+        actions: ['route53:ChangeResourceRecordSets'],
+        resources: [zone],
+        conditions: {
+          'ForAllValues:StringEquals': {
+            'route53:ChangeResourceRecordSetsNormalizedRecordNames': [
+              domain.name.toLowerCase().replace(/\.$/, ''),
+            ],
+            'route53:ChangeResourceRecordSetsRecordTypes': ['A', 'AAAA'],
+          },
+        },
+      }),
+      statement({
+        sid: 'StageDnsRead',
+        actions: ['route53:GetHostedZone', 'route53:ListResourceRecordSets', 'route53:GetChange'],
+        resources: [zone, `arn:${P}:route53:::change/*`],
+      }),
+    );
+  }
+  return out;
+}
+
+/**
+ * The permissions boundary for one stage: the ceiling for every role in it,
+ * the execution role included. It allows the stage's own resources and the
+ * calls that need `*` (LIST_AND_CREATE, service keys through their service),
+ * and denies the ways out: a role without this boundary, a managed policy
+ * that is not the Lambda logging one or named for this stage, changes to the
+ * guardrails or the deploy roles, long-lived credentials, and reading a
+ * distribution's configuration (it holds the origin secret) by any role but
+ * the execution role.
+ */
+export function boundaryStatements(scope: StageScope): iam.PolicyStatement[] {
+  const P = Aws.PARTITION;
+  const A = Aws.ACCOUNT_ID;
+  const boundaryArn = `arn:${P}:iam::${A}:policy/${permissionsBoundaryName(scope.env)}`;
+  return [
+    statement({
+      sid: 'StageResources',
+      actions: ['*'],
+      resources: [
+        ...scope.named,
+        scope.roles,
+        scope.managedPolicies,
+        ...scope.cloudFrontFunctions,
+        ...scope.cloudFrontParts,
+        ...scope.healthChecks,
+        ...scope.secrets,
+        ...(scope.pinned ? [scope.distribution, ...scope.apis, scope.apiTags] : apiPartsOf(scope)),
+      ],
+    }),
+    ...(scope.pinned
+      ? []
+      : [
+          // Bootstrap only: the distribution and the API before their ids
+          // are pinned.
+          statement({
+            sid: 'TaggedForStage',
+            actions: ['cloudfront:*', 'apigateway:*'],
+            resources: ['*'],
+            conditions: scope.tagged,
+          }),
+          statement({
+            sid: 'CreateTaggedForStage',
+            actions: ['cloudfront:CreateDistribution', 'cloudfront:TagResource', 'apigateway:POST'],
+            resources: ['*'],
+            conditions: scope.taggedRequest,
+          }),
+        ]),
+    statement({ sid: 'ListAndCreate', actions: LIST_AND_CREATE, resources: ['*'] }),
+    ...(scope.pinned ? [readCloudFrontParts(scope)] : []),
+    // The site deploy helper and Lambda read build output from the CDK
+    // bootstrap bucket.
+    statement({
+      sid: 'ReadStagedCode',
+      actions: ['s3:GetObject*', 's3:GetBucket*', 's3:List*'],
+      resources: [scope.assets, `${scope.assets}/*`],
+    }),
+    // The DynamoDB key (the table) and the SSM key (the X keys), only
+    // through those services.
+    statement({
+      sid: 'ServiceKeys',
+      actions: ['kms:DescribeKey', 'kms:CreateGrant', 'kms:Decrypt', 'kms:Encrypt'],
+      resources: ['*'],
+      conditions: {
+        StringEquals: {
+          'kms:ViaService': [
+            `dynamodb.${scope.region}.amazonaws.com`,
+            `ssm.${scope.region}.amazonaws.com`,
+          ],
+        },
+      },
+    }),
+    ...dnsStatements(scope),
+
+    // Denies -------------------------------------------------------------
+    statement({
+      sid: 'NewRolesKeepThisBoundary',
+      effect: iam.Effect.DENY,
+      actions: ['iam:CreateRole', 'iam:PutRolePermissionsBoundary'],
+      resources: ['*'],
+      conditions: { StringNotEquals: { 'iam:PermissionsBoundary': boundaryArn } },
+    }),
+    statement({
+      sid: 'NoBoundaryRemoval',
+      effect: iam.Effect.DENY,
+      actions: ['iam:DeleteRolePermissionsBoundary'],
+      resources: ['*'],
+    }),
+    // No AdministratorAccess or any other broad managed policy: only the
+    // Lambda logging policy CDK uses, or a policy named for this stage.
+    statement({
+      sid: 'OnlyStagePoliciesAttached',
+      effect: iam.Effect.DENY,
+      actions: ['iam:AttachRolePolicy'],
+      resources: ['*'],
+      conditions: {
+        ArnNotLike: { 'iam:PolicyARN': [LAMBDA_BASIC_EXECUTION, scope.managedPolicies] },
+      },
+    }),
+    statement({
+      sid: 'NoGuardrailChanges',
+      effect: iam.Effect.DENY,
+      actions: [
+        'iam:CreatePolicyVersion',
+        'iam:DeletePolicy',
+        'iam:DeletePolicyVersion',
+        'iam:SetDefaultPolicyVersion',
+        'iam:TagPolicy',
+        'iam:UntagPolicy',
+      ],
+      resources: [`arn:${P}:iam::${A}:policy/longtweet-*`],
+    }),
+    statement({
+      sid: 'NoDeployAccessChanges',
+      effect: iam.Effect.DENY,
+      actions: ['iam:*'],
+      resources: [
+        `arn:${P}:iam::${A}:role/longtweet-*`,
+        `arn:${P}:iam::${A}:oidc-provider/${GITHUB_OIDC_HOST}`,
+      ],
+    }),
+    statement({
+      sid: 'NoLongLivedCredentials',
+      effect: iam.Effect.DENY,
+      actions: [
+        'iam:CreateUser',
+        'iam:CreateAccessKey',
+        'iam:CreateLoginProfile',
+        'iam:UpdateLoginProfile',
+        'iam:AttachUserPolicy',
+        'iam:PutUserPolicy',
+      ],
+      resources: ['*'],
+    }),
+    // A distribution's configuration includes the origin custom header,
+    // which is the origin secret. Only the execution role, which deploys
+    // the distribution, may read it.
+    statement({
+      sid: 'OriginSecretOnlyForDeploys',
+      effect: iam.Effect.DENY,
+      actions: [
+        'cloudfront:GetDistribution',
+        'cloudfront:GetDistributionConfig',
+        'cloudfront:ListDistributions*',
+      ],
+      resources: ['*'],
+      conditions: { ArnNotEquals: { 'aws:PrincipalArn': scope.execRoleArn } },
     }),
   ];
 }
@@ -737,18 +1021,19 @@ export function deployAccessSynthesizer(stage: string): DefaultStackSynthesizer 
 }
 
 /**
- * Puts the permissions boundary on every IAM role in a stage stack deployed
- * through GitHub Actions. The execution role cannot create a role without it.
+ * Puts the stage's permissions boundary on every IAM role in a stage stack
+ * deployed through GitHub Actions (the execution role cannot create a role
+ * without it), and the stage tag on every resource.
  */
 export function applyDeployGuardrails(stack: Stack, stage: string): void {
   if (!(DEPLOY_ACCESS_STAGES as readonly string[]).includes(stage)) return;
-  // The execution policy scopes distributions and APIs by this tag.
+  // The execution policy and the boundary scope tagged resources by this.
   Tags.of(stack).add(STAGE_TAG_KEY, stage);
   iam.PermissionsBoundary.of(stack).apply(
     iam.ManagedPolicy.fromManagedPolicyName(
       stack,
       'PermissionsBoundary',
-      PERMISSIONS_BOUNDARY_NAME,
+      permissionsBoundaryName(stage),
     ),
   );
 }
