@@ -46,3 +46,33 @@ export function parseRecoveryFile(text) {
   }
   return data;
 }
+
+/**
+ * A counter's total from a k6 end-of-test summary, in either format:
+ * the legacy one (`metrics.<name>.values.count`) or the machine-readable one
+ * (`results.metrics[]` with `name` and `values.count`, k6 v2 with
+ * --new-machine-readable-summary or K6_NEW_MACHINE_READABLE_SUMMARY).
+ * Returns 0 when the counter is missing.
+ */
+export function counterTotal(summary, name) {
+  const legacy = summary?.metrics?.[name]?.values?.count;
+  if (typeof legacy === 'number') return legacy;
+  const list = summary?.results?.metrics;
+  if (Array.isArray(list)) {
+    const found = list.find((m) => m && m.name === name);
+    const count = found?.values?.count;
+    if (typeof count === 'number') return count;
+  }
+  return 0;
+}
+
+/**
+ * The completion marker cleanup.js writes, or null when the summary does not
+ * prove that every recorded account is gone.
+ */
+export function cleanupMarker(summary, accountsFile, expected) {
+  const complete = counterTotal(summary, 'cleanup_complete') === 1;
+  const gone = counterTotal(summary, 'accounts_confirmed_gone');
+  if (!complete || gone !== expected || expected < 1) return null;
+  return JSON.stringify({ file: accountsFile, confirmed: gone });
+}

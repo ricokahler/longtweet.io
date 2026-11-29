@@ -4,6 +4,8 @@ import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   accountsForWrite,
+  cleanupMarker,
+  counterTotal,
   HANDLE_PATTERN,
   MAX_ACCOUNTS,
   newAccount,
@@ -136,6 +138,38 @@ describe('load/run.mjs', () => {
     expect(cleanupConfirmed(file, 0)).toBe(false);
     writeFileSync(markerPath(file), JSON.stringify({ file: path.resolve(file), confirmed: 0 }));
     expect(cleanupConfirmed(file, 0)).toBe(false);
+  });
+
+  it('reads the cleanup counters from both k6 summary formats', () => {
+    // Shapes captured from k6 v2.4.0, without and with --new-machine-readable-summary.
+    const legacy = {
+      metrics: {
+        accounts_confirmed_gone: { type: 'counter', contains: 'default', values: { count: 2 } },
+        cleanup_complete: { type: 'counter', contains: 'default', values: { count: 1 } },
+      },
+    };
+    const machineReadable = {
+      results: {
+        metrics: [
+          { name: 'iterations', type: 'counter', contains: 'default', values: { count: 1 } },
+          { name: 'cleanup_complete', type: 'counter', contains: 'default', values: { count: 1 } },
+          {
+            name: 'accounts_confirmed_gone',
+            type: 'counter',
+            contains: 'default',
+            values: { count: 2 },
+          },
+        ],
+      },
+    };
+    for (const summary of [legacy, machineReadable]) {
+      expect(counterTotal(summary, 'accounts_confirmed_gone')).toBe(2);
+      expect(cleanupMarker(summary, '/r.json', 2)).toBe('{"file":"/r.json","confirmed":2}');
+      // One account not confirmed, or more expected than confirmed: no marker.
+      expect(cleanupMarker(summary, '/r.json', 3)).toBeNull();
+    }
+    expect(counterTotal({}, 'cleanup_complete')).toBe(0);
+    expect(cleanupMarker({ metrics: {} }, '/r.json', 1)).toBeNull();
   });
 
   it('keeps recovery files out of git', () => {

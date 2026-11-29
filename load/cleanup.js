@@ -14,6 +14,7 @@
 // unexpected error aborts the run with a non-zero exit and no marker.
 import exec from 'k6/execution';
 import { Counter } from 'k6/metrics';
+import { cleanupMarker } from './lib/accounts.js';
 import { assertStage, cleanUpAccount, readAccountsFile, signIn } from './lib/api.js';
 import { parseTarget } from './lib/target.js';
 
@@ -62,12 +63,10 @@ export default function () {
   }
 }
 
+// Reads the counters in either k6 summary format (see lib/accounts.js).
 export function handleSummary(data) {
-  const complete = data.metrics.cleanup_complete?.values?.count === 1;
-  const gone = data.metrics.accounts_confirmed_gone?.values?.count ?? 0;
   const out = { stdout: '' };
-  if (complete && gone === ACCOUNTS.length && MARKER_FILE) {
-    out[MARKER_FILE] = JSON.stringify({ file: ACCOUNTS_FILE, confirmed: gone });
-  }
+  const marker = cleanupMarker(data, ACCOUNTS_FILE, ACCOUNTS.length);
+  if (marker && MARKER_FILE) out[MARKER_FILE] = marker;
   return out;
 }

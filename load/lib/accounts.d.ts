@@ -17,3 +17,9 @@ export declare const MAX_ACCOUNTS: number;
 export declare function accountsForWrite(perMinute: number, durationMinutes: number): number;
 export declare function newAccount(): LoadAccount;
 export declare function parseRecoveryFile(text: string): RecoveryFile;
+export declare function counterTotal(summary: unknown, name: string): number;
+export declare function cleanupMarker(
+  summary: unknown,
+  accountsFile: string,
+  expected: number,
+): string | null;
