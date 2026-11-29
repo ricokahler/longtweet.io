@@ -14,15 +14,18 @@ import * as logs from 'aws-cdk-lib/aws-logs';
 import * as route53 from 'aws-cdk-lib/aws-route53';
 import * as targets from 'aws-cdk-lib/aws-route53-targets';
 import * as s3 from 'aws-cdk-lib/aws-s3';
+import * as s3assets from 'aws-cdk-lib/aws-s3-assets';
 import * as s3deploy from 'aws-cdk-lib/aws-s3-deployment';
+import * as secretsmanager from 'aws-cdk-lib/aws-secretsmanager';
 import * as ssm from 'aws-cdk-lib/aws-ssm';
 import type { Construct } from 'constructs';
 import { PRODUCTION_STAGE, type StageConfig } from '../config';
-import { LEGACY_PREFIX } from '../../src/shared/routing';
 import { viewerRequestCode, viewerResponseCode } from './edge-functions';
 import {
   APP_PREFIX,
   CONTENT_PREFIX,
+  EXPORTS_PREFIX,
+  ORIGIN_SECRET_HEADER,
   POSTS_PREFIX,
   RESPONSE_SECURITY_HEADERS,
   ssmPrefix,
@@ -63,9 +66,16 @@ export class LongTweetStack extends Stack {
   /** The public URL of the site, for example https://d1234.cloudfront.net. */
   readonly siteUrl: string;
   readonly logGroup: logs.LogGroup;
+  /** The role the site deployment runs with (writes under app/ only). */
+  readonly siteDeployRole: iam.Role;
 
   constructor(scope: Construct, id: string, props: LongTweetStackProps) {
-    super(scope, id, props);
+    // Production cannot be deleted by accident: CloudFormation refuses to
+    // delete a stack with termination protection.
+    super(scope, id, {
+      ...props,
+      terminationProtection: props.terminationProtection ?? props.config.stage === PRODUCTION_STAGE,
+    });
     const { config } = props;
     this.config = config;
     const stage = config.stage;
@@ -92,6 +102,13 @@ export class LongTweetStack extends Stack {
         { id: 'expire-old-versions', noncurrentVersionExpiration: Duration.days(30) },
         { id: 'abort-incomplete-uploads', abortIncompleteMultipartUploadAfter: Duration.days(7) },
         { id: 'clean-delete-markers', expiredObjectDeleteMarker: true },
+        // "Download all" archives are only needed for a few minutes.
+        {
+          id: 'expire-exports',
+          prefix: EXPORTS_PREFIX,
+          expiration: Duration.days(1),
+          noncurrentVersionExpiration: Duration.days(1),
+        },
       ],
     });
 
@@ -116,6 +133,28 @@ export class LongTweetStack extends Stack {
     const prefix = ssmPrefix(stage);
     const knownSiteUrl = config.domain ? `https://${config.domain.name}` : undefined;
 
+    // CloudFront sends this secret to API Gateway on every request, and the
+    // Lambda rejects requests without it, so the API cannot be called around
+    // CloudFront (which is what makes CloudFront-Viewer-Address trustworthy).
+    const originSecret = new secretsmanager.Secret(this, 'OriginSecret', {
+      description: `Long Tweet ${stage}: shared secret between CloudFront and the API`,
+      generateSecretString: { passwordLength: 48, excludePunctuation: true },
+      removalPolicy: destroy ? RemovalPolicy.DESTROY : RemovalPolicy.RETAIN,
+    });
+
+    // An explicit role: no AWS managed policies, logs only to its own group.
+    const apiRole = new iam.Role(this, 'ApiRole', {
+      assumedBy: new iam.ServicePrincipal('lambda.amazonaws.com'),
+      description: `Long Tweet API (${stage})`,
+    });
+    apiRole.addToPolicy(
+      new iam.PolicyStatement({
+        sid: 'OwnLogs',
+        actions: ['logs:CreateLogStream', 'logs:PutLogEvents'],
+        resources: [this.logGroup.logGroupArn, `${this.logGroup.logGroupArn}:*`],
+      }),
+    );
+
     this.fn = new NodejsFunction(this, 'ApiFunction', {
       entry: `${REPO_ROOT}src/server/lambda.ts`,
       handler: 'handler',
@@ -124,7 +163,10 @@ export class LongTweetStack extends Stack {
       runtime: lambda.Runtime.NODEJS_24_X,
       architecture: lambda.Architecture.ARM_64,
       memorySize: 1024,
+      // Account deletion waits PUBLISH_GRACE_MS (30 s) for in-flight
+      // publishes; keep the timeout well below that.
       timeout: Duration.seconds(15),
+      role: apiRole,
       logGroup: this.logGroup,
       description: `Long Tweet API (${stage})`,
       environment: {
@@ -132,6 +174,7 @@ export class LongTweetStack extends Stack {
         TABLE_NAME: this.table.tableName,
         BUCKET_NAME: this.bucket.bucketName,
         SSM_PREFIX: prefix,
+        ORIGIN_SECRET_ARN: originSecret.secretArn,
         SITE_NAME: config.siteName,
         SIGNUPS: config.signups,
         ...(knownSiteUrl ? { SITE_URL: knownSiteUrl } : {}),
@@ -147,8 +190,8 @@ export class LongTweetStack extends Stack {
       },
     });
 
-    // Least privilege: only this table, only posts/ and content/ objects,
-    // only this stage's parameters.
+    // Least privilege: only this table, only posts/, content/ and exports/
+    // objects, only this stage's parameters and origin secret.
     this.fn.addToRolePolicy(
       new iam.PolicyStatement({
         sid: 'Table',
@@ -170,6 +213,20 @@ export class LongTweetStack extends Stack {
           this.bucket.arnForObjects(`${POSTS_PREFIX}*`),
           this.bucket.arnForObjects(`${CONTENT_PREFIX}*`),
         ],
+      }),
+    );
+    this.fn.addToRolePolicy(
+      new iam.PolicyStatement({
+        sid: 'ExportArchives',
+        actions: ['s3:PutObject', 's3:GetObject'],
+        resources: [this.bucket.arnForObjects(`${EXPORTS_PREFIX}*`)],
+      }),
+    );
+    this.fn.addToRolePolicy(
+      new iam.PolicyStatement({
+        sid: 'OriginSecret',
+        actions: ['secretsmanager:GetSecretValue'],
+        resources: [originSecret.secretArn],
       }),
     );
     this.fn.addToRolePolicy(
@@ -248,8 +305,40 @@ export class LongTweetStack extends Stack {
     const s3Origin = origins.S3BucketOrigin.withOriginAccessControl(this.bucket);
     const apiOrigin = new origins.HttpOrigin(
       `${this.api.apiId}.execute-api.${Aws.REGION}.${Aws.URL_SUFFIX}`,
-      { protocolPolicy: cloudfront.OriginProtocolPolicy.HTTPS_ONLY },
+      {
+        protocolPolicy: cloudfront.OriginProtocolPolicy.HTTPS_ONLY,
+        // A CloudFormation dynamic reference, resolved at deploy time.
+        customHeaders: { [ORIGIN_SECRET_HEADER]: originSecret.secretValue.unsafeUnwrap() },
+      },
     );
+
+    // The API is never cached (it answers Cache-Control: no-store). The cache
+    // policy exists to forward Authorization, which CloudFront only allows
+    // through a cache policy; TTLs above zero are required for that.
+    const apiCachePolicy = new cloudfront.CachePolicy(this, 'ApiCachePolicy', {
+      comment: 'Long Tweet API: forwards Authorization; responses are no-store',
+      minTtl: Duration.seconds(0),
+      defaultTtl: Duration.seconds(0),
+      maxTtl: Duration.seconds(1),
+      headerBehavior: cloudfront.CacheHeaderBehavior.allowList('Authorization'),
+      queryStringBehavior: cloudfront.CacheQueryStringBehavior.all(),
+      cookieBehavior: cloudfront.CacheCookieBehavior.none(),
+      enableAcceptEncodingGzip: true,
+      enableAcceptEncodingBrotli: true,
+    });
+    // Forwards what the API reads, including the viewer's IP as CloudFront
+    // saw it. No cookies (there are none), and not Host (API Gateway needs its own).
+    const apiOriginRequestPolicy = new cloudfront.OriginRequestPolicy(this, 'ApiOriginRequest', {
+      comment: 'Long Tweet API: body headers and CloudFront-Viewer-Address',
+      headerBehavior: cloudfront.OriginRequestHeaderBehavior.allowList(
+        'Content-Type',
+        'Accept',
+        'Accept-Language',
+        'CloudFront-Viewer-Address',
+      ),
+      queryStringBehavior: cloudfront.OriginRequestQueryStringBehavior.all(),
+      cookieBehavior: cloudfront.OriginRequestCookieBehavior.none(),
+    });
 
     const certificate = config.domain
       ? acm.Certificate.fromCertificateArn(this, 'Certificate', config.domain.certificateArn)
@@ -277,8 +366,8 @@ export class LongTweetStack extends Stack {
           origin: apiOrigin,
           viewerProtocolPolicy: cloudfront.ViewerProtocolPolicy.HTTPS_ONLY,
           allowedMethods: cloudfront.AllowedMethods.ALLOW_ALL,
-          cachePolicy: cloudfront.CachePolicy.CACHING_DISABLED,
-          originRequestPolicy: cloudfront.OriginRequestPolicy.ALL_VIEWER_EXCEPT_HOST_HEADER,
+          cachePolicy: apiCachePolicy,
+          originRequestPolicy: apiOriginRequestPolicy,
           responseHeadersPolicy: securityHeaders,
           compress: true,
         },
@@ -312,24 +401,25 @@ export class LongTweetStack extends Stack {
 
     this.siteUrl = knownSiteUrl ?? `https://${this.distribution.distributionDomainName}`;
 
-    // CloudFront may read the SPA and the post pages, never post bodies.
+    // CloudFront may read the SPA and the post pages, never post bodies or exports.
     this.bucket.addToResourcePolicy(
       new iam.PolicyStatement({
         sid: 'DenyCloudFrontContent',
         effect: iam.Effect.DENY,
         principals: [new iam.ServicePrincipal('cloudfront.amazonaws.com')],
         actions: ['s3:GetObject'],
-        resources: [this.bucket.arnForObjects(`${CONTENT_PREFIX}*`)],
+        resources: [
+          this.bucket.arnForObjects(`${CONTENT_PREFIX}*`),
+          this.bucket.arnForObjects(`${EXPORTS_PREFIX}*`),
+        ],
       }),
     );
 
     // Invalidate /{id} on delete, like the 2020 code. This policy is separate
     // from the function's default policy so the function does not depend on
     // the distribution (which depends on the API, which depends on the function).
-    const fnRole = this.fn.role;
-    if (!fnRole) throw new Error('The API function has no role');
     new iam.Policy(this, 'InvalidatePolicy', {
-      roles: [fnRole],
+      roles: [apiRole],
       statements: [
         new iam.PolicyStatement({
           sid: 'InvalidateDeletedPosts',
@@ -351,20 +441,83 @@ export class LongTweetStack extends Stack {
     });
 
     // Site deploys ----------------------------------------------------------
-    // Both deployments write only under app/, and prune only there. A site
-    // deploy can never touch posts/ or content/; the bucket policy below
-    // enforces that for the deployment role as well.
+    // The deployment Lambda gets its own explicit role, made immutable so CDK
+    // cannot widen it: read its two source zips, write and delete objects
+    // under app/ only, list only the app/ prefix, invalidate only this
+    // distribution, and write only its own logs.
+    //
+    // Hashed assets (app/assets/) are never pruned, so a browser still
+    // running the previous version keeps loading its chunks during and after
+    // a deploy. Only the unhashed files (index.html, 404.html, ...) are
+    // replaced and pruned. Old assets are small; delete them by hand if they
+    // ever matter (see the README).
+
+    const assetsZip = new s3assets.Asset(this, 'WebAssetsZip', { path: `${webAssetsDir}/assets` });
+    const shellZip = new s3assets.Asset(this, 'WebShellZip', {
+      path: webAssetsDir,
+      exclude: ['assets', 'assets/**'],
+    });
+    const deployLogs = new logs.LogGroup(this, 'SiteDeployLogs', {
+      retention: logs.RetentionDays.ONE_MONTH,
+      removalPolicy: destroy ? RemovalPolicy.DESTROY : RemovalPolicy.RETAIN,
+    });
+    const deployRole = new iam.Role(this, 'SiteDeployRole', {
+      assumedBy: new iam.ServicePrincipal('lambda.amazonaws.com'),
+      description: `Long Tweet ${stage}: uploads the web app to app/ only`,
+    });
+    deployRole.addToPolicy(
+      new iam.PolicyStatement({
+        sid: 'OwnLogs',
+        actions: ['logs:CreateLogStream', 'logs:PutLogEvents'],
+        resources: [deployLogs.logGroupArn, `${deployLogs.logGroupArn}:*`],
+      }),
+    );
+    deployRole.addToPolicy(
+      new iam.PolicyStatement({
+        sid: 'ReadSourceZips',
+        actions: ['s3:GetObject'],
+        resources: [
+          assetsZip.bucket.arnForObjects(assetsZip.s3ObjectKey),
+          shellZip.bucket.arnForObjects(shellZip.s3ObjectKey),
+        ],
+      }),
+    );
+    deployRole.addToPolicy(
+      new iam.PolicyStatement({
+        sid: 'WriteAppOnly',
+        actions: ['s3:GetObject', 's3:PutObject', 's3:DeleteObject'],
+        resources: [this.bucket.arnForObjects(`${APP_PREFIX}*`)],
+      }),
+    );
+    deployRole.addToPolicy(
+      new iam.PolicyStatement({
+        sid: 'ListAppOnly',
+        actions: ['s3:ListBucket'],
+        resources: [this.bucket.bucketArn],
+        conditions: { StringLike: { 's3:prefix': [APP_PREFIX, `${APP_PREFIX}*`] } },
+      }),
+    );
+    deployRole.addToPolicy(
+      new iam.PolicyStatement({
+        sid: 'InvalidateThisDistribution',
+        actions: ['cloudfront:CreateInvalidation', 'cloudfront:GetInvalidation'],
+        resources: [this.distribution.distributionArn],
+      }),
+    );
+    const fixedDeployRole = deployRole.withoutPolicyUpdates();
 
     const assets = new s3deploy.BucketDeployment(this, 'DeployAssets', {
-      sources: [s3deploy.Source.asset(`${webAssetsDir}/assets`)],
+      sources: [s3deploy.Source.bucket(assetsZip.bucket, assetsZip.s3ObjectKey)],
       destinationBucket: this.bucket,
       destinationKeyPrefix: `${APP_PREFIX}assets/`,
-      prune: true,
+      prune: false,
       cacheControl: [s3deploy.CacheControl.fromString('public, max-age=31536000, immutable')],
       memoryLimit: 512,
+      role: fixedDeployRole,
+      logGroup: deployLogs,
     });
     const shell = new s3deploy.BucketDeployment(this, 'DeployShell', {
-      sources: [s3deploy.Source.asset(webAssetsDir, { exclude: ['assets', 'assets/**'] })],
+      sources: [s3deploy.Source.bucket(shellZip.bucket, shellZip.s3ObjectKey)],
       destinationBucket: this.bucket,
       destinationKeyPrefix: APP_PREFIX,
       exclude: ['assets/*'],
@@ -373,25 +526,23 @@ export class LongTweetStack extends Stack {
       distribution: this.distribution,
       distributionPaths: ['/*'],
       memoryLimit: 512,
+      role: fixedDeployRole,
+      logGroup: deployLogs,
     });
     shell.node.addDependency(assets);
+    this.siteDeployRole = deployRole;
 
-    const deployRoles = [...new Set([assets.handlerRole, shell.handlerRole])];
-    deployRoles.forEach((role, index) => {
-      this.bucket.addToResourcePolicy(
-        new iam.PolicyStatement({
-          sid: `DenySiteDeployOnPosts${index}`,
-          effect: iam.Effect.DENY,
-          principals: [new iam.ArnPrincipal(role.roleArn)],
-          actions: ['s3:PutObject', 's3:DeleteObject', 's3:DeleteObjectVersion'],
-          resources: [
-            this.bucket.arnForObjects(`${POSTS_PREFIX}*`),
-            this.bucket.arnForObjects(`${CONTENT_PREFIX}*`),
-            this.bucket.arnForObjects(`${LEGACY_PREFIX}*`),
-          ],
-        }),
-      );
-    });
+    // Belt and braces: the bucket itself also refuses the deployment role
+    // anything outside app/.
+    this.bucket.addToResourcePolicy(
+      new iam.PolicyStatement({
+        sid: 'DenySiteDeployOutsideApp',
+        effect: iam.Effect.DENY,
+        principals: [new iam.ArnPrincipal(deployRole.roleArn)],
+        actions: ['s3:PutObject', 's3:DeleteObject', 's3:DeleteObjectVersion'],
+        notResources: [this.bucket.arnForObjects(`${APP_PREFIX}*`)],
+      }),
+    );
 
     // Optional DNS ----------------------------------------------------------
 

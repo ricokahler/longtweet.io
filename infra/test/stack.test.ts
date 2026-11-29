@@ -6,6 +6,7 @@ import { Match, Template } from 'aws-cdk-lib/assertions';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { DEPLOY_REGION, stackName, stageConfig, type StageConfig } from '../config';
 import { LongTweetStack } from '../lib/longtweet-stack';
+import { isAllowed, resolve, type PolicyStatement } from './iam-eval';
 
 // CDK assertion tests: synthesize the stack and check the CloudFormation
 // template for the properties the design depends on.
@@ -105,6 +106,16 @@ describe('site bucket', () => {
     expect(bucket.Properties.LoggingConfiguration).toBeUndefined();
   });
 
+  it('deletes export archives after one day', () => {
+    template.hasResourceProperties('AWS::S3::Bucket', {
+      LifecycleConfiguration: {
+        Rules: Match.arrayWith([
+          Match.objectLike({ Prefix: 'exports/', ExpirationInDays: 1, Status: 'Enabled' }),
+        ]),
+      },
+    });
+  });
+
   it('expires old versions after 30 days', () => {
     template.hasResourceProperties('AWS::S3::Bucket', {
       LifecycleConfiguration: {
@@ -145,35 +156,31 @@ describe('bucket policy', () => {
     expect(json(deny?.Resource)).toContain('/content/*');
   });
 
-  it('denies the site deployment any write to posts/, content/ or legacy/', () => {
-    const denies = statements().filter((s) => s.Sid?.startsWith('DenySiteDeployOnPosts'));
-    expect(denies.length).toBeGreaterThanOrEqual(1);
-    for (const deny of denies) {
-      expect(deny.Effect).toBe('Deny');
-      expect(deny.Action).toEqual(
-        expect.arrayContaining(['s3:PutObject', 's3:DeleteObject', 's3:DeleteObjectVersion']),
-      );
-      const resources = json(deny.Resource);
-      for (const prefix of ['/posts/*', '/content/*', '/legacy/*'])
-        expect(resources).toContain(prefix);
-      expect(json(deny.Principal)).toContain('CustomCDKBucketDeployment');
-    }
+  it('refuses the site deployment role anything outside app/', () => {
+    const deny = statements().find((s) => s.Sid === 'DenySiteDeployOutsideApp');
+    expect(deny).toMatchObject({ Effect: 'Deny' });
+    expect(deny?.Action).toEqual(
+      expect.arrayContaining(['s3:PutObject', 's3:DeleteObject', 's3:DeleteObjectVersion']),
+    );
+    expect(json((deny as { NotResource?: unknown } | undefined)?.NotResource)).toContain('/app/*');
+    expect(json(deny?.Principal)).toContain(
+      stack.getLogicalId(stack.siteDeployRole.node.defaultChild as never),
+    );
   });
 });
 
 describe('site deployment', () => {
-  it('only writes, and only prunes, under app/', () => {
-    const deployments = resourcesOfType(template, 'Custom::CDKBucketDeployment');
-    const prefixes = Object.values(deployments).map((d) => d.Properties.DestinationBucketKeyPrefix);
-    expect(prefixes.sort()).toEqual(['app/', 'app/assets/']);
-    for (const deployment of Object.values(deployments)) {
-      expect(String(deployment.Properties.DestinationBucketKeyPrefix)).toMatch(/^app\//);
-      expect(deployment.Properties.Prune).toBe(true);
-    }
-    const shell = Object.values(deployments).find(
-      (d) => d.Properties.DestinationBucketKeyPrefix === 'app/',
-    );
-    expect(shell?.Properties.Exclude).toEqual(['assets/*']);
+  it('only writes under app/; keeps old hashed assets, replaces and prunes only unhashed files', () => {
+    const deployments = Object.values(resourcesOfType(template, 'Custom::CDKBucketDeployment'));
+    const byPrefix = (prefix: string) =>
+      deployments.find((d) => d.Properties.DestinationBucketKeyPrefix === prefix);
+    expect(deployments.map((d) => d.Properties.DestinationBucketKeyPrefix).sort()).toEqual([
+      'app/',
+      'app/assets/',
+    ]);
+    expect(byPrefix('app/assets/')?.Properties.Prune).toBe(false);
+    expect(byPrefix('app/')?.Properties.Prune).toBe(true);
+    expect(byPrefix('app/')?.Properties.Exclude).toEqual(['assets/*']);
   });
 
   it('marks hashed assets immutable and the app shell revalidating', () => {
@@ -182,6 +189,107 @@ describe('site deployment', () => {
       deployments.find((d) => d.Properties.DestinationBucketKeyPrefix === prefix);
     expect(json(byPrefix('app/assets/')?.Properties.SystemMetadata)).toContain('immutable');
     expect(json(byPrefix('app/')?.Properties.SystemMetadata)).toContain('must-revalidate');
+  });
+});
+
+describe('effective IAM grants', () => {
+  const bucketArn = () => `{${stack.getLogicalId(stack.bucket.node.defaultChild as never)}.Arn}`;
+  const object = (key: string) => `${bucketArn()}/${key}`;
+  const distributionArn = () =>
+    resolve(stack.resolve(stack.distribution.distributionArn) as unknown);
+
+  /** Identity policies attached to a role, plus bucket policy statements naming it. */
+  function grantsFor(roleLogicalId: string): PolicyStatement[] {
+    const identity = Object.values(resourcesOfType(template, 'AWS::IAM::Policy'))
+      .filter((p) => json(p.Properties.Roles).includes(`"${roleLogicalId}"`))
+      .flatMap((p) => (p.Properties.PolicyDocument as { Statement: PolicyStatement[] }).Statement);
+    const [, bucketPolicy] = only(resourcesOfType(template, 'AWS::S3::BucketPolicy'));
+    const resourceBased = (
+      bucketPolicy.Properties.PolicyDocument as { Statement: PolicyStatement[] }
+    ).Statement.filter((s) => json(s.Principal).includes(`"${roleLogicalId}"`));
+    return [...identity, ...resourceBased];
+  }
+
+  function role(roleLogicalId: string) {
+    return resourcesOfType(template, 'AWS::IAM::Role')[roleLogicalId];
+  }
+
+  it('the site deployment can write, delete and list only under app/, and invalidate only this distribution', () => {
+    const id = stack.getLogicalId(stack.siteDeployRole.node.defaultChild as never);
+    const grants = grantsFor(id);
+    const can = (action: string, resource: string, context?: Record<string, string>) =>
+      isAllowed(grants, { action, resource, context });
+
+    for (const key of ['app/index.html', 'app/404.html', 'app/assets/index-abc.js']) {
+      expect(can('s3:PutObject', object(key)), key).toBe(true);
+      expect(can('s3:DeleteObject', object(key)), key).toBe(true);
+    }
+    for (const key of [
+      'posts/3hiz8afxa',
+      'content/3hiz8afxa.json',
+      'legacy/load-test-result.png',
+      'exports/abc.zip',
+      'index.html',
+      'appx/index.html',
+    ]) {
+      expect(can('s3:PutObject', object(key)), key).toBe(false);
+      expect(can('s3:DeleteObject', object(key)), key).toBe(false);
+      expect(can('s3:DeleteObjectVersion', object(key)), key).toBe(false);
+    }
+    expect(can('s3:PutObject', 'arn:aws:s3:::some-other-bucket/app/index.html')).toBe(false);
+    expect(can('s3:ListBucket', bucketArn(), { 's3:prefix': 'app/assets/' })).toBe(true);
+    expect(can('s3:ListBucket', bucketArn(), { 's3:prefix': 'posts/' })).toBe(false);
+    expect(can('s3:ListBucket', bucketArn(), { 's3:prefix': '' })).toBe(false);
+    expect(can('s3:ListBucket', bucketArn())).toBe(false);
+    expect(can('cloudfront:CreateInvalidation', distributionArn())).toBe(true);
+    expect(
+      can('cloudfront:CreateInvalidation', 'arn:aws:cloudfront::123456789012:distribution/OTHER'),
+    ).toBe(false);
+    expect(can('s3:PutBucketPolicy', bucketArn())).toBe(false);
+    expect(can('logs:CreateLogGroup', '*')).toBe(false);
+    // An explicit role with no AWS managed policies.
+    expect(role(id)?.Properties.ManagedPolicyArns).toBeUndefined();
+  });
+
+  it('the API can touch only posts/, content/ and exports/, its own logs and its own secret', () => {
+    const id = stack.getLogicalId(stack.fn.role?.node.defaultChild as never);
+    const grants = grantsFor(id);
+    const can = (action: string, resource: string) => isAllowed(grants, { action, resource });
+    for (const key of ['posts/abc123xyz', 'content/abc123xyz.json']) {
+      for (const action of ['s3:GetObject', 's3:PutObject', 's3:DeleteObject']) {
+        expect(can(action, object(key)), `${action} ${key}`).toBe(true);
+      }
+    }
+    expect(can('s3:PutObject', object('exports/a.zip'))).toBe(true);
+    expect(can('s3:GetObject', object('exports/a.zip'))).toBe(true);
+    expect(can('s3:DeleteObject', object('exports/a.zip'))).toBe(false);
+    for (const key of ['app/index.html', 'legacy/x.png', 'other']) {
+      expect(can('s3:PutObject', object(key)), key).toBe(false);
+    }
+    expect(can('s3:ListBucket', bucketArn())).toBe(false);
+    const logGroupArn = resolve(stack.resolve(stack.logGroup.logGroupArn) as unknown);
+    expect(can('logs:PutLogEvents', `${logGroupArn}:log-stream:x`)).toBe(true);
+    expect(can('logs:PutLogEvents', 'arn:aws:logs:us-east-1:123456789012:log-group:other:*')).toBe(
+      false,
+    );
+    expect(can('logs:CreateLogGroup', '*')).toBe(false);
+    const secretId = Object.keys(resourcesOfType(template, 'AWS::SecretsManager::Secret'))[0] ?? '';
+    expect(can('secretsmanager:GetSecretValue', `{${secretId}}`)).toBe(true);
+    expect(
+      can(
+        'secretsmanager:GetSecretValue',
+        'arn:aws:secretsmanager:us-east-1:123456789012:secret:other',
+      ),
+    ).toBe(false);
+    expect(role(id)?.Properties.ManagedPolicyArns).toBeUndefined();
+  });
+
+  it('attaches no AWS managed policies to any role this stack defines for its own code', () => {
+    const roles = resourcesOfType(template, 'AWS::IAM::Role');
+    const apiId = stack.getLogicalId(stack.fn.role?.node.defaultChild as never);
+    const deployId = stack.getLogicalId(stack.siteDeployRole.node.defaultChild as never);
+    expect(roles[apiId]?.Properties.ManagedPolicyArns).toBeUndefined();
+    expect(roles[deployId]?.Properties.ManagedPolicyArns).toBeUndefined();
   });
 });
 
@@ -248,6 +356,11 @@ describe('API Lambda', () => {
         's3:DeleteObject',
         's3:GetObject',
         's3:PutObject',
+        'logs:CreateLogStream',
+        'logs:PutLogEvents',
+        's3:GetObject',
+        's3:PutObject',
+        'secretsmanager:GetSecretValue',
         'ssm:GetParameters',
       ].sort(),
     );
@@ -261,7 +374,7 @@ describe('API Lambda', () => {
     expect(json(byAction('dynamodb:Query')?.Resource)).toContain(
       stack.getLogicalId(stack.table.node.defaultChild as never),
     );
-    const s3Resources = json(byAction('s3:PutObject')?.Resource);
+    const s3Resources = json(statements.find((s) => s.Sid === 'PostObjects')?.Resource);
     expect(s3Resources).toContain('/posts/*');
     expect(s3Resources).toContain('/content/*');
     expect(s3Resources).not.toContain('/app/');
@@ -345,13 +458,54 @@ describe('CloudFront', () => {
       'POST',
       'DELETE',
     ]);
-    expect(api.CachePolicyId).toBe('4135ea2d-6df8-44a3-9df3-4b5a84be39ad'); // CachingDisabled
-    expect(api.OriginRequestPolicyId).toBe('b689b0a8-53d0-40ab-baf2-68738e2966ac'); // AllViewerExceptHostHeader
     expect(api.ViewerProtocolPolicy).toBe('https-only');
     const origins = distribution().Origins as Array<Record<string, unknown>>;
     const apiOrigin = origins.find((o) => o.Id === api.TargetOriginId);
     expect(json(apiOrigin?.DomainName)).toContain('execute-api');
     expect(apiOrigin?.CustomOriginConfig).toMatchObject({ OriginProtocolPolicy: 'https-only' });
+
+    // Authorization is forwarded through a cache policy that never caches
+    // (the API answers no-store); the viewer's address through the origin request policy.
+    const [cacheId, cachePolicy] = only(resourcesOfType(template, 'AWS::CloudFront::CachePolicy'));
+    expect(api.CachePolicyId).toEqual({ Ref: cacheId });
+    expect(cachePolicy.Properties.CachePolicyConfig).toMatchObject({
+      MinTTL: 0,
+      DefaultTTL: 0,
+      MaxTTL: 1,
+      ParametersInCacheKeyAndForwardedToOrigin: {
+        HeadersConfig: { HeaderBehavior: 'whitelist', Headers: ['Authorization'] },
+        CookiesConfig: { CookieBehavior: 'none' },
+      },
+    });
+    const [requestId, requestPolicy] = only(
+      resourcesOfType(template, 'AWS::CloudFront::OriginRequestPolicy'),
+    );
+    expect(api.OriginRequestPolicyId).toEqual({ Ref: requestId });
+    const headers = requestPolicy.Properties.OriginRequestPolicyConfig as {
+      HeadersConfig: { HeaderBehavior: string; Headers: string[] };
+      CookiesConfig: { CookieBehavior: string };
+    };
+    expect(headers.HeadersConfig.HeaderBehavior).toBe('whitelist');
+    expect(headers.HeadersConfig.Headers).toContain('CloudFront-Viewer-Address');
+    expect(headers.HeadersConfig.Headers.map((h) => h.toLowerCase())).not.toContain('host');
+    expect(headers.CookiesConfig.CookieBehavior).toBe('none');
+  });
+
+  it('proves CloudFront to the API with a secret header from Secrets Manager', () => {
+    const behaviors = distribution().CacheBehaviors as Array<Record<string, unknown>>;
+    const origins = distribution().Origins as Array<Record<string, unknown>>;
+    const apiOrigin = origins.find((o) => o.Id === behaviors[0]?.TargetOriginId);
+    const header = (
+      apiOrigin?.OriginCustomHeaders as Array<{ HeaderName: string; HeaderValue: unknown }>
+    ).find((h) => h.HeaderName === 'x-origin-verify');
+    // A CloudFormation dynamic reference: the value never appears in the template.
+    expect(json(header?.HeaderValue)).toContain('{{resolve:secretsmanager:');
+    const [secretId, secret] = only(resourcesOfType(template, 'AWS::SecretsManager::Secret'));
+    expect(json(header?.HeaderValue)).toContain(secretId);
+    expect(secret.Properties.GenerateSecretString).toMatchObject({ PasswordLength: 48 });
+    template.hasResourceProperties('AWS::Lambda::Function', {
+      Environment: { Variables: Match.objectLike({ ORIGIN_SECRET_ARN: { Ref: secretId } }) },
+    });
   });
 
   it('turns S3 403s (missing keys) into the 404 page with status 404', () => {
@@ -425,6 +579,11 @@ describe('stages', () => {
     const config = production.template.findResources('AWS::CloudFront::Distribution');
     expect(json(config)).toContain('PriceClass_All');
     production.template.hasResource('AWS::DynamoDB::Table', { DeletionPolicy: 'Retain' });
+  });
+
+  it('protects only production with termination protection', () => {
+    expect(synth(stageConfig('production')).stack.terminationProtection).toBe(true);
+    expect(stack.terminationProtection).toBe(false);
   });
 
   it('lets a throwaway stage opt into destroy, but never production', () => {

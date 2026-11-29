@@ -1,5 +1,5 @@
 import { App } from 'aws-cdk-lib';
-import { DEPLOY_REGION, stackName, stageConfig } from '../config';
+import { DEPLOY_REGION, PRODUCTION_STAGE, stackName, stageConfig } from '../config';
 import { LongTweetStack } from '../lib/longtweet-stack';
 
 // One stack per stage, all from the same code. Pick the stage with
@@ -11,6 +11,18 @@ const app = new App();
 const stage = String(app.node.tryGetContext('stage') ?? process.env.STAGE ?? 'dev');
 const destroyOnRemoval = String(app.node.tryGetContext('destroyOnRemoval') ?? '') === 'true';
 const config = stageConfig(stage, { destroyOnRemoval });
+
+// Production changes go only through the manual promote workflow and its
+// role (added in the ops PR), which sets this marker. Without it the app
+// refuses to render production at all, so a stray `cdk deploy -c
+// stage=production` cannot reach it. The stack also has termination
+// protection.
+if (stage === PRODUCTION_STAGE && process.env.LONGTWEET_ALLOW_PRODUCTION_DEPLOY !== 'yes') {
+  throw new Error(
+    'Refusing to synthesize LongTweet-production: production is changed only by the promote workflow ' +
+      '(LONGTWEET_ALLOW_PRODUCTION_DEPLOY=yes).',
+  );
+}
 
 new LongTweetStack(app, stackName(stage), {
   config,
