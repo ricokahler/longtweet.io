@@ -928,14 +928,27 @@ export function sweepAlarmSpecs(
     {
       id: 'deletion-sweep-no-report',
       title: 'Deletion sweep: no sweep report for an hour',
-      // Present only when a sweep reported, so missing data is the signal.
-      metric: oldestOpen.with({ statistic: cloudwatch.Stats.SAMPLE_COUNT, period: SWEEP_PERIOD }),
+      metric: new cloudwatch.MathExpression({
+        // reports: sweep reports in each fifteen-minute period. A period with
+        // none has no datapoint; FILL makes it an explicit 0, so an older
+        // successful report can never stand in for the empty periods.
+        expression: 'FILL(reports, 0)',
+        usingMetrics: {
+          reports: oldestOpen.with({
+            statistic: cloudwatch.Stats.SAMPLE_COUNT,
+            period: SWEEP_PERIOD,
+          }),
+        },
+        period: SWEEP_PERIOD,
+        label: 'Sweep reports',
+      }),
       threshold: 1,
       comparisonOperator: cloudwatch.ComparisonOperator.LESS_THAN_THRESHOLD,
       // Four fifteen-minute periods in a row, so a run that lands late in
       // its period, or a period still in progress, does not fire it.
       evaluationPeriods: 4,
       datapointsToAlarm: 4,
+      // And if the expression returns nothing at all (no report ever).
       treatMissingData: cloudwatch.TreatMissingData.BREACHING,
       reason:
         'The heartbeat. Every sweep that runs reports, every 15 minutes. No report for an hour means the schedule is off, the function fails before it logs, or the table is unreachable, and deletions are not being finished; missing data counts as failing. It fires once right after a stage is first created, until the first sweep reports.',

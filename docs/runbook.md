@@ -347,6 +347,26 @@ A sweep reported a deletion open for over an hour. A healthy one closes within a
 2. Look for a very large account (many posts take several sweeps; that is fine as long as `finished` keeps moving) or a job the sweep keeps deferring.
 3. `failed` above 0: follow deletion-sweep-failures.
 4. If a deploy caused it, roll back; the open jobs are kept in the table and the next sweep picks them up.
+5. Before closing the incident, check the table itself. An OK from this alarm only means the latest sweep report saw no job open over an hour. A sweep looks at up to 100 jobs at a time, so that report may have come from a different set of jobs while the original deletion is still open. Count the open deletion jobs (each is one item in the `deletions` partition, removed when the deletion finishes):
+
+   ```sh
+   aws dynamodb query --table-name "$TABLE" --consistent-read \
+     --key-condition-expression "pk = :pk" \
+     --expression-attribute-values '{":pk":{"S":"deletions"}}' \
+     --select COUNT --query Count
+   ```
+
+   `0` means no deletion is open, and the incident is closed. Anything else: list when each open job started, oldest first (only the start times are printed, never the account):
+
+   ```sh
+   aws dynamodb query --table-name "$TABLE" --consistent-read \
+     --key-condition-expression "pk = :pk" \
+     --expression-attribute-values '{":pk":{"S":"deletions"}}' \
+     --projection-expression "#v" --expression-attribute-names '{"#v":"v"}' \
+     --output json | jq -r '.Items[].v.S | fromjson | .startedAt' | sort
+   ```
+
+   The incident is closed when no start time is more than an hour old.
 
 ### deletion-sweep-no-report
 

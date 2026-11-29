@@ -510,10 +510,17 @@ describe('Monitoring', () => {
       TreatMissingData: 'ignore',
     });
     // The heartbeat: no sweep report in four fifteen-minute periods fires it.
+    // Empty periods are filled with an explicit 0, not left missing.
     const noReport = alarmByName(template, 'LongTweet-test-deletion-sweep-no-report');
+    const expression = noReport.Metrics.find((m) => m.Expression);
+    expect(expression?.Expression).toBe('FILL(reports, 0)');
     expect(
       metricStats(noReport).map((m) => `${m.Metric.MetricName}:${m.Stat}:${m.Period}`),
     ).toEqual(['SweepOldestOpenSeconds:SampleCount:900']);
+    expect(noReport.Metrics.find((m) => m.MetricStat)).toMatchObject({
+      Id: 'reports',
+      ReturnData: false,
+    });
     expect(noReport).toMatchObject({
       Threshold: 1,
       ComparisonOperator: 'LessThanThreshold',
