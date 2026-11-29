@@ -8,8 +8,15 @@ import { escapeHtml } from './text';
 // any tag in the source is shown as text, and every link and image URL goes
 // through validateLink. We keep markdown-it's default validation (which
 // rejects javascript:, vbscript: and file: URLs) and also reject every data:
-// URL. Links get rel="noopener nofollow ugc". Images are shown as links so a
-// post page never makes a request to another site.
+// URL. Links get rel="noopener nofollow ugc". Images from this site (paths
+// starting with "/") are shown inline; images from other sites are shown as
+// links labelled with their alt text, so a post page never makes a request
+// to another site (the page CSP only allows same-site images).
+
+/** True for a same-site path such as /load-test-result.png (not //host/...). */
+export function isSameSitePath(src: string): boolean {
+  return src.startsWith('/') && !src.startsWith('//') && !src.startsWith('/\\');
+}
 
 export const LINK_REL = 'noopener nofollow ugc';
 
@@ -36,6 +43,9 @@ md.renderer.rules.image = (tokens, idx) => {
   const alt = token.children?.map((child) => child.content).join('') || token.content || src;
   const label = escapeHtml(alt);
   if (!src) return label;
+  if (isSameSitePath(src)) {
+    return `<img src="${escapeHtml(src)}" alt="${label}" loading="lazy" decoding="async">`;
+  }
   return `<a class="img" href="${escapeHtml(src)}" rel="${LINK_REL}">${label}</a>`;
 };
 

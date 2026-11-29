@@ -18,6 +18,7 @@ import * as s3deploy from 'aws-cdk-lib/aws-s3-deployment';
 import * as ssm from 'aws-cdk-lib/aws-ssm';
 import type { Construct } from 'constructs';
 import { PRODUCTION_STAGE, type StageConfig } from '../config';
+import { LEGACY_PREFIX } from '../../src/shared/routing';
 import { viewerRequestCode, viewerResponseCode } from './edge-functions';
 import {
   APP_PREFIX,
@@ -379,6 +380,7 @@ export class LongTweetStack extends Stack {
           resources: [
             this.bucket.arnForObjects(`${POSTS_PREFIX}*`),
             this.bucket.arnForObjects(`${CONTENT_PREFIX}*`),
+            this.bucket.arnForObjects(`${LEGACY_PREFIX}*`),
           ],
         }),
       );

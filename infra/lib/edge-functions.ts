@@ -11,7 +11,11 @@ const ROUTING_SOURCE = fileURLToPath(new URL('../../src/shared/routing.ts', impo
 export function routingModuleJs(): string {
   const source = readFileSync(ROUTING_SOURCE, 'utf8');
   const { code } = transformSync(source, { loader: 'ts', format: 'esm', target: 'es2020' });
-  const js = code.replace(/^export\s+(?=(var|function)\s)/gm, '');
+  // esbuild either keeps `export` on the declarations or collects the names
+  // into one `export { ... };` list at the end. Drop both forms.
+  const js = code
+    .replace(/^export\s+(?=(var|function)\s)/gm, '')
+    .replace(/^export\s*\{[^}]*\};?[ \t]*$/gm, '');
   if (/^\s*(export|import)\s/m.test(js)) {
     throw new Error('routing.ts must only export `var` and `function` declarations');
   }

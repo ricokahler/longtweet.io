@@ -11,7 +11,7 @@ import { createJsonLogger } from './logger';
 import { MemoryRateLimiter } from './rate-limit';
 import { POST_CACHE_CONTROL, RESPONSE_SECURITY_HEADERS, ROBOTS_NOINDEX } from '../shared/constants';
 import { renderNotFoundPage } from '../shared/render/not-found-page';
-import { routeRequest } from '../shared/routing';
+import { LEGACY_PREFIX, routeRequest } from '../shared/routing';
 
 // Local server for development and end-to-end tests. It plays the part of
 // CloudFront + S3 + API Gateway + Lambda on one port:
@@ -62,6 +62,7 @@ const CONTENT_TYPES: Record<string, string> = {
   '.svg': 'image/svg+xml',
   '.ico': 'image/x-icon',
   '.png': 'image/png',
+  '.jpg': 'image/jpeg',
   '.txt': 'text/plain; charset=utf-8',
   '.json': 'application/json',
   '.woff2': 'font/woff2',
@@ -151,6 +152,15 @@ async function main() {
           'Content-Type': 'text/html; charset=utf-8',
           'Cache-Control': POST_CACHE_CONTROL,
           'X-Robots-Tag': ROBOTS_NOINDEX,
+        });
+      }
+
+      if (route.kind === 'file' && route.key.startsWith(LEGACY_PREFIX)) {
+        const body = await storage.blobs.get(route.key);
+        if (!body) return sendNotFound(res);
+        return send(res, 200, body, {
+          'Content-Type': CONTENT_TYPES[path.extname(route.key)] ?? 'application/octet-stream',
+          'Cache-Control': 'public, max-age=86400',
         });
       }
 

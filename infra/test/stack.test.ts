@@ -1,0 +1,459 @@
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { App } from 'aws-cdk-lib';
+import { Match, Template } from 'aws-cdk-lib/assertions';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { DEPLOY_REGION, stackName, stageConfig, type StageConfig } from '../config';
+import { LongTweetStack } from '../lib/longtweet-stack';
+
+// CDK assertion tests: synthesize the stack and check the CloudFormation
+// template for the properties the design depends on.
+
+let webAssetsDir: string;
+
+function synth(config: StageConfig, onStack?: (stack: LongTweetStack) => void) {
+  const app = new App();
+  const stack = new LongTweetStack(app, stackName(config.stage), {
+    config,
+    webAssetsDir,
+    env: { account: '123456789012', region: DEPLOY_REGION },
+    monitoring: onStack,
+  });
+  return { stack, template: Template.fromStack(stack) };
+}
+
+type Statement = {
+  Effect: string;
+  Action: string | string[];
+  Resource: unknown;
+  Principal?: unknown;
+  Condition?: unknown;
+  Sid?: string;
+};
+
+function resourcesOfType(
+  template: Template,
+  type: string,
+): Record<string, { Properties: Record<string, unknown> } & Record<string, unknown>> {
+  return template.findResources(type) as Record<
+    string,
+    { Properties: Record<string, unknown> } & Record<string, unknown>
+  >;
+}
+
+function only<T>(record: Record<string, T>): [string, T] {
+  const entries = Object.entries(record);
+  expect(entries).toHaveLength(1);
+  return entries[0] as [string, T];
+}
+
+function json(value: unknown): string {
+  return JSON.stringify(value);
+}
+
+let template: Template;
+let stack: LongTweetStack;
+let monitoringCalledWith: LongTweetStack | undefined;
+
+beforeAll(() => {
+  webAssetsDir = mkdtempSync(path.join(tmpdir(), 'longtweet-web-'));
+  mkdirSync(path.join(webAssetsDir, 'assets'));
+  writeFileSync(path.join(webAssetsDir, 'index.html'), '<!doctype html><title>t</title>');
+  writeFileSync(path.join(webAssetsDir, '404.html'), '<!doctype html><title>404</title>');
+  writeFileSync(path.join(webAssetsDir, 'assets', 'index-abc.js'), 'console.log(1)');
+  ({ stack, template } = synth(stageConfig('staging'), (s) => (monitoringCalledWith = s)));
+});
+
+afterAll(() => rmSync(webAssetsDir, { recursive: true, force: true }));
+
+describe('site bucket', () => {
+  it('is private, encrypted, versioned, TLS-only and retained', () => {
+    template.hasResource('AWS::S3::Bucket', {
+      DeletionPolicy: 'Retain',
+      UpdateReplacePolicy: 'Retain',
+      Properties: Match.objectLike({
+        PublicAccessBlockConfiguration: {
+          BlockPublicAcls: true,
+          BlockPublicPolicy: true,
+          IgnorePublicAcls: true,
+          RestrictPublicBuckets: true,
+        },
+        VersioningConfiguration: { Status: 'Enabled' },
+        BucketEncryption: {
+          ServerSideEncryptionConfiguration: [
+            { ServerSideEncryptionByDefault: { SSEAlgorithm: 'AES256' } },
+          ],
+        },
+        OwnershipControls: { Rules: [{ ObjectOwnership: 'BucketOwnerEnforced' }] },
+      }),
+    });
+    const policy = json(template.findResources('AWS::S3::BucketPolicy'));
+    expect(policy).toContain('"aws:SecureTransport":"false"');
+  });
+
+  it('has no website hosting and no access logging', () => {
+    const [, bucket] = only(resourcesOfType(template, 'AWS::S3::Bucket'));
+    expect(bucket.Properties.WebsiteConfiguration).toBeUndefined();
+    expect(bucket.Properties.LoggingConfiguration).toBeUndefined();
+  });
+
+  it('expires old versions after 30 days', () => {
+    template.hasResourceProperties('AWS::S3::Bucket', {
+      LifecycleConfiguration: {
+        Rules: Match.arrayWith([
+          Match.objectLike({
+            NoncurrentVersionExpiration: { NoncurrentDays: 30 },
+            Status: 'Enabled',
+          }),
+        ]),
+      },
+    });
+  });
+});
+
+describe('bucket policy', () => {
+  function statements(): Statement[] {
+    const [, policy] = only(resourcesOfType(template, 'AWS::S3::BucketPolicy'));
+    return (policy.Properties.PolicyDocument as { Statement: Statement[] }).Statement;
+  }
+
+  it('lets only this distribution read the bucket, through Origin Access Control', () => {
+    const read = statements().filter(
+      (s) => s.Effect === 'Allow' && json(s.Principal).includes('cloudfront.amazonaws.com'),
+    );
+    expect(read).toHaveLength(1);
+    expect(read[0]?.Action).toBe('s3:GetObject');
+    expect(json(read[0]?.Condition)).toContain('AWS:SourceArn');
+    expect(json(read[0]?.Condition)).toContain('distribution/');
+    const anyoneAllowed = statements().filter(
+      (s) => s.Effect === 'Allow' && json(s.Principal).includes('"*"'),
+    );
+    expect(anyoneAllowed).toEqual([]);
+  });
+
+  it('never lets CloudFront read post bodies under content/', () => {
+    const deny = statements().find((s) => s.Sid === 'DenyCloudFrontContent');
+    expect(deny).toMatchObject({ Effect: 'Deny', Action: 's3:GetObject' });
+    expect(json(deny?.Resource)).toContain('/content/*');
+  });
+
+  it('denies the site deployment any write to posts/, content/ or legacy/', () => {
+    const denies = statements().filter((s) => s.Sid?.startsWith('DenySiteDeployOnPosts'));
+    expect(denies.length).toBeGreaterThanOrEqual(1);
+    for (const deny of denies) {
+      expect(deny.Effect).toBe('Deny');
+      expect(deny.Action).toEqual(
+        expect.arrayContaining(['s3:PutObject', 's3:DeleteObject', 's3:DeleteObjectVersion']),
+      );
+      const resources = json(deny.Resource);
+      for (const prefix of ['/posts/*', '/content/*', '/legacy/*'])
+        expect(resources).toContain(prefix);
+      expect(json(deny.Principal)).toContain('CustomCDKBucketDeployment');
+    }
+  });
+});
+
+describe('site deployment', () => {
+  it('only writes, and only prunes, under app/', () => {
+    const deployments = resourcesOfType(template, 'Custom::CDKBucketDeployment');
+    const prefixes = Object.values(deployments).map((d) => d.Properties.DestinationBucketKeyPrefix);
+    expect(prefixes.sort()).toEqual(['app/', 'app/assets/']);
+    for (const deployment of Object.values(deployments)) {
+      expect(String(deployment.Properties.DestinationBucketKeyPrefix)).toMatch(/^app\//);
+      expect(deployment.Properties.Prune).toBe(true);
+    }
+    const shell = Object.values(deployments).find(
+      (d) => d.Properties.DestinationBucketKeyPrefix === 'app/',
+    );
+    expect(shell?.Properties.Exclude).toEqual(['assets/*']);
+  });
+
+  it('marks hashed assets immutable and the app shell revalidating', () => {
+    const deployments = Object.values(resourcesOfType(template, 'Custom::CDKBucketDeployment'));
+    const byPrefix = (prefix: string) =>
+      deployments.find((d) => d.Properties.DestinationBucketKeyPrefix === prefix);
+    expect(json(byPrefix('app/assets/')?.Properties.SystemMetadata)).toContain('immutable');
+    expect(json(byPrefix('app/')?.Properties.SystemMetadata)).toContain('must-revalidate');
+  });
+});
+
+describe('DynamoDB table', () => {
+  it('is on-demand with point-in-time recovery, TTL, deletion protection and retention', () => {
+    template.hasResource('AWS::DynamoDB::Table', {
+      DeletionPolicy: 'Retain',
+      Properties: Match.objectLike({
+        BillingMode: 'PAY_PER_REQUEST',
+        KeySchema: [
+          { AttributeName: 'pk', KeyType: 'HASH' },
+          { AttributeName: 'sk', KeyType: 'RANGE' },
+        ],
+        PointInTimeRecoverySpecification: { PointInTimeRecoveryEnabled: true },
+        TimeToLiveSpecification: { AttributeName: 'ttl', Enabled: true },
+        DeletionProtectionEnabled: true,
+      }),
+    });
+  });
+});
+
+describe('API Lambda', () => {
+  it('runs Node 24 on arm64 with JSON-friendly logs kept 30 days', () => {
+    template.hasResourceProperties('AWS::Lambda::Function', {
+      Runtime: 'nodejs24.x',
+      Architectures: ['arm64'],
+      Handler: 'index.handler',
+      LoggingConfig: Match.objectLike({ LogGroup: Match.anyValue() }),
+      Environment: {
+        Variables: Match.objectLike({
+          STAGE: 'staging',
+          SSM_PREFIX: '/longtweet/staging',
+          TABLE_NAME: Match.anyValue(),
+          BUCKET_NAME: Match.anyValue(),
+        }),
+      },
+    });
+    template.hasResourceProperties('AWS::Logs::LogGroup', { RetentionInDays: 30 });
+  });
+
+  function functionStatements(): Statement[] {
+    const roleId = stack.getLogicalId(stack.fn.role?.node.defaultChild as never);
+    const policies = Object.values(resourcesOfType(template, 'AWS::IAM::Policy')).filter((policy) =>
+      json(policy.Properties.Roles).includes(roleId),
+    );
+    return policies.flatMap(
+      (p) => (p.Properties.PolicyDocument as { Statement: Statement[] }).Statement,
+    );
+  }
+
+  it('has least-privilege IAM: this table, posts/ and content/ objects, stage parameters, one invalidation', () => {
+    const statements = functionStatements();
+    const actions = statements
+      .flatMap((s) => (Array.isArray(s.Action) ? s.Action : [s.Action]))
+      .sort();
+    expect(actions).toEqual(
+      [
+        'cloudfront:CreateInvalidation',
+        'dynamodb:DeleteItem',
+        'dynamodb:GetItem',
+        'dynamodb:PutItem',
+        'dynamodb:Query',
+        'dynamodb:UpdateItem',
+        's3:DeleteObject',
+        's3:GetObject',
+        's3:PutObject',
+        'ssm:GetParameters',
+      ].sort(),
+    );
+    for (const statement of statements) {
+      expect(statement.Effect).toBe('Allow');
+      expect(statement.Resource).not.toBe('*');
+      expect(json(statement.Resource)).not.toMatch(/"\*"/);
+    }
+    const byAction = (action: string) =>
+      statements.find((s) => (Array.isArray(s.Action) ? s.Action : [s.Action]).includes(action));
+    expect(json(byAction('dynamodb:Query')?.Resource)).toContain(
+      stack.getLogicalId(stack.table.node.defaultChild as never),
+    );
+    const s3Resources = json(byAction('s3:PutObject')?.Resource);
+    expect(s3Resources).toContain('/posts/*');
+    expect(s3Resources).toContain('/content/*');
+    expect(s3Resources).not.toContain('/app/');
+    expect(s3Resources).not.toContain('/legacy/');
+    expect(json(byAction('ssm:GetParameters')?.Resource)).toContain(
+      'parameter/longtweet/staging/*',
+    );
+    const invalidate = json(byAction('cloudfront:CreateInvalidation')?.Resource);
+    expect(invalidate).toContain('distribution/');
+    expect(invalidate).toContain(stack.getLogicalId(stack.distribution.node.defaultChild as never));
+    // No broad grants such as dynamodb:* or s3:*.
+    expect(actions.some((a) => a.endsWith(':*'))).toBe(false);
+  });
+
+  it('is reached through an HTTP API with stage throttling', () => {
+    template.hasResourceProperties('AWS::ApiGatewayV2::Api', { ProtocolType: 'HTTP' });
+    template.hasResourceProperties('AWS::ApiGatewayV2::Stage', {
+      StageName: '$default',
+      DefaultRouteSettings: { ThrottlingRateLimit: 50, ThrottlingBurstLimit: 100 },
+    });
+    template.hasResourceProperties('AWS::ApiGatewayV2::Integration', {
+      IntegrationType: 'AWS_PROXY',
+      PayloadFormatVersion: '2.0',
+    });
+  });
+});
+
+describe('CloudFront', () => {
+  function distribution(): Record<string, unknown> {
+    const [, resource] = only(resourcesOfType(template, 'AWS::CloudFront::Distribution'));
+    return resource.Properties.DistributionConfig as Record<string, unknown>;
+  }
+
+  it('reads S3 through Origin Access Control, not a public website endpoint', () => {
+    template.hasResourceProperties('AWS::CloudFront::OriginAccessControl', {
+      OriginAccessControlConfig: Match.objectLike({
+        OriginAccessControlOriginType: 's3',
+        SigningBehavior: 'always',
+        SigningProtocol: 'sigv4',
+      }),
+    });
+    const origins = distribution().Origins as Array<Record<string, unknown>>;
+    const s3Origin = origins.find((o) => o.S3OriginConfig);
+    expect(s3Origin?.OriginAccessControlId).toBeDefined();
+    expect(s3Origin?.S3OriginConfig).toEqual({ OriginAccessIdentity: '' });
+    expect(json(s3Origin?.DomainName)).toContain('RegionalDomainName');
+  });
+
+  it('runs the routing functions on the default behavior', () => {
+    const behavior = distribution().DefaultCacheBehavior as Record<string, unknown>;
+    expect(behavior.ViewerProtocolPolicy).toBe('redirect-to-https');
+    const associations = behavior.FunctionAssociations as Array<{ EventType: string }>;
+    expect(associations.map((a) => a.EventType).sort()).toEqual([
+      'viewer-request',
+      'viewer-response',
+    ]);
+    const functions = Object.values(resourcesOfType(template, 'AWS::CloudFront::Function'));
+    expect(functions).toHaveLength(2);
+    for (const fn of functions) {
+      expect((fn.Properties.FunctionConfig as { Runtime: string }).Runtime).toBe(
+        'cloudfront-js-2.0',
+      );
+      const code = String(fn.Properties.FunctionCode);
+      expect(code).toContain('function routeRequest(uri)');
+      expect(code).toContain('function handler(event)');
+      expect(code).not.toMatch(/^\s*(export|import)\s/m);
+    }
+  });
+
+  it('sends /api/* to API Gateway with caching off and all methods', () => {
+    const behaviors = distribution().CacheBehaviors as Array<Record<string, unknown>>;
+    expect(behaviors).toHaveLength(1);
+    const api = behaviors[0] ?? {};
+    expect(api.PathPattern).toBe('/api/*');
+    expect(api.AllowedMethods).toEqual([
+      'GET',
+      'HEAD',
+      'OPTIONS',
+      'PUT',
+      'PATCH',
+      'POST',
+      'DELETE',
+    ]);
+    expect(api.CachePolicyId).toBe('4135ea2d-6df8-44a3-9df3-4b5a84be39ad'); // CachingDisabled
+    expect(api.OriginRequestPolicyId).toBe('b689b0a8-53d0-40ab-baf2-68738e2966ac'); // AllViewerExceptHostHeader
+    expect(api.ViewerProtocolPolicy).toBe('https-only');
+    const origins = distribution().Origins as Array<Record<string, unknown>>;
+    const apiOrigin = origins.find((o) => o.Id === api.TargetOriginId);
+    expect(json(apiOrigin?.DomainName)).toContain('execute-api');
+    expect(apiOrigin?.CustomOriginConfig).toMatchObject({ OriginProtocolPolicy: 'https-only' });
+  });
+
+  it('turns S3 403s (missing keys) into the 404 page with status 404', () => {
+    expect(distribution().CustomErrorResponses).toEqual([
+      {
+        ErrorCode: 403,
+        ResponseCode: 404,
+        ResponsePagePath: '/app/404.html',
+        ErrorCachingMinTTL: 10,
+      },
+    ]);
+  });
+
+  it('has no access logging, modern TLS and HTTP/3', () => {
+    const config = distribution();
+    expect(config.Logging).toBeUndefined();
+    expect(config.HttpVersion).toBe('http2and3');
+    expect(config.IPV6Enabled).toBe(true);
+    expect(config.PriceClass).toBe('PriceClass_100');
+  });
+
+  it('sends security headers on every response', () => {
+    template.hasResourceProperties('AWS::CloudFront::ResponseHeadersPolicy', {
+      ResponseHeadersPolicyConfig: Match.objectLike({
+        SecurityHeadersConfig: Match.objectLike({
+          StrictTransportSecurity: Match.objectLike({
+            AccessControlMaxAgeSec: 63072000,
+            Override: true,
+          }),
+          ContentTypeOptions: { Override: true },
+          FrameOptions: { FrameOption: 'DENY', Override: true },
+          ReferrerPolicy: { ReferrerPolicy: 'no-referrer', Override: true },
+        }),
+      }),
+    });
+    const behavior = distribution().DefaultCacheBehavior as Record<string, unknown>;
+    const api = (distribution().CacheBehaviors as Array<Record<string, unknown>>)[0];
+    expect(behavior.ResponseHeadersPolicyId).toBeDefined();
+    expect(api?.ResponseHeadersPolicyId).toEqual(behavior.ResponseHeadersPolicyId);
+  });
+});
+
+describe('outputs and runtime parameter', () => {
+  it('prints the site URL and writes the runtime parameter', () => {
+    template.hasOutput('SiteUrl', {});
+    for (const name of ['DistributionId', 'BucketName', 'TableName', 'FunctionName', 'ApiId']) {
+      template.hasOutput(name, {});
+    }
+    template.hasResourceProperties('AWS::SSM::Parameter', {
+      Name: '/longtweet/staging/runtime',
+      Type: 'String',
+    });
+  });
+
+  it('exposes the resources and calls the monitoring hook last', () => {
+    expect(monitoringCalledWith).toBe(stack);
+    expect(stack.fn).toBeDefined();
+    expect(stack.api).toBeDefined();
+    expect(stack.table).toBeDefined();
+    expect(stack.bucket).toBeDefined();
+    expect(stack.distribution).toBeDefined();
+  });
+});
+
+describe('stages', () => {
+  it('builds staging and production from the same code with different names and settings', () => {
+    const production = synth(stageConfig('production'));
+    expect(production.stack.stackName).toBe('LongTweet-production');
+    expect(stack.stackName).toBe('LongTweet-staging');
+    expect(production.stack.region).toBe('us-east-1');
+    const config = production.template.findResources('AWS::CloudFront::Distribution');
+    expect(json(config)).toContain('PriceClass_All');
+    production.template.hasResource('AWS::DynamoDB::Table', { DeletionPolicy: 'Retain' });
+  });
+
+  it('lets a throwaway stage opt into destroy, but never production', () => {
+    const throwaway = synth(stageConfig('dev-test', { destroyOnRemoval: true }));
+    throwaway.template.hasResource('AWS::S3::Bucket', { DeletionPolicy: 'Delete' });
+    throwaway.template.hasResource('AWS::DynamoDB::Table', { DeletionPolicy: 'Delete' });
+    throwaway.template.hasResourceProperties('Custom::S3AutoDeleteObjects', Match.anyValue());
+    expect(() => stageConfig('production', { destroyOnRemoval: true })).toThrow(/always retained/);
+  });
+
+  it('adds the custom domain and DNS records when configured', () => {
+    const base = stageConfig('staging');
+    const withDomain = synth({
+      ...base,
+      domain: {
+        name: 'staging.example.com',
+        certificateArn: 'arn:aws:acm:us-east-1:123456789012:certificate/abc',
+        hostedZone: { id: 'Z123', name: 'example.com' },
+      },
+    });
+    const [, resource] = only(
+      resourcesOfType(withDomain.template, 'AWS::CloudFront::Distribution'),
+    );
+    const config = resource.Properties.DistributionConfig as Record<string, unknown>;
+    expect(config.Aliases).toEqual(['staging.example.com']);
+    expect(config.ViewerCertificate).toMatchObject({
+      AcmCertificateArn: 'arn:aws:acm:us-east-1:123456789012:certificate/abc',
+      SslSupportMethod: 'sni-only',
+    });
+    withDomain.template.resourceCountIs('AWS::Route53::RecordSet', 2);
+    withDomain.template.hasOutput('SiteUrl', { Value: 'https://staging.example.com' });
+  });
+
+  it('rejects bad stage names', () => {
+    expect(() => stageConfig('Prod')).toThrow();
+    expect(() => stageConfig('a')).toThrow();
+    expect(() => stageConfig('has_underscore')).toThrow();
+  });
+});

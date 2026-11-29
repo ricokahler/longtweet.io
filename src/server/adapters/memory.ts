@@ -9,6 +9,15 @@ import {
   type Storage,
 } from './types';
 
+/** Runs synchronous work and reports its errors as a rejected promise, like the async adapters. */
+function attempt<T>(work: () => T): Promise<T> {
+  try {
+    return Promise.resolve(work());
+  } catch (error) {
+    return Promise.reject(error instanceof Error ? error : new Error(String(error)));
+  }
+}
+
 interface Entry {
   json: string;
   expiresAt?: number;
@@ -33,17 +42,20 @@ export class MemoryKeyValueStore implements KeyValueStore {
   }
 
   get<T>(key: string): Promise<T | null> {
-    assertValidKey(key);
-    const entry = this.#live(key);
-    return Promise.resolve(entry ? (JSON.parse(entry.json) as T) : null);
+    return attempt(() => {
+      assertValidKey(key);
+      const entry = this.#live(key);
+      return entry ? (JSON.parse(entry.json) as T) : null;
+    });
   }
 
   set<T>(key: string, value: T, options?: KvSetOptions): Promise<void> {
-    assertValidKey(key);
-    const entry: Entry = { json: JSON.stringify(value) };
-    if (options?.expiresAt !== undefined) entry.expiresAt = options.expiresAt;
-    this.#items.set(key, entry);
-    return Promise.resolve();
+    return attempt(() => {
+      assertValidKey(key);
+      const entry: Entry = { json: JSON.stringify(value) };
+      if (options?.expiresAt !== undefined) entry.expiresAt = options.expiresAt;
+      this.#items.set(key, entry);
+    });
   }
 
   async setIfAbsent<T>(key: string, value: T, options?: KvSetOptions): Promise<boolean> {
@@ -54,17 +66,19 @@ export class MemoryKeyValueStore implements KeyValueStore {
   }
 
   delete(key: string): Promise<void> {
-    assertValidKey(key);
-    this.#items.delete(key);
-    return Promise.resolve();
+    return attempt(() => {
+      assertValidKey(key);
+      this.#items.delete(key);
+    });
   }
 
   list(prefix: string): Promise<string[]> {
-    assertValidPrefix(prefix);
-    const keys = [...this.#items.keys()]
-      .filter((key) => isDirectChild(key, prefix) && this.#live(key))
-      .sort();
-    return Promise.resolve(keys);
+    return attempt(() => {
+      assertValidPrefix(prefix);
+      return [...this.#items.keys()]
+        .filter((key) => isDirectChild(key, prefix) && this.#live(key))
+        .sort();
+    });
   }
 }
 
@@ -72,22 +86,26 @@ export class MemoryBlobStore implements BlobStore {
   readonly #items = new Map<string, Uint8Array>();
 
   put(key: string, body: string | Uint8Array): Promise<void> {
-    assertValidKey(key);
-    const bytes = typeof body === 'string' ? new TextEncoder().encode(body) : body.slice();
-    this.#items.set(key, bytes);
-    return Promise.resolve();
+    return attempt(() => {
+      assertValidKey(key);
+      const bytes = typeof body === 'string' ? new TextEncoder().encode(body) : body.slice();
+      this.#items.set(key, bytes);
+    });
   }
 
   get(key: string): Promise<Uint8Array | null> {
-    assertValidKey(key);
-    const bytes = this.#items.get(key);
-    return Promise.resolve(bytes ? bytes.slice() : null);
+    return attempt(() => {
+      assertValidKey(key);
+      const bytes = this.#items.get(key);
+      return bytes ? bytes.slice() : null;
+    });
   }
 
   delete(key: string): Promise<void> {
-    assertValidKey(key);
-    this.#items.delete(key);
-    return Promise.resolve();
+    return attempt(() => {
+      assertValidKey(key);
+      this.#items.delete(key);
+    });
   }
 
   keys(): string[] {

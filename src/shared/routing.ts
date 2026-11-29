@@ -53,6 +53,16 @@ export var APP_ROUTES: string[] = [
 // Single files at the site root, served from app/.
 export var ROOT_FILES: string[] = ['/favicon.svg', '/robots.txt'];
 
+// Images at the site root that 2020 posts embed (for example the original
+// "on-demand static site generation" post). The migration copies them to
+// legacy/<name>; site deploys never touch that prefix.
+export var LEGACY_FILES: string[] = [
+  '/load-test-result.png',
+  '/longtweet-network-tab.png',
+  '/lighthouse-vs.jpg',
+];
+export var LEGACY_PREFIX = 'legacy/';
+
 // Path names that can never be post ids. New ids are always 9 characters, so
 // they cannot collide with these, but keep this list in sync with routes.
 export var RESERVED_NAMES: string[] = [
@@ -67,6 +77,7 @@ export var RESERVED_NAMES: string[] = [
   'assets',
   'app',
   'content',
+  'legacy',
 ];
 
 // New post ids are exactly 9 characters from [A-Za-z0-9_-]. The 2020 site
@@ -126,6 +137,10 @@ export function routeRequest(uri: string): Route {
 
   if (ROOT_FILES.indexOf(uri) !== -1) {
     return { kind: 'file', key: 'app' + uri };
+  }
+
+  if (LEGACY_FILES.indexOf(uri) !== -1) {
+    return { kind: 'file', key: LEGACY_PREFIX + uri.slice(1) };
   }
 
   var name = uri.slice(1);

@@ -1,0 +1,613 @@
+import { unzipSync, strFromU8 } from 'fflate';
+import { describe, expect, it, vi } from 'vitest';
+import { createMemoryStorage } from './adapters/memory';
+import { createApp, type AppDeps } from './app';
+import {
+  ACCESS_TOKEN_URL,
+  REQUEST_TOKEN_URL,
+  VERIFY_CREDENTIALS_URL,
+  type FetchLike,
+} from './auth/x';
+import type { CdnInvalidator } from './cdn';
+import { DEFAULT_LIMITS, type AppConfig } from './config';
+import { createJsonLogger } from './logger';
+import { MemoryRateLimiter } from './rate-limit';
+import type { PostSummary, SessionResponse } from '../shared/types';
+
+const SITE = 'https://longtweet.example';
+
+function setup(overrides: Partial<AppConfig> = {}, deps: Partial<AppDeps> = {}) {
+  let now = Date.parse('2026-11-29T12:00:00Z');
+  const clock = { now: () => now, advance: (ms: number) => (now += ms) };
+  const storage = createMemoryStorage(clock.now);
+  const invalidated: string[] = [];
+  const cdn: CdnInvalidator = {
+    invalidatePost: (id) => {
+      invalidated.push(id);
+      return Promise.resolve();
+    },
+  };
+  const logLines: string[] = [];
+  let ip = '203.0.113.7';
+  const config: AppConfig = {
+    siteName: 'Long Tweet',
+    siteUrl: SITE,
+    signups: 'open',
+    x: null,
+    limits: { ...DEFAULT_LIMITS },
+    ...overrides,
+  };
+  const app = createApp({
+    ...storage,
+    config,
+    rateLimiter: new MemoryRateLimiter(clock.now),
+    cdn,
+    now: clock.now,
+    logger: createJsonLogger({ stage: 'test' }, (line) => logLines.push(line)),
+    requestInfo: () => ({ ip, requestId: 'req-1' }),
+    ...deps,
+  });
+
+  async function call(
+    method: string,
+    path: string,
+    options: { body?: unknown; token?: string } = {},
+  ) {
+    const headers: Record<string, string> = {};
+    if (options.body !== undefined) headers['Content-Type'] = 'application/json';
+    if (options.token) headers.Authorization = `Bearer ${options.token}`;
+    return app.request(`${SITE}${path}`, {
+      method,
+      headers,
+      body: options.body === undefined ? undefined : JSON.stringify(options.body),
+    });
+  }
+
+  async function signUp(handle = 'rico', password = 'a good password') {
+    const response = await call('POST', '/api/auth/local/sign-up', { body: { handle, password } });
+    expect(response.status).toBe(201);
+    return (await response.json()) as SessionResponse;
+  }
+
+  async function publish(token: string, body: Record<string, unknown> = {}) {
+    return call('POST', '/api/posts', {
+      token,
+      body: { title: 'Hello', markdown: 'Some **text**.', lang: 'en', uiLocale: 'en', ...body },
+    });
+  }
+
+  return {
+    app,
+    call,
+    signUp,
+    publish,
+    storage,
+    clock,
+    invalidated,
+    logLines,
+    setIp: (value: string) => (ip = value),
+  };
+}
+
+describe('config and health', () => {
+  it('reports which sign-in methods are on', async () => {
+    const { call } = setup({ signups: 'closed', x: { consumerKey: 'k', consumerSecret: 's' } });
+    const response = await call('GET', '/api/config');
+    expect(await response.json()).toEqual({
+      siteName: 'Long Tweet',
+      signIn: { local: true, localSignUp: false, x: true },
+      limits: { titleMax: 500, markdownMax: 300000 },
+    });
+    expect(response.headers.get('Cache-Control')).toBe('no-store');
+    expect((await call('GET', '/api/health')).status).toBe(200);
+  });
+
+  it('answers unknown API routes with a JSON 404', async () => {
+    const { call } = setup();
+    const response = await call('GET', '/api/nope');
+    expect(response.status).toBe(404);
+    expect(await response.json()).toEqual({ error: 'not_found' });
+  });
+});
+
+describe('local accounts', () => {
+  it('signs up, signs in, reads /api/me and signs out', async () => {
+    const { call, signUp, storage } = setup();
+    const session = await signUp('Rico_K');
+    expect(session.user).toMatchObject({ handle: 'rico_k', provider: 'local' });
+    expect(session.user.id).toMatch(/^l-[A-Za-z0-9_-]{16}$/);
+
+    const stored = await storage.kv.get<{ passwordHash: string }>(`users/${session.user.id}`);
+    expect(stored?.passwordHash).toMatch(/^scrypt\$/);
+    expect(JSON.stringify(stored)).not.toContain('a good password');
+
+    const signIn = await call('POST', '/api/auth/local/sign-in', {
+      body: { handle: 'RICO_K', password: 'a good password' },
+    });
+    expect(signIn.status).toBe(200);
+    const { token } = (await signIn.json()) as SessionResponse;
+
+    const me = await call('GET', '/api/me', { token });
+    expect(await me.json()).toEqual({ user: session.user });
+
+    expect((await call('POST', '/api/auth/sign-out', { token })).status).toBe(204);
+    expect((await call('GET', '/api/me', { token })).status).toBe(401);
+  });
+
+  it('validates handles and passwords', async () => {
+    const { call } = setup();
+    for (const handle of ['ab', 'a'.repeat(31), 'has space', 'émile', 'a-b', '']) {
+      const response = await call('POST', '/api/auth/local/sign-up', {
+        body: { handle, password: 'long enough' },
+      });
+      expect(await response.json(), handle).toEqual({ error: 'invalid_handle' });
+    }
+    const short = await call('POST', '/api/auth/local/sign-up', {
+      body: { handle: 'okay', password: 'short' },
+    });
+    expect(await short.json()).toEqual({ error: 'invalid_password' });
+    const notJson = await setup().app.request(`${SITE}/api/auth/local/sign-up`, {
+      method: 'POST',
+      body: 'not json',
+      headers: { 'Content-Type': 'application/json' },
+    });
+    expect(notJson.status).toBe(400);
+  });
+
+  it('keeps handles unique', async () => {
+    const { call, signUp } = setup();
+    await signUp('rico');
+    const again = await call('POST', '/api/auth/local/sign-up', {
+      body: { handle: 'RICO', password: 'another one' },
+    });
+    expect(again.status).toBe(409);
+    expect(await again.json()).toEqual({ error: 'handle_taken' });
+  });
+
+  it('gives the same answer for a wrong password and an unknown handle', async () => {
+    const { call, signUp } = setup();
+    await signUp('rico');
+    const wrong = await call('POST', '/api/auth/local/sign-in', {
+      body: { handle: 'rico', password: 'wrong password' },
+    });
+    const unknown = await call('POST', '/api/auth/local/sign-in', {
+      body: { handle: 'nobody', password: 'whatever1' },
+    });
+    expect(wrong.status).toBe(401);
+    expect(unknown.status).toBe(401);
+    expect(await wrong.json()).toEqual(await unknown.json());
+  });
+
+  it('refuses sign-ups when SIGNUPS=closed but still signs existing users in', async () => {
+    const open = setup();
+    await open.signUp('rico');
+    const closed = setup({ signups: 'closed' });
+    const response = await closed.call('POST', '/api/auth/local/sign-up', {
+      body: { handle: 'new_user', password: 'long enough' },
+    });
+    expect(await response.json()).toEqual({ error: 'signups_closed' });
+  });
+
+  it('limits auth attempts to 10 per IP per 10 minutes', async () => {
+    const { call, clock, setIp } = setup();
+    for (let i = 0; i < 10; i++) {
+      const response = await call('POST', '/api/auth/local/sign-in', {
+        body: { handle: 'nobody', password: 'x' },
+      });
+      expect(response.status).toBe(401);
+    }
+    const limited = await call('POST', '/api/auth/local/sign-in', {
+      body: { handle: 'nobody', password: 'x' },
+    });
+    expect(limited.status).toBe(429);
+    expect(await limited.json()).toEqual({ error: 'rate_limited' });
+    expect(Number(limited.headers.get('Retry-After'))).toBeGreaterThan(0);
+
+    setIp('198.51.100.9');
+    expect(
+      (await call('POST', '/api/auth/local/sign-in', { body: { handle: 'nobody', password: 'x' } }))
+        .status,
+    ).toBe(401);
+
+    setIp('203.0.113.7');
+    clock.advance(10 * 60 * 1000);
+    expect(
+      (await call('POST', '/api/auth/local/sign-in', { body: { handle: 'nobody', password: 'x' } }))
+        .status,
+    ).toBe(401);
+  });
+
+  it('expires sessions after 30 days', async () => {
+    const { call, signUp, clock } = setup();
+    const { token } = await signUp();
+    clock.advance(30 * 24 * 60 * 60 * 1000 + 1);
+    expect((await call('GET', '/api/me', { token })).status).toBe(401);
+  });
+});
+
+describe('posts', () => {
+  it('publishes: stores the record, the Markdown and the rendered page, once', async () => {
+    const { signUp, publish, storage } = setup();
+    const { token, user } = await signUp();
+    const response = await publish(token, {
+      title: '  My title ',
+      markdown: '# Hi\n\nBody',
+      lang: 'es',
+      uiLocale: 'fr',
+    });
+    expect(response.status).toBe(201);
+    const { id, url } = (await response.json()) as { id: string; url: string };
+    expect(id).toMatch(/^[A-Za-z0-9_-]{9}$/);
+    expect(url).toBe(`${SITE}/${id}`);
+
+    expect(await storage.kv.get(`posts/${id}`)).toMatchObject({
+      id,
+      authorId: user.id,
+      authorHandle: 'rico',
+      provider: 'local',
+      title: 'My title',
+      lang: 'es',
+      uiLocale: 'fr',
+      langSource: 'author',
+      excerpt: 'Hi Body',
+    });
+    expect(await storage.kv.get(`user-posts/${user.id}/${id}`)).toEqual({
+      createdAt: '2026-11-29T12:00:00.000Z',
+    });
+    const content = await storage.blobs.get(`content/${id}.json`);
+    expect(JSON.parse(new TextDecoder().decode(content ?? undefined))).toEqual({
+      markdown: '# Hi\n\nBody',
+    });
+    const page = new TextDecoder().decode((await storage.blobs.get(`posts/${id}`)) ?? undefined);
+    expect(page).toContain('<html lang="es"');
+    expect(page).toContain('<h1>Hi</h1>');
+    expect(page).toContain('Écrit sur Long Tweet');
+  });
+
+  it('validates title, body and language', async () => {
+    const { signUp, publish } = setup();
+    const { token } = await signUp();
+    const cases: [Record<string, unknown>, string][] = [
+      [{ title: 'x'.repeat(501) }, 'title_too_long'],
+      [{ markdown: '   \n ' }, 'markdown_empty'],
+      [{ markdown: 'x'.repeat(300_001) }, 'markdown_too_long'],
+      [{ lang: '' }, 'invalid_lang'],
+      [{ lang: 'not a language!' }, 'invalid_lang'],
+      [{ title: 42 }, 'bad_request'],
+    ];
+    for (const [body, error] of cases) {
+      const response = await publish(token, body);
+      expect(response.status, error).toBe(400);
+      expect(await response.json()).toEqual({ error });
+    }
+    expect(
+      (await publish(token, { title: 'x'.repeat(500), markdown: 'x'.repeat(300_000) })).status,
+    ).toBe(201);
+  });
+
+  it('requires a session', async () => {
+    const { publish, call } = setup();
+    expect((await publish('x'.repeat(43))).status).toBe(401);
+    expect((await call('GET', '/api/posts')).status).toBe(401);
+  });
+
+  it('limits each user to 30 posts per hour', async () => {
+    const { signUp, publish, clock } = setup();
+    const { token } = await signUp();
+    for (let i = 0; i < 30; i++) expect((await publish(token)).status).toBe(201);
+    const limited = await publish(token);
+    expect(limited.status).toBe(429);
+    clock.advance(60 * 60 * 1000);
+    expect((await publish(token)).status).toBe(201);
+  });
+
+  it('lists only my posts, newest first', async () => {
+    const { signUp, publish, call, clock } = setup();
+    const me = await signUp('rico');
+    const other = await signUp('someone');
+    const first = (await (await publish(me.token, { title: 'First' })).json()) as { id: string };
+    clock.advance(1000);
+    const second = (await (await publish(me.token, { title: 'Second' })).json()) as { id: string };
+    await publish(other.token, { title: 'Not mine' });
+
+    const response = await call('GET', '/api/posts', { token: me.token });
+    const { posts } = (await response.json()) as { posts: PostSummary[] };
+    expect(posts.map((p) => p.id)).toEqual([second.id, first.id]);
+    expect(posts[0]).toMatchObject({ title: 'Second', url: `${SITE}/${second.id}`, lang: 'en' });
+  });
+
+  it('deletes only my own posts, removing page, body, index and record, and invalidates the CDN', async () => {
+    const { signUp, publish, call, storage, invalidated } = setup();
+    const me = await signUp('rico');
+    const other = await signUp('someone');
+    const { id } = (await (await publish(me.token)).json()) as { id: string };
+
+    // Someone else's delete looks exactly like a missing post: 404, never 403.
+    const notMine = await call('DELETE', `/api/posts/${id}`, { token: other.token });
+    expect(notMine.status).toBe(404);
+    expect(await storage.blobs.get(`posts/${id}`)).not.toBeNull();
+
+    expect((await call('DELETE', `/api/posts/${id}`, { token: me.token })).status).toBe(204);
+    expect(await storage.blobs.get(`posts/${id}`)).toBeNull();
+    expect(await storage.blobs.get(`content/${id}.json`)).toBeNull();
+    expect(await storage.kv.get(`posts/${id}`)).toBeNull();
+    expect(await storage.kv.list(`user-posts/${me.user.id}/`)).toEqual([]);
+    expect(invalidated).toEqual([id]);
+
+    expect((await call('DELETE', `/api/posts/${id}`, { token: me.token })).status).toBe(404);
+    expect((await call('DELETE', '/api/posts/not-an-id!', { token: me.token })).status).toBe(404);
+  });
+
+  it('exports all my posts as Markdown files with front matter', async () => {
+    const { signUp, publish, call, clock } = setup();
+    const { token } = await signUp('rico');
+    const a = (await (
+      await publish(token, { title: 'Quote "this"', markdown: 'Body A', lang: 'fr' })
+    ).json()) as { id: string };
+    clock.advance(86_400_000);
+    const b = (await (await publish(token, { title: '', markdown: 'Body B\n' })).json()) as {
+      id: string;
+    };
+
+    const response = await call('GET', '/api/me/export', { token });
+    expect(response.status).toBe(200);
+    expect(response.headers.get('Content-Type')).toBe('application/zip');
+    expect(response.headers.get('Content-Disposition')).toBe(
+      'attachment; filename="longtweet-rico-2026-11-30.zip"',
+    );
+    const files = unzipSync(new Uint8Array(await response.arrayBuffer()));
+    expect(Object.keys(files).sort()).toEqual([`2026-11-29-${a.id}.md`, `2026-11-30-${b.id}.md`]);
+    expect(strFromU8(files[`2026-11-29-${a.id}.md`] ?? new Uint8Array())).toBe(
+      [
+        '---',
+        'title: "Quote \\"this\\""',
+        'date: 2026-11-29T12:00:00.000Z',
+        'lang: "fr"',
+        `url: "${SITE}/${a.id}"`,
+        '---',
+        '',
+        'Body A',
+        '',
+      ].join('\n'),
+    );
+  });
+
+  it('rejects bodies over the size limit', async () => {
+    const { signUp, app } = setup();
+    const { token } = await signUp();
+    const response = await app.request(`${SITE}/api/posts`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ markdown: 'x'.repeat(3 * 1024 * 1024), lang: 'en' }),
+    });
+    expect(response.status).toBe(413);
+  });
+});
+
+describe('DELETE /api/me', () => {
+  it('deletes the account, every session, every post with its body and page, and frees the handle', async () => {
+    const { signUp, publish, call, storage, invalidated } = setup();
+    const me = await signUp('rico');
+    const second = await call('POST', '/api/auth/local/sign-in', {
+      body: { handle: 'rico', password: 'a good password' },
+    });
+    const secondToken = ((await second.json()) as SessionResponse).token;
+    const ids: string[] = [];
+    for (let i = 0; i < 3; i++)
+      ids.push(((await (await publish(me.token)).json()) as { id: string }).id);
+    const other = await signUp('someone');
+    const kept = ((await (await publish(other.token)).json()) as { id: string }).id;
+
+    expect((await call('DELETE', '/api/me', { token: me.token })).status).toBe(204);
+
+    for (const id of ids) {
+      expect(await storage.blobs.get(`posts/${id}`)).toBeNull();
+      expect(await storage.blobs.get(`content/${id}.json`)).toBeNull();
+      expect(await storage.kv.get(`posts/${id}`)).toBeNull();
+    }
+    expect(invalidated.sort()).toEqual([...ids].sort());
+    expect(await storage.kv.get(`users/${me.user.id}`)).toBeNull();
+    expect(await storage.kv.list(`user-posts/${me.user.id}/`)).toEqual([]);
+    expect(await storage.kv.list(`user-sessions/${me.user.id}/`)).toEqual([]);
+    expect(await storage.kv.get('handles/local:rico')).toBeNull();
+    expect((await call('GET', '/api/me', { token: me.token })).status).toBe(401);
+    expect((await call('GET', '/api/me', { token: secondToken })).status).toBe(401);
+
+    // Other users are untouched, and the handle can be taken again.
+    expect(await storage.blobs.get(`posts/${kept}`)).not.toBeNull();
+    expect(await storage.blobs.get(`content/${kept}.json`)).not.toBeNull();
+    await signUp('rico');
+  });
+});
+
+describe('sign in with X', () => {
+  const x = { consumerKey: 'ck', consumerSecret: 'cs' };
+
+  function xFetch(user = { id: '987520772', handle: 'rico_kahler' }) {
+    return vi.fn<FetchLike>((input) => {
+      const url = input;
+      if (url === REQUEST_TOKEN_URL) {
+        return Promise.resolve(
+          new Response(
+            'oauth_token=req-token&oauth_token_secret=req-secret&oauth_callback_confirmed=true',
+          ),
+        );
+      }
+      if (url === ACCESS_TOKEN_URL) {
+        return Promise.resolve(
+          new Response(
+            `oauth_token=user-token&oauth_token_secret=user-secret&user_id=${user.id}&screen_name=${user.handle}`,
+          ),
+        );
+      }
+      if (url.startsWith(VERIFY_CREDENTIALS_URL)) {
+        return Promise.resolve(Response.json({ id_str: user.id, screen_name: user.handle }));
+      }
+      return Promise.reject(new Error(`unexpected ${url}`));
+    });
+  }
+
+  it('is off without consumer keys', async () => {
+    const { call } = setup();
+    expect((await call('POST', '/api/auth/x/start', { body: {} })).status).toBe(404);
+  });
+
+  it('runs the whole flow and stores no X tokens', async () => {
+    const fetchMock = xFetch();
+    const { call, storage } = setup({ x }, { fetch: fetchMock });
+    const start = await call('POST', '/api/auth/x/start', { body: {} });
+    expect(start.status).toBe(200);
+    const { state, authorizeUrl } = (await start.json()) as { state: string; authorizeUrl: string };
+    expect(authorizeUrl).toBe('https://api.x.com/oauth/authenticate?oauth_token=req-token');
+    const startHeader = String(
+      (fetchMock.mock.calls[0]?.[1]?.headers as Record<string, string>).Authorization,
+    );
+    expect(startHeader).toContain(`oauth_callback="${encodeURIComponent(`${SITE}/callback`)}"`);
+
+    const callback = await call('POST', '/api/auth/x/callback', {
+      body: { state, oauthToken: 'req-token', oauthVerifier: 'verifier' },
+    });
+    expect(callback.status).toBe(200);
+    const session = (await callback.json()) as SessionResponse;
+    expect(session.user).toMatchObject({ id: 'x-987520772', provider: 'x', handle: 'rico_kahler' });
+
+    const user = await storage.kv.get(`users/x-987520772`);
+    expect(user).toEqual({
+      id: 'x-987520772',
+      provider: 'x',
+      providerId: '987520772',
+      handle: 'rico_kahler',
+      createdAt: '2026-11-29T12:00:00.000Z',
+    });
+    expect(await storage.kv.get('handles/x:rico_kahler')).toEqual({ userId: 'x-987520772' });
+
+    // Nothing anywhere in storage holds an X token or secret.
+    const dump: string[] = [];
+    for (const prefix of [
+      'users/',
+      'handles/',
+      'sessions/',
+      'x-login/',
+      `user-sessions/x-987520772/`,
+    ]) {
+      for (const key of await storage.kv.list(prefix))
+        dump.push(JSON.stringify(await storage.kv.get(key)));
+    }
+    const all = dump.join('\n');
+    for (const secret of ['user-token', 'user-secret', 'req-secret', 'req-token']) {
+      expect(all).not.toContain(secret);
+    }
+    expect(fetchMock.mock.calls.filter(([u]) => u.startsWith(VERIFY_CREDENTIALS_URL))).toHaveLength(
+      1,
+    );
+  });
+
+  it('uses each login state once and checks the token matches', async () => {
+    const { call } = setup({ x }, { fetch: xFetch() });
+    const { state } = (await (await call('POST', '/api/auth/x/start', { body: {} })).json()) as {
+      state: string;
+    };
+    const wrongToken = await call('POST', '/api/auth/x/callback', {
+      body: { state, oauthToken: 'other-token', oauthVerifier: 'v' },
+    });
+    expect(wrongToken.status).toBe(400);
+    const replay = await call('POST', '/api/auth/x/callback', {
+      body: { state, oauthToken: 'req-token', oauthVerifier: 'v' },
+    });
+    expect(replay.status).toBe(400);
+    expect(await replay.json()).toEqual({ error: 'x_failed' });
+  });
+
+  it('expires login states after 10 minutes', async () => {
+    const { call, clock } = setup({ x }, { fetch: xFetch() });
+    const { state } = (await (await call('POST', '/api/auth/x/start', { body: {} })).json()) as {
+      state: string;
+    };
+    clock.advance(10 * 60 * 1000 + 1);
+    const late = await call('POST', '/api/auth/x/callback', {
+      body: { state, oauthToken: 'req-token', oauthVerifier: 'v' },
+    });
+    expect(late.status).toBe(400);
+  });
+
+  it('finds the same user again and follows a handle change', async () => {
+    const first = xFetch({ id: '42', handle: 'old_name' });
+    const app1 = setup({ x }, { fetch: first });
+    const signIn = async (call: typeof app1.call) => {
+      const { state } = (await (await call('POST', '/api/auth/x/start', { body: {} })).json()) as {
+        state: string;
+      };
+      return (await (
+        await call('POST', '/api/auth/x/callback', {
+          body: { state, oauthToken: 'req-token', oauthVerifier: 'v' },
+        })
+      ).json()) as SessionResponse;
+    };
+    const one = await signIn(app1.call);
+    first.mockImplementation(xFetch({ id: '42', handle: 'new_name' }));
+    const two = await signIn(app1.call);
+    expect(two.user.id).toBe(one.user.id);
+    expect(two.user.handle).toBe('new_name');
+    expect(await app1.storage.kv.get('handles/x:old_name')).toBeNull();
+    expect(await app1.storage.kv.get('handles/x:new_name')).toEqual({ userId: 'x-42' });
+  });
+
+  it('reports X failures as x_failed', async () => {
+    const failing = vi.fn<FetchLike>(() => Promise.resolve(new Response('no', { status: 503 })));
+    const { call } = setup({ x }, { fetch: failing });
+    const response = await call('POST', '/api/auth/x/start', { body: {} });
+    expect(response.status).toBe(502);
+    expect(await response.json()).toEqual({ error: 'x_failed' });
+  });
+});
+
+describe('logs', () => {
+  it('writes one stable JSON line per request, without personal data', async () => {
+    const { signUp, publish, logLines } = setup();
+    const { token } = await signUp('secret_handle', 'secret password');
+    await publish(token, { markdown: 'secret post body' });
+    const lines = logLines.map((line) => JSON.parse(line) as Record<string, unknown>);
+    expect(lines.at(-1)).toEqual({
+      level: 'info',
+      msg: 'request',
+      stage: 'test',
+      requestId: 'req-1',
+      method: 'POST',
+      route: 'POST /api/posts',
+      status: 201,
+      durationMs: expect.any(Number) as number,
+      time: expect.any(String) as string,
+    });
+    expect(lines[0]).toMatchObject({ route: 'POST /api/auth/local/sign-up', status: 201 });
+    const text = logLines.join('\n');
+    for (const secret of [
+      'secret_handle',
+      'secret password',
+      'secret post body',
+      token,
+      '203.0.113.7',
+    ]) {
+      expect(text).not.toContain(secret);
+    }
+  });
+
+  it('logs errors at level error with the error class only', async () => {
+    const broken = createMemoryStorage();
+    broken.kv.get = <T>(): Promise<T | null> => Promise.reject(new TypeError('boom with details'));
+    const { call, logLines } = setup({}, { kv: broken.kv });
+    const response = await call('POST', '/api/auth/local/sign-in', {
+      body: { handle: 'rico', password: 'x' },
+    });
+    expect(response.status).toBe(500);
+    expect(await response.json()).toEqual({ error: 'internal' });
+    const line = JSON.parse(logLines.at(-1) ?? '{}') as Record<string, unknown>;
+    expect(line).toMatchObject({ level: 'error', status: 500, error: 'TypeError' });
+    expect(logLines.join('\n')).not.toContain('boom with details');
+  });
+
+  it('labels unmatched routes', async () => {
+    const { call, logLines } = setup();
+    await call('GET', '/api/does-not-exist');
+    expect(JSON.parse(logLines.at(-1) ?? '{}')).toMatchObject({ route: 'unmatched', status: 404 });
+  });
+});

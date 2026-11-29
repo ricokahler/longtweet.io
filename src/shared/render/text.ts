@@ -62,23 +62,40 @@ export function excerptFromHtml(html: string, max = EXCERPT_LENGTH): string {
   return truncate(htmlToText(html), max);
 }
 
-const RTL_LANGUAGES = new Set([
+// Used only if the runtime lacks Intl.Locale text info. Arabic, Hebrew,
+// Syriac, Thaana and other right-to-left scripts.
+const RTL_FALLBACK = new Set([
   'ar',
   'arc',
+  'ckb',
   'dv',
   'fa',
-  'ha',
   'he',
-  'khw',
   'ks',
-  'ku',
+  'pnb',
   'ps',
   'sd',
+  'skr',
+  'syr',
+  'ug',
   'ur',
   'yi',
 ]);
 
+interface TextInfoLocale {
+  getTextInfo?: () => { direction?: string };
+  textInfo?: { direction?: string };
+}
+
+/** Writing direction for a language tag, from CLDR data via Intl.Locale when available. */
 export function textDirection(lang: string): 'ltr' | 'rtl' {
+  try {
+    const locale = new Intl.Locale(lang).maximize() as Intl.Locale & TextInfoLocale;
+    const info = locale.getTextInfo?.() ?? locale.textInfo;
+    if (info?.direction === 'rtl' || info?.direction === 'ltr') return info.direction;
+  } catch {
+    // Fall through to the list.
+  }
   const [language = ''] = lang.toLowerCase().split('-');
-  return RTL_LANGUAGES.has(language) ? 'rtl' : 'ltr';
+  return RTL_FALLBACK.has(language) ? 'rtl' : 'ltr';
 }

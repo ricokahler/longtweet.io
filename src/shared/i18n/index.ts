@@ -90,6 +90,9 @@ function interpolate(locale: Locale, template: string, vars: Vars | undefined): 
 }
 
 function selectPlural(locale: Locale, message: PluralMessage, count: number): string {
+  // An explicit "zero" form wins for 0 even where CLDR has no zero category
+  // (for example "Nenhuma publicação" in Portuguese).
+  if (count === 0 && message.zero !== undefined) return message.zero;
   const category: PluralCategory = pluralRules(locale).select(count);
   return message[category] ?? message.other;
 }
