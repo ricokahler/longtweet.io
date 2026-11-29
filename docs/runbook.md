@@ -1,0 +1,292 @@
+# Runbook
+
+How to deploy, promote, roll back and respond to alarms for Long Tweet on AWS. Stages are separate CloudFormation stacks from the same CDK code: `LongTweet-staging` and `LongTweet-production`, both in us-east-1.
+
+In the commands below, `<stage>` is `staging` or `production`, and the values in capitals come from the stack's outputs:
+
+```sh
+aws cloudformation describe-stacks --stack-name LongTweet-<stage> --query "Stacks[0].Outputs" --output table
+```
+
+| Output | Used as |
+| --- | --- |
+| `SiteUrl` | `SITE_URL` |
+| `BucketName` | `BUCKET` |
+| `TableName` | `TABLE` |
+| `DistributionId` | `DISTRIBUTION_ID` |
+| `FunctionName` | `FUNCTION` |
+
+## Where to look
+
+- **Dashboard:** CloudWatch, Dashboards, `LongTweet-<stage>` (the stack output `DashboardUrl` links to it). Top row is reads (CloudFront requests, bytes, error rate, cache hit rate), then writes (publishes per hour, Lambda duration and errors, API requests and latency), then DynamoDB and S3, then every alarm's state.
+- **Alarms:** CloudWatch, Alarms, names start with `LongTweet-<stage>-`. Each alarm's description says why its threshold is what it is and links to its section below.
+- **Notifications:** one SNS topic, `LongTweet-<stage>-alarms`, emails the stage's `alarmEmail` from `infra/config.ts` when an alarm fires and when it clears. Budget alerts go to the same topic.
+- **Logs:** CloudWatch Logs, the Lambda's log group (30 days). One JSON line per API request: `requestId`, `method`, `route`, `status`, `durationMs`, and `error` (a class name) on failures. No IP addresses, user ids, tokens or post content are logged.
+- **No access logs, on purpose.** CloudFront access logging is off and there is no per-post view tracking. Reads are visible only as totals on the dashboard.
+- **Deploy history:** GitHub Actions, workflows "Deploy staging" and "Promote to production". CloudFormation, stack `LongTweet-<stage>`, Events tab, for what changed.
+- **Live eval traces:** each "Deploy staging" run uploads `eval-staging-<sha>` (kept 30 days) with every step, URL, status code and the cleanup result.
+
+Useful Logs Insights queries (pick the Lambda's log group):
+
+```
+# Recent failures
+fields @timestamp, route, status, error, requestId
+| filter level = "error"
+| sort @timestamp desc
+| limit 50
+
+# Slowest routes
+filter msg = "request"
+| stats count() as requests, pct(durationMs, 95) as p95_ms by route
+| sort p95_ms desc
+
+# Timeouts and memory (Lambda's own REPORT lines)
+filter @type = "REPORT" or @message like /Task timed out/
+| stats max(@duration) as max_ms, max(@maxMemoryUsed / 1000 / 1000) as max_mb, count() by bin(5m)
+```
+
+## One-time setup
+
+Done once per AWS account, by a person with admin access (for example through `aws sso login`). Nothing here uses long-lived keys.
+
+1. **Bootstrap CDK** in each account, in us-east-1:
+
+   ```sh
+   npx cdk bootstrap aws://<account id>/us-east-1
+   ```
+
+2. **Deploy the GitHub OIDC stack** (`infra/lib/github-oidc-stack.ts`). It creates the GitHub OIDC identity provider and one deploy role per GitHub environment. A role can only be assumed by a GitHub Actions job from `ricokahler/longtweet.io` running in the matching GitHub environment, and it can only assume the CDK bootstrap roles.
+
+   ```sh
+   npx cdk deploy LongTweet-GitHubOidc
+   ```
+
+   - Staging and production in separate accounts (recommended): deploy it in each account with only that environment, `-c githubEnvironments=staging` or `-c githubEnvironments=production`.
+   - The account already has a GitHub OIDC provider (only one is allowed per account): add `-c githubOidcProviderArn=<its ARN>`.
+   - The stack outputs the role ARNs.
+
+3. **GitHub environments** (repository Settings, Environments):
+   - `staging`: deployment branches limited to `master`.
+   - `production`: required reviewers (Rico), deployment branches limited to `master`. This approval is what stops any automatic production change.
+
+4. **GitHub variables** (repository Settings, Secrets and variables, Actions, Variables): `AWS_STAGING_ROLE_ARN` and `AWS_PRODUCTION_ROLE_ARN`, from the stack outputs. Use repository variables (a role ARN is not a secret; the role's trust policy is what protects it). A repository secret with the same name also works. Until `AWS_STAGING_ROLE_ARN` is set, "Deploy staging" builds and tests, then skips the deploy with a notice.
+
+5. **Alarm email:** set `alarmEmail` (and `monthlyBudgetUsd`) for the stage in `infra/config.ts`. After the first deploy AWS sends a confirmation email; nothing is delivered until someone clicks the link.
+
+6. **X sign-in keys (optional):** see [Rotate the X API keys](#rotate-the-x-api-keys). X sign-in turns on when both parameters exist.
+
+## Deploy
+
+- **Staging** deploys itself: every push to `master` runs "Deploy staging", which builds, tests, deploys `LongTweet-staging` with the staging role, then runs the live eval (`npm run eval:staging`): sign up a throwaway account, publish, read the page through CloudFront, check it, delete it, wait for the 404, delete the account. To redeploy without a new commit, run the workflow from the Actions tab.
+- **Your own dev stack** from your laptop: `npm run deploy` (stage `dev`), `npm run destroy` to remove it.
+- **Production is never deployed from a laptop.** Use the promote workflow.
+
+## Promote
+
+1. Find the commit on `master` whose "Deploy staging" run is green (deploy and eval both passed).
+2. Actions, "Promote to production", Run workflow from `master`, paste the full 40-character SHA.
+3. The workflow checks that the commit is on `master` and passed staging, then waits for a required reviewer to approve the `production` environment.
+4. After approval it deploys that exact commit to `LongTweet-production` and runs a read-only smoke check (GET only): the home page, `/api/config`, and that an unknown post id returns 404. Set the repository variable `PRODUCTION_SMOKE_POST_PATH` (for example `/abc123XYZ`) to also read one real post.
+
+## Roll back
+
+### Redeploy a previous commit
+
+- **Production:** run "Promote to production" with the SHA of the last good commit. It must have passed staging, which every earlier promoted commit did.
+- **Staging:** open the "Deploy staging" run of the last good commit and choose "Re-run all jobs". It deploys that run's commit again.
+- Rolling back the code never touches posts or accounts: post pages live under `posts/` in S3 and the app deploy only writes `app/`.
+
+If a deploy fails halfway, CloudFormation rolls the stack back to the previous version on its own. Check the stack's Events tab for the first failed resource.
+
+### Restore an overwritten or deleted post page (S3 versioning)
+
+The bucket keeps every version of every object. A delete adds a "delete marker" on top; an overwrite adds a new version on top.
+
+```sh
+ID=abc123XYZ   # the 9-character id from the post URL
+aws s3api list-object-versions --bucket "$BUCKET" --prefix "posts/$ID" \
+  --query "{versions: Versions[].{id: VersionId, latest: IsLatest, at: LastModified}, deletes: DeleteMarkers[].{id: VersionId, latest: IsLatest, at: LastModified}}"
+```
+
+- **Deleted:** remove the delete marker, and the previous version becomes current again:
+
+  ```sh
+  aws s3api delete-object --bucket "$BUCKET" --key "posts/$ID" --version-id <delete marker id>
+  ```
+
+- **Overwritten:** copy the good version back on top (its content type and cache headers come with it):
+
+  ```sh
+  aws s3api copy-object --bucket "$BUCKET" --key "posts/$ID" \
+    --copy-source "$BUCKET/posts/$ID?versionId=<good version id>"
+  ```
+
+Then clear the CDN copy and check:
+
+```sh
+aws cloudfront create-invalidation --distribution-id "$DISTRIBUTION_ID" --paths "/$ID"
+curl -sI "$SITE_URL/$ID" | head -1
+```
+
+A post deleted through the app also lost its DynamoDB records (the post with its Markdown, and its entry in the author's list). Restoring only the page makes the link work again, but the author will not see the post in "My posts" and cannot delete it. To restore those records too, use the next section.
+
+### Restore DynamoDB (point-in-time recovery)
+
+Point-in-time recovery is on for the table and keeps 35 days. A restore always creates a **new** table; the live table is not changed.
+
+```sh
+aws dynamodb restore-table-to-point-in-time \
+  --source-table-name "$TABLE" \
+  --target-table-name "$TABLE-restore-$(date +%Y%m%d%H%M)" \
+  --restore-date-time 2026-11-29T12:00:00Z
+aws dynamodb wait table-exists --table-name "<restored table>"
+```
+
+Then copy back only what you need. Keys are `pk` (the record key up to its last slash, for example `posts`) and `sk` (the rest, for example the post id):
+
+```sh
+aws dynamodb get-item --table-name "<restored table>" \
+  --key '{"pk": {"S": "posts"}, "sk": {"S": "abc123XYZ"}}' --query Item > item.json
+aws dynamodb put-item --table-name "$TABLE" --item file://item.json
+```
+
+For a post, copy both `posts` / `<id>` and its index entry `user-posts/<author id>` / `<id>` (the author id is in the post record). For a wide restore, copy items back with a short script that scans the restored table and writes each item with `--condition-expression "attribute_not_exists(pk)"`, so anything written after the restore time is kept. Delete the restored table when you are done; it is billed like any table.
+
+## Remove a post when legally required
+
+Long Tweet has no moderation features. Remove a post only when the law requires it (for example a court order). This is a manual procedure for the owner of the AWS account.
+
+1. Keep a record of the request and the legal basis outside this repository. Note the post id (the 9 characters after the domain).
+2. Read the post record, to know its author id for step 4:
+
+   ```sh
+   aws dynamodb get-item --table-name "$TABLE" \
+     --key '{"pk": {"S": "posts"}, "sk": {"S": "<id>"}}'
+   ```
+
+3. Delete the page and every older version of it (a normal delete would only hide it behind a delete marker):
+
+   ```sh
+   aws s3api list-object-versions --bucket "$BUCKET" --prefix "posts/<id>" \
+     --query "[Versions, DeleteMarkers][].{Key: Key, VersionId: VersionId}" --output json > versions.json
+   jq -c '.[]' versions.json | while read -r v; do
+     aws s3api delete-object --bucket "$BUCKET" \
+       --key "$(jq -r .Key <<<"$v")" --version-id "$(jq -r .VersionId <<<"$v")"
+   done
+   ```
+
+4. Delete the two DynamoDB records:
+
+   ```sh
+   aws dynamodb delete-item --table-name "$TABLE" --key '{"pk": {"S": "posts"}, "sk": {"S": "<id>"}}'
+   aws dynamodb delete-item --table-name "$TABLE" --key '{"pk": {"S": "user-posts/<author id>"}, "sk": {"S": "<id>"}}'
+   ```
+
+5. Clear the CDN copy and check it is gone:
+
+   ```sh
+   aws cloudfront create-invalidation --distribution-id "$DISTRIBUTION_ID" --paths "/<id>"
+   curl -sI "$SITE_URL/<id>" | head -1   # expect 404
+   ```
+
+6. Point-in-time recovery backups still hold the DynamoDB record until they age out after 35 days. Do not restore a backup over that period without removing the record again.
+
+## Rotate the X API keys
+
+The Lambda reads the X consumer key and secret from SSM Parameter Store (SecureString) when it starts, from `/longtweet/<stage>/x-consumer-key` and `/longtweet/<stage>/x-consumer-secret`. Nothing else stores them.
+
+1. In the X developer portal, regenerate the app's consumer key and secret. The old pair stops working at once, so do the next steps straight away; X sign-in is down until they are done (signed-in sessions and local accounts are not affected).
+2. Store the new values without putting them in your shell history:
+
+   ```sh
+   read -rs X_KEY && read -rs X_SECRET
+   aws ssm put-parameter --name /longtweet/<stage>/x-consumer-key --type SecureString --overwrite --value "$X_KEY"
+   aws ssm put-parameter --name /longtweet/<stage>/x-consumer-secret --type SecureString --overwrite --value "$X_SECRET"
+   unset X_KEY X_SECRET
+   ```
+
+3. Make the Lambda start fresh so it reads them (any configuration change replaces running instances; the next deploy resets the description):
+
+   ```sh
+   aws lambda update-function-configuration --function-name "$FUNCTION" \
+     --description "X keys rotated $(date -u +%Y-%m-%dT%H:%MZ)"
+   ```
+
+4. Sign in with X on that stage to check.
+
+## Alarms
+
+Every alarm emails `LongTweet-<stage>-alarms` when it fires and again when it clears. Missing data (no traffic) never fires an alarm.
+
+### lambda-errors
+
+Three or more Lambda errors in 5 minutes. The app turns handled failures into HTTP responses, so a Lambda error is a crash: an uncaught exception, a timeout or running out of memory.
+
+1. Run the "Recent failures" and "Timeouts and memory" queries above.
+2. Right after a deploy: roll back (redeploy the previous commit), then debug on staging.
+3. Out of memory: raise the function's memory in the stack and deploy.
+4. Failing at start-up (every request fails): check the SSM parameters exist and the function's role can read them.
+
+### lambda-throttles
+
+Any throttled Lambda invocation in 5 minutes. Each throttle is a failed request.
+
+1. Service Quotas, AWS Lambda, "Concurrent executions" for the account. New accounts can have a very low limit; request an increase.
+2. Check the dashboard's API requests: a sudden spike is likely abuse. The app's own rate limits reject repeat sign-ins and publishes, but the requests still reach Lambda. If it continues, add an AWS WAF rate-based rule on the CloudFront distribution (WAF is billed separately).
+
+### lambda-duration-near-timeout
+
+The Lambda's p95 duration has been above 80% of its timeout for 15 minutes. Requests that reach the timeout fail.
+
+1. "Slowest routes" query: is it one route or all of them?
+2. All routes slow: look at DynamoDB and S3 latency on the dashboard and the AWS Health Dashboard for us-east-1.
+3. Publishing only: very long posts take longer to render. Check the post size limit still holds.
+
+### api-5xx-rate
+
+More than 5% of API requests failed with 5xx in 2 of 3 five-minute periods (only counted with at least 20 requests per period).
+
+1. "Recent failures" query, grouped by `route` and `error`.
+2. 502 or 503 with no matching Lambda log line: the Lambda failed before the app ran (see lambda-errors) or was throttled (see lambda-throttles).
+3. After a deploy: roll back first.
+
+### api-p95-latency
+
+API p95 latency above 2 seconds for 15 minutes. Same steps as lambda-duration-near-timeout. If the Lambda's own duration is normal, the time is going to API Gateway or cold starts: check Lambda's `Init Duration` in the REPORT lines.
+
+### cloudfront-5xx-rate
+
+More than 2% of reader requests failed with 5xx in 2 of 3 five-minute periods (only counted with at least 50 requests per period). This is what readers see.
+
+1. Is it post pages or `/api/*`? `curl -sI "$SITE_URL/<a known post id>"` and `curl -sI "$SITE_URL/api/config"`.
+2. Post pages failing: S3 or the bucket policy. Check the most recent deploy did not change the origin access control or bucket policy, and the AWS Health Dashboard for S3 and CloudFront.
+3. `/api/*` failing: follow api-5xx-rate.
+4. Everything failing right after a deploy: the routing function may be broken. Roll back.
+
+4xx is not alarmed: unknown links return 404 by design.
+
+### dynamodb-throttles
+
+DynamoDB throttled a read or write. The table is on-demand, so this should not happen.
+
+1. CloudWatch Contributor Insights is off by default; turn it on for the table briefly to find the hot key, then turn it off.
+2. A rate-limit counter key under heavy traffic from one source is the likely cause. It protects the service; if it continues, block the source with an AWS WAF rule.
+3. Check the table's on-demand maximum throughput setting, if one is set.
+
+### dynamodb-system-errors
+
+DynamoDB returned system errors (failures on the AWS side) in 2 of 3 five-minute periods. The SDK already retries them.
+
+1. AWS Health Dashboard for DynamoDB in us-east-1.
+2. Nothing to fix in the app. If it lasts, post a status note; reads are not affected because readers never touch DynamoDB.
+
+### Budget alerts
+
+Emails at 80% of the monthly budget, when AWS forecasts the month will go over, and at 100%. The budget covers the whole AWS account.
+
+1. Cost Explorer, this month, grouped by service.
+2. CloudFront data transfer up: a post is being read a lot. That is the design working; it is all cache hits and cheap per reader. Raise the budget if needed.
+3. CloudWatch up: something is logging far more than one line per request, or the dashboard or alarms were multiplied. Check log group sizes.
+4. Lambda, API Gateway or DynamoDB up with no matching rise in publishes: likely abuse of the API. See lambda-throttles.
+
+See [cost.md](cost.md) for what each service should cost.
