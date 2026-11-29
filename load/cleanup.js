@@ -1,33 +1,45 @@
 /* global __ENV */
-// Removes one throwaway load-test account and its posts, for when a run was
-// killed before its teardown ran. The read and write tests print the handle
-// and password of every account they create.
+// Deletes the throwaway accounts a load test run recorded, and their posts.
+// load/run.mjs runs it after every test; run it again by hand if it reported
+// a problem:
 //
-//   k6 run -e TARGET_URL=https://<staging>.cloudfront.net -e HANDLE=lt_load_... -e PASSWORD=... load/cleanup.js
-import { fail } from 'k6';
+//   node load/run.mjs cleanup --file load/.recovery/<file>.json
+//
+// For each recorded account it signs in again. An account that exists (even
+// one whose sign-up response was lost) is emptied and deleted; one that does
+// not exist (401) was never created or is already gone. The run exits
+// non-zero unless every account is confirmed gone.
 import exec from 'k6/execution';
-import { assertStage, cleanUpAccount, signIn } from './lib/api.js';
+import { assertStage, cleanUpAccount, readAccountsFile, signIn } from './lib/api.js';
 import { parseTarget } from './lib/target.js';
 
 const { origin } = parseTarget(__ENV.TARGET_URL);
-const HANDLE = __ENV.HANDLE || '';
-const PASSWORD = __ENV.PASSWORD || '';
 const EXPECT_STAGE = __ENV.EXPECT_STAGE || 'staging';
-
-if (!/^lt_load_[a-z0-9]+$/.test(HANDLE)) {
-  // Only accounts the load tests created, never a real person's account.
-  fail('HANDLE must be a load-test account (it starts with lt_load_).');
-}
-if (!PASSWORD) fail('Set PASSWORD.');
+// Only lt_load_ accounts are accepted, so this never touches a real account.
+const ACCOUNTS = readAccountsFile(__ENV.ACCOUNTS_FILE);
 
 export const options = { vus: 1, iterations: 1, maxRedirects: 0 };
 
 export default function () {
   assertStage(origin, EXPECT_STAGE);
-  const token = signIn(origin, HANDLE, PASSWORD);
-  const result = cleanUpAccount(origin, token, HANDLE);
-  console.log(JSON.stringify(result));
-  // exec.test.fail sets a non-zero exit code; fail() here would only end
-  // the iteration and the run would still exit 0.
-  if (!result.accountDeleted) exec.test.fail('Account was not deleted.');
+  let remaining = 0;
+  for (const { handle, password } of ACCOUNTS) {
+    const { status, token } = signIn(origin, handle, password);
+    if (status === 401) {
+      console.log(`${handle}: gone (never created, or already deleted)`);
+      continue;
+    }
+    if (!token) {
+      // For example 429 (sign-in rate limit): try again in 10 minutes.
+      console.error(`${handle}: could not sign in to check it (${status})`);
+      remaining += 1;
+      continue;
+    }
+    const result = cleanUpAccount(origin, token, handle);
+    console.log(`${handle}: ${JSON.stringify({ ...result, handle: undefined })}`);
+    if (!result.accountDeleted) remaining += 1;
+  }
+  // exec.test.fail sets a non-zero exit code; fail() here would only end the
+  // iteration and the run would still exit 0.
+  if (remaining > 0) exec.test.fail(`${remaining} throwaway account(s) may still exist`);
 }

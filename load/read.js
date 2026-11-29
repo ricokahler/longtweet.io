@@ -6,7 +6,10 @@
 // of those pages (plus the home page and its assets) to PEAK_RPS, and
 // teardown() deletes the posts and the account.
 //
-//   k6 run -e TARGET_URL=https://<staging distribution>.cloudfront.net load/read.js
+// Run it through the wrapper, which records the account before k6 starts and
+// checks it is gone afterwards:
+//
+//   node load/run.mjs read --target https://<staging distribution>.cloudfront.net
 //
 // Before any load, setup() asks the target its stage (GET /api/config) and
 // stops unless it says EXPECT_STAGE (staging by default, never production).
@@ -24,9 +27,8 @@ import {
   params,
   publish,
   samplePost,
+  readAccountsFile,
   signUp,
-  throwawayHandle,
-  throwawayPassword,
   waitForStatus,
 } from './lib/api.js';
 import { parseTarget, positiveNumber } from './lib/target.js';
@@ -34,6 +36,7 @@ import { parseTarget, positiveNumber } from './lib/target.js';
 // Runs in every VU and before anything is sent: a production URL stops here.
 const { origin } = parseTarget(__ENV.TARGET_URL);
 const EXPECT_STAGE = __ENV.EXPECT_STAGE || 'staging';
+const ACCOUNTS = readAccountsFile(__ENV.ACCOUNTS_FILE);
 const PEAK_RPS = positiveNumber(__ENV.PEAK_RPS, 300, 'PEAK_RPS');
 const WARMUP_MINUTES = positiveNumber(__ENV.WARMUP_MINUTES, 1, 'WARMUP_MINUTES');
 const RAMP_MINUTES = positiveNumber(__ENV.RAMP_MINUTES, 2, 'RAMP_MINUTES');
@@ -79,12 +82,12 @@ export const options = {
 
 export function setup() {
   assertStage(origin, EXPECT_STAGE);
-  const handle = throwawayHandle();
-  const password = throwawayPassword();
+  const [account] = ACCOUNTS;
+  if (!account) throw new Error('The recovery file lists no account.');
+  const { handle, password } = account;
+  // If this times out after the server created the account, the wrapper's
+  // cleanup pass still finds and deletes it (it is in the recovery file).
   const token = signUp(origin, handle, password);
-  // Printed so the account can be removed by hand if the run is killed:
-  // k6 run -e TARGET_URL=... -e HANDLE=... -e PASSWORD=... load/cleanup.js
-  console.log(`Throwaway account ${handle} password ${password}`);
 
   const ids = [];
   try {
@@ -159,7 +162,8 @@ export function teardown(data) {
     console.log(ms >= 0 ? `/${id} is gone after ${ms} ms` : `/${id} still served after 120 s`);
   }
   if (!result.accountDeleted || result.postsDeleted !== result.postsFound) {
-    // Marks the run failed (non-zero exit) without skipping the rest.
-    exec.test.fail(`Cleanup incomplete. Remove ${data.handle} with load/cleanup.js`);
+    // Marks the run failed (non-zero exit) without skipping the rest; the
+    // wrapper's cleanup pass tries again.
+    exec.test.fail(`Cleanup incomplete for ${data.handle}`);
   }
 }

@@ -1,0 +1,90 @@
+import { mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { afterEach, describe, expect, it } from 'vitest';
+import {
+  accountsForWrite,
+  HANDLE_PATTERN,
+  MAX_ACCOUNTS,
+  newAccount,
+  parseRecoveryFile,
+} from './lib/accounts.js';
+import { accountsNeeded, parseArgs, writeRecoveryFile } from './run.mjs';
+
+const dirs: string[] = [];
+afterEach(() => {
+  for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+});
+function tempDir() {
+  const dir = mkdtempSync(path.join(tmpdir(), 'longtweet-recovery-'));
+  dirs.push(dir);
+  return path.join(dir, '.recovery');
+}
+
+describe('load test accounts', () => {
+  it('names every account lt_load_ plus 12 random characters, with a long password', () => {
+    const a = newAccount();
+    const b = newAccount();
+    expect(a.handle).toMatch(HANDLE_PATTERN);
+    expect(a.handle).not.toBe(b.handle);
+    expect(a.password.length).toBeGreaterThanOrEqual(64);
+  });
+
+  it('spreads publishes over enough accounts for the 30 posts per hour limit', () => {
+    expect(accountsForWrite(2, 10)).toBe(1); // 20 posts
+    expect(accountsForWrite(10, 10)).toBe(4); // 100 posts
+    expect(accountsForWrite(1, 120)).toBe(3); // 60 in the busiest hour
+  });
+
+  it('refuses runs that would need more sign-ins than the rate limit allows', () => {
+    expect(MAX_ACCOUNTS * 2).toBeLessThanOrEqual(10);
+    expect(accountsNeeded('read', {})).toBe(1);
+    expect(accountsNeeded('write', {})).toBe(1);
+    expect(() => accountsNeeded('write', { PUBLISH_PER_MINUTE: '20' })).toThrow(/Lower the rate/);
+  });
+
+  it('accepts only load-test accounts from a recovery file', () => {
+    const good = { test: 'read', target: 'x', createdAt: 'now', accounts: [newAccount()] };
+    expect(parseRecoveryFile(JSON.stringify(good)).accounts).toHaveLength(1);
+    const real = { ...good, accounts: [{ handle: 'rico', password: 'x' }] };
+    expect(() => parseRecoveryFile(JSON.stringify(real))).toThrow(/not a load-test account/);
+    expect(() => parseRecoveryFile(JSON.stringify({ ...good, accounts: [] }))).toThrow(
+      /no accounts/,
+    );
+  });
+});
+
+describe('load/run.mjs', () => {
+  it('writes the recovery file before anything is sent, readable only by you', () => {
+    const dir = tempDir();
+    const record = {
+      test: 'write',
+      target: 'https://d1234abcdef.cloudfront.net',
+      createdAt: '2026-11-29T12:00:00.000Z',
+      accounts: [newAccount(), newAccount()],
+    };
+    const file = writeRecoveryFile(dir, record);
+    expect(statSync(file).mode & 0o777).toBe(0o600);
+    expect(statSync(dir).mode & 0o777).toBe(0o700);
+    expect(parseRecoveryFile(readFileSync(file, 'utf8'))).toEqual(record);
+    // Never overwrites an existing recovery file.
+    expect(() => writeRecoveryFile(dir, record)).toThrow();
+  });
+
+  it('parses its arguments', () => {
+    expect(parseArgs(['read', '--target', 'https://x.example', '--', '--quiet'])).toEqual({
+      command: 'read',
+      target: 'https://x.example',
+      file: undefined,
+      extra: ['--quiet'],
+    });
+    expect(parseArgs(['cleanup', '--file', 'f.json']).file).toBe('f.json');
+    expect(() => parseArgs(['delete-everything'])).toThrow(/Usage/);
+    expect(() => parseArgs(['read', '--force'])).toThrow(/Unknown argument/);
+  });
+
+  it('keeps recovery files out of git', () => {
+    const ignore = readFileSync(path.join(import.meta.dirname, '.gitignore'), 'utf8');
+    expect(ignore).toMatch(/^\.recovery\/$/m);
+  });
+});

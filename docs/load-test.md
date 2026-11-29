@@ -9,7 +9,8 @@ The scripts are in [load/](../load/) and use [k6](https://grafana.com/docs/k6/la
 - **Staging only, checked twice.** First, before sending anything, the scripts refuse `longtweet.io`, `www.longtweet.io` and `api.longtweet.io`. Second, because a bare `*.cloudfront.net` name could still be production, the first request is a read-only `GET /api/config`, and the test stops unless the stack reports `"stage": "staging"` (or the stage in `EXPECT_STAGE`; `production` is always refused).
 - **No redirects.** Every request is sent with redirects off (per request, so `K6_MAX_REDIRECTS` cannot turn them back on), so every request stays on the host you named.
 - **Only posts the test made.** Posts are unlisted: there is no feed or sitemap to crawl. The read test publishes its own posts and reads only those.
-- **Throwaway accounts, always cleaned up.** Accounts are named `lt_load_<random>`. When the test ends (or you stop it with Ctrl+C), teardown deletes every post and then the account. If cleanup is incomplete the run exits non-zero and says which account to remove. If a run is killed hard, use `load/cleanup.js` (below).
+- **Throwaway accounts, always cleaned up.** Accounts are named `lt_load_<random>`. The tests run through a small wrapper, `node load/run.mjs`, which writes each account's handle and password to a recovery file in `load/.recovery/` (gitignored, readable only by you) **before** k6 sends anything. When the test ends (or you stop it with Ctrl+C), teardown deletes every post and then the account. Then the wrapper signs in to every recorded account again: one that still exists, for example because its sign-up succeeded on the server but the response was lost, is emptied and deleted. The recovery file is removed only when every account is confirmed gone; otherwise the run exits non-zero and keeps the file (see [If cleanup did not finish](#if-cleanup-did-not-finish)).
+- **Passwords are never printed.** They live only in the recovery file.
 - **Inside the app's own limits.** The app allows 30 posts per account per hour and 10 sign-in or sign-up attempts per IP per 10 minutes. The write test spreads posts over enough accounts and refuses to start if it would need more sign-ups than that.
 
 ## Before you start
@@ -31,7 +32,7 @@ Run k6 from a machine with a steady connection. Latency depends on where the run
 ## Read test
 
 ```sh
-k6 run -e TARGET_URL=https://<staging>.cloudfront.net load/read.js
+node load/run.mjs read --target https://<staging>.cloudfront.net
 ```
 
 What it does:
@@ -66,7 +67,7 @@ Pass marks (k6 thresholds; the run fails if any is missed):
 ## Write test
 
 ```sh
-k6 run -e TARGET_URL=https://<staging>.cloudfront.net load/write.js
+node load/run.mjs write --target https://<staging>.cloudfront.net
 ```
 
 What it does:
@@ -95,20 +96,19 @@ Pass marks:
 | Checks over 99%                   | Publish returned a 9-character id and the page was readable within 30 s.                      |
 | No dropped iterations             | Every planned publish ran, so the rate was really tested.                                     |
 
-## If a run is killed
+## If cleanup did not finish
 
-Both tests print each throwaway account's handle and password when they create it. To remove one by hand:
+If the wrapper says "Cleanup incomplete", the recovery file is still in `load/.recovery/`. The usual cause is the sign-in rate limit (10 attempts per IP per 10 minutes). Wait ten minutes and run:
 
 ```sh
-k6 run -e TARGET_URL=https://<staging>.cloudfront.net \
-  -e HANDLE=lt_load_xxxxxxxxxxxx -e PASSWORD='...' load/cleanup.js
+node load/run.mjs cleanup --file load/.recovery/<file>.json
 ```
 
-`cleanup.js` only accepts `lt_load_` handles, so it cannot be pointed at a real person's account.
+It signs in to each recorded account; an account that exists is emptied and deleted, one that does not (401) is already gone. Cleanup only accepts `lt_load_` handles, so it cannot touch a real person's account. If the wrapper itself was killed (for example the machine shut down), run the same command for every file left in `load/.recovery/`.
 
 ## Saving results
 
-Add `--summary-export=load-results/<test>-<date>.json` to keep the numbers, and record each run in the table below: the date, the commit, where k6 ran, the settings and the numbers k6 printed. Copy them from the k6 summary; never round in your favour or fill in a run that did not happen.
+Pass k6 options after `--`, for example `node load/run.mjs read --target ... -- --summary-export=load-results/read-<date>.json`, to keep the numbers, and record each run in the table below: the date, the commit, where k6 ran, the settings and the numbers k6 printed. Copy them from the k6 summary; never round in your favour or fill in a run that did not happen.
 
 ## Results
 

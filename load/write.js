@@ -6,7 +6,10 @@
 // CloudFront (publish-to-readable time), and teardown() deletes every post and
 // account it created.
 //
-//   k6 run -e TARGET_URL=https://<staging distribution>.cloudfront.net load/write.js
+// Run it through the wrapper, which records every account before k6 starts
+// and checks they are all gone afterwards:
+//
+//   node load/run.mjs write --target https://<staging distribution>.cloudfront.net
 //
 // Before any load, setup() asks the target its stage (GET /api/config) and
 // stops unless it says EXPECT_STAGE (staging by default, never production).
@@ -16,8 +19,8 @@
 //
 // The app's own limits shape this test: 30 posts per account per hour and 10
 // sign-in or sign-up attempts per IP per 10 minutes. The test spreads posts
-// over enough accounts to stay under the first and refuses to start if it
-// would need more sign-ups than the second allows.
+// over enough accounts to stay under the first, and refuses to start if it
+// would need more accounts than the second allows (see lib/accounts.js).
 import { check, fail } from 'k6';
 import exec from 'k6/execution';
 import { Counter, Trend } from 'k6/metrics';
@@ -27,11 +30,11 @@ import {
   cleanUpAccount,
   publish,
   samplePost,
+  readAccountsFile,
   signUp,
-  throwawayHandle,
-  throwawayPassword,
   waitForStatus,
 } from './lib/api.js';
+import { accountsForWrite, MAX_ACCOUNTS } from './lib/accounts.js';
 import { parseTarget, positiveNumber } from './lib/target.js';
 
 // Runs in every VU and before anything is sent: a production URL stops here.
@@ -42,17 +45,15 @@ const DURATION_MINUTES = positiveNumber(__ENV.DURATION_MINUTES, 10, 'DURATION_MI
 const POST_CHARS = Math.round(positiveNumber(__ENV.POST_CHARS, 2000, 'POST_CHARS'));
 const P95_PUBLISH_MS = positiveNumber(__ENV.P95_PUBLISH_MS, 1500, 'P95_PUBLISH_MS');
 
-/** Stay below the app's 30 posts per account per hour. */
-const POSTS_PER_ACCOUNT_PER_HOUR = 25;
-/** Stay below the app's 10 auth attempts per IP per 10 minutes. */
-const MAX_ACCOUNTS = 8;
-
-const busiestHour = Math.min(PER_MINUTE * DURATION_MINUTES, PER_MINUTE * 60);
-const ACCOUNTS = Math.max(1, Math.ceil(busiestHour / POSTS_PER_ACCOUNT_PER_HOUR));
+const ACCOUNTS = accountsForWrite(PER_MINUTE, DURATION_MINUTES);
 if (ACCOUNTS > MAX_ACCOUNTS) {
   fail(
-    `PUBLISH_PER_MINUTE=${PER_MINUTE} needs ${ACCOUNTS} accounts, more than the ${MAX_ACCOUNTS} the sign-up rate limit allows from one IP. Lower the rate.`,
+    `PUBLISH_PER_MINUTE=${PER_MINUTE} needs ${ACCOUNTS} accounts, more than the ${MAX_ACCOUNTS} the sign-in rate limit allows from one IP. Lower the rate.`,
   );
+}
+const RECORDED = readAccountsFile(__ENV.ACCOUNTS_FILE);
+if (RECORDED.length < ACCOUNTS) {
+  fail(`The recovery file lists ${RECORDED.length} account(s); this run needs ${ACCOUNTS}.`);
 }
 
 const publishToReadable = new Trend('publish_to_readable', true);
@@ -88,11 +89,10 @@ export function setup() {
   assertStage(origin, EXPECT_STAGE);
   const accounts = [];
   try {
-    for (let i = 0; i < ACCOUNTS; i += 1) {
-      const handle = throwawayHandle();
-      const password = throwawayPassword();
+    for (const { handle, password } of RECORDED.slice(0, ACCOUNTS)) {
+      // Recorded before this request: if the response is lost after the
+      // server created the account, the wrapper's cleanup still deletes it.
       const token = signUp(origin, handle, password);
-      console.log(`Throwaway account ${handle} password ${password}`);
       accounts.push({ handle, token });
     }
   } catch (e) {
@@ -131,6 +131,7 @@ export function teardown(data) {
     console.log(`Cleanup: ${JSON.stringify(result)}`);
     if (!result.accountDeleted || result.postsDeleted !== result.postsFound) ok = false;
   }
-  // Marks the run failed (non-zero exit) without skipping the rest.
-  if (!ok) exec.test.fail('Cleanup incomplete. Remove the accounts above with load/cleanup.js');
+  // Marks the run failed (non-zero exit) without skipping the rest; the
+  // wrapper's cleanup pass tries again.
+  if (!ok) exec.test.fail('Cleanup incomplete');
 }

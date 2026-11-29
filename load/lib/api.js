@@ -4,6 +4,7 @@
 // in the environment would override a script-wide option).
 import http from 'k6/http';
 import { sleep } from 'k6';
+import { parseRecoveryFile } from './accounts.js';
 
 export const USER_AGENT =
   'longtweet-load-test (k6; https://github.com/ricokahler/longtweet.io/blob/master/docs/load-test.md)';
@@ -65,13 +66,17 @@ export function assertStage(origin, expected) {
   return stage;
 }
 
-/** A throwaway handle: 3 to 30 characters of [a-z0-9_]. */
-export function throwawayHandle() {
-  return `lt_load_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
-}
-
-export function throwawayPassword() {
-  return `${crypto.randomUUID()}-${crypto.randomUUID()}`;
+/**
+ * The throwaway accounts for this run, from the recovery file that
+ * load/run.mjs wrote before k6 started. Init context only (it uses open()).
+ */
+export function readAccountsFile(file) {
+  if (!file) {
+    throw new Error(
+      'Run the load tests through the wrapper, which records every throwaway account first: node load/run.mjs <read|write> --target <url>',
+    );
+  }
+  return parseRecoveryFile(open(file)).accounts;
 }
 
 /** Creates a local account and returns its session token. */
@@ -102,8 +107,9 @@ export function signIn(origin, handle, password) {
       tags: { name: 'cleanup:sign-in' },
     }),
   );
-  if (!ok(res)) throw new Error(`Sign-in failed: ${describe(res)}`);
-  return res.json('token');
+  // 401 means no such account: never created, or already deleted.
+  const token = ok(res) ? res.json('token') : null;
+  return { status: res.status, token: typeof token === 'string' ? token : null };
 }
 
 /**
