@@ -7,12 +7,13 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { DEPLOY_REGION, stackName, stageConfig } from '../config';
 import {
   applyDeployGuardrails,
-  CFN_EXECUTION_POLICY_NAME,
+  cfnExecutionPolicyName,
   deployAccessSynthesizer,
   GitHubOidcStack,
   type GitHubOidcStackProps,
   LONGTWEET_SERVICES,
   PERMISSIONS_BOUNDARY_NAME,
+  STAGE_TAG_KEY,
 } from '../lib/github-oidc-stack';
 import { LongTweetStack } from '../lib/longtweet-stack';
 import { monitorStack } from '../lib/monitoring';
@@ -156,6 +157,7 @@ describe('GitHubOidcStack', () => {
     const change = statement(statements, 'ChangeThisStackOnly');
     expect(json(change.Resource)).toContain(':stack/LongTweet-staging/*');
     expect(actions(change)).not.toContain('cloudformation:DeleteStack');
+    expect(actions(change)).toContain('cloudformation:UpdateTerminationProtection');
     const pass = statement(statements, 'PassOnlyThisExecutionRole');
     expect(json(pass.Resource)).toContain('ExecutionRolestaging');
     expect(pass.Condition).toEqual({
@@ -182,18 +184,65 @@ describe('GitHubOidcStack', () => {
     expect(json(exec.ManagedPolicyArns)).not.toContain('AdministratorAccess');
   });
 
-  it('allows only the services a stage uses, with IAM limited to the stage roles', () => {
-    const { template } = synth();
-    const policy = managedPolicy(template, CFN_EXECUTION_POLICY_NAME).PolicyDocument.Statement;
-    const services = statement(policy, 'LongTweetServices');
-    expect(actions(services).sort()).toEqual(LONGTWEET_SERVICES.map((s) => `${s}:*`).sort());
-    for (const s of policy) {
-      expect(actions(s)).not.toContain('*');
-      expect(actions(s)).not.toContain('iam:*');
-      if (actions(s).some((a) => a.startsWith('iam:'))) {
-        expect(json(s.Resource)).toContain(':role/LongTweet-*');
-        expect(json(s.Resource)).not.toBe('"*"');
+  it('scopes every change to the stage, by name or by tag, and lists each wildcard', () => {
+    const { template } = synth({ environments: ['staging'] });
+    const policy = managedPolicy(template, cfnExecutionPolicyName('staging')).PolicyDocument
+      .Statement;
+    // Only these statements may use Resource "*", each with a reason in the code.
+    const wildcard = policy.filter((st) => json(st.Resource) === '"*"').map((st) => st.Sid);
+    expect(wildcard.sort()).toEqual(
+      [
+        'CreateNewUntaggable',
+        'CreateTaggedDistribution',
+        'ReadConfiguration',
+        'TableKeyThroughDynamoDb',
+      ].sort(),
+    );
+    for (const st of policy) {
+      expect(actions(st)).not.toContain('*');
+      if (json(st.Resource) === '"*"') {
+        // No service-wide grant on everything.
+        for (const a of actions(st)) expect(a).not.toMatch(/:\*$/);
       }
+    }
+    // Reads never include data: object contents, items, log events.
+    const reads = actions(statement(policy, 'ReadConfiguration'));
+    for (const a of [
+      's3:GetObject',
+      'dynamodb:GetItem',
+      'dynamodb:Query',
+      'logs:GetLogEvents',
+      'ssm:GetParameter',
+    ]) {
+      expect(reads).not.toContain(a);
+    }
+    expect(reads.some((a) => /^(s3|dynamodb|logs|lambda):Get\*$/.test(a))).toBe(false);
+    // The tag conditions on the random-id resources.
+    for (const sid of ['StageDistribution', 'StageApi', 'StageApiTags']) {
+      expect(statement(policy, sid).Condition).toEqual({
+        StringEquals: { 'aws:ResourceTag/longtweet:stage': 'staging' },
+      });
+    }
+    for (const sid of ['CreateTaggedDistribution', 'CreateTaggedApi']) {
+      expect(statement(policy, sid).Condition).toEqual({
+        StringEquals: { 'aws:RequestTag/longtweet:stage': 'staging' },
+      });
+    }
+    // The stage's own names.
+    const byName: Record<string, string> = {
+      StageFunctions: ':function:LongTweet-staging-*',
+      StageBuckets: ':::longtweet-staging-*',
+      StageTables: ':table/LongTweet-staging-*',
+      StageLogGroups: ':log-group:LongTweet-staging-*',
+      StageTopics: ':LongTweet-staging-*',
+      StageAlarmsAndDashboard: ':alarm:LongTweet-staging-*',
+      StageBudget: ':budget/LongTweet-staging-*',
+      StageParameters: ':parameter/longtweet/staging/*',
+      StageCloudFrontFunctions: ':function/us-east-1LongTweet*',
+      StageRoles: ':role/LongTweet-staging-*',
+    };
+    for (const [sid, pattern] of Object.entries(byName)) {
+      expect(json(statement(policy, sid).Resource), sid).toContain(pattern);
     }
     expect(statement(policy, 'OnlyLambdaBasicExecution').Condition).toEqual({
       ArnEquals: {
@@ -204,6 +253,16 @@ describe('GitHubOidcStack', () => {
       StringEquals: { 'iam:PassedToService': 'lambda.amazonaws.com' },
     });
     expect(json(policy)).not.toMatch(/iam:Create(User|AccessKey|Policy)/);
+  });
+
+  it('gives each stage its own execution policy that names only that stage', () => {
+    const { template } = synth({ environments: ['staging', 'production'], sharedAccount: true });
+    const production = json(managedPolicy(template, cfnExecutionPolicyName('production')));
+    expect(production).toContain('LongTweet-production-');
+    expect(production).not.toContain('staging');
+    expect(json(role(template, 'longtweet-cfn-exec-production').ManagedPolicyArns)).toContain(
+      'ExecutionPolicyproduction',
+    );
   });
 
   it('builds a boundary that keeps itself on every new role and protects the guardrails', () => {
@@ -220,7 +279,7 @@ describe('GitHubOidcStack', () => {
     const guard = statement(boundary, 'NoGuardrailChanges');
     expect(guard.Effect).toBe('Deny');
     expect(json(guard.Resource)).toContain(`policy/${PERMISSIONS_BOUNDARY_NAME}`);
-    expect(json(guard.Resource)).toContain(`policy/${CFN_EXECUTION_POLICY_NAME}`);
+    expect(json(guard.Resource)).toContain('policy/longtweet-cfn-execution-*');
     const access = statement(boundary, 'NoDeployAccessChanges');
     expect(access.Effect).toBe('Deny');
     for (const name of [
@@ -241,7 +300,7 @@ describe('GitHubOidcStack', () => {
     const outputs = template.findOutputs('BootstrapCommand') as Record<string, { Value: unknown }>;
     const value = json(Object.values(outputs)[0]?.Value);
     expect(value).toContain('--cloudformation-execution-policies');
-    expect(value).toContain(`policy/${CFN_EXECUTION_POLICY_NAME}`);
+    expect(value).toContain(`policy/${cfnExecutionPolicyName('staging')}`);
     expect(value).toContain(`--custom-permissions-boundary ${PERMISSIONS_BOUNDARY_NAME}`);
   });
 
@@ -344,6 +403,21 @@ describe('stage stacks deployed through GitHub Actions', () => {
     for (const r of all) {
       expect(json(r.PermissionsBoundary)).toContain(`policy/${PERMISSIONS_BOUNDARY_NAME}`);
     }
+  });
+
+  it('tags the stage so the execution policy can tell its distribution and API apart', () => {
+    const { template } = stageStack('staging');
+    const stageTag = { Key: STAGE_TAG_KEY, Value: 'staging' };
+    template.hasResourceProperties('AWS::CloudFront::Distribution', {
+      Tags: Match.arrayWith([stageTag]),
+    });
+    template.hasResourceProperties('AWS::ApiGatewayV2::Api', {
+      Tags: Match.objectLike({ [STAGE_TAG_KEY]: 'staging' }),
+    });
+    // CloudFront Function names match the execution policy's name pattern.
+    const functions = propsOf<{ Name: string }>(template, 'AWS::CloudFront::Function');
+    expect(functions.length).toBeGreaterThan(0);
+    for (const f of functions) expect(f.Name).toMatch(/^us-east-1LongTweet/);
   });
 
   it('leaves personal dev stages on the default bootstrap roles', () => {

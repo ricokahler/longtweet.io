@@ -65,7 +65,7 @@ In each account (staging account with `staging`, production account with `produc
    It creates:
    - the GitHub OIDC identity provider (add `-c githubOidcProviderArn=<ARN>` if the account already has one; only one is allowed per account);
    - `longtweet-permissions-boundary`: every role in the stage carries it. It allows only the services Long Tweet uses and denies creating a role without the boundary, removing a boundary, editing the guardrail policies, touching the deploy roles, and creating IAM users or access keys;
-   - `longtweet-cfn-execution`: what CloudFormation may do (those services, with IAM limited to the stage's own `LongTweet-*` roles);
+   - `longtweet-cfn-execution-<env>`: what CloudFormation may do for that stage. Changes reach only the stage's own resources: by name (`LongTweet-<env>-*` functions, tables, roles, log groups, topics, alarms, budget; `longtweet-<env>-*` buckets; `/longtweet/<env>/*` parameters) or, for the distribution and the API whose ids are random, by the `longtweet:stage` tag every stage resource carries. The few statements on `*` (configuration reads, creating new untaggable parts, the DynamoDB key through DynamoDB) each say why in `infra/lib/github-oidc-stack.ts`;
    - `longtweet-github-deploy-<env>`: assumed only by the expected workflow file on `master` in the matching GitHub environment (step 3). It can only assume the two roles below and the CDK file publishing role;
    - `longtweet-cdk-deploy-<env>`: can change only the `LongTweet-<env>` stack (it cannot delete it) and pass only the next role;
    - `longtweet-cfn-exec-<env>`: what CloudFormation runs as, with the execution policy and the boundary.
@@ -74,7 +74,7 @@ In each account (staging account with `staging`, production account with `produc
 
    ```sh
    npx cdk bootstrap aws://<account id>/us-east-1 \
-     --cloudformation-execution-policies arn:aws:iam::<account id>:policy/longtweet-cfn-execution \
+     --cloudformation-execution-policies arn:aws:iam::<account id>:policy/longtweet-cfn-execution-<env> \
      --custom-permissions-boundary longtweet-permissions-boundary
    ```
 
@@ -134,7 +134,7 @@ Once for the repository:
 - **Staging:** open the "Deploy staging" run of the last good commit and choose "Re-run all jobs". It deploys that run's commit again.
 - Rolling back the code never touches posts or accounts: post pages live under `posts/` in S3 and the app deploy only writes `app/`.
 
-If a deploy fails halfway, CloudFormation rolls the stack back to the previous version on its own. Check the stack's Events tab for the first failed resource.
+If a deploy fails halfway, CloudFormation rolls the stack back to the previous version on its own. Check the stack's Events tab for the first failed resource. If it says `AccessDenied` for an action the stage needs (for example after the app starts using a new AWS service), add that action to `executionPolicyStatements` in `infra/lib/github-oidc-stack.ts`, scoped to the stage the same way, and redeploy the deploy access stack by hand.
 
 ### Restore an overwritten or deleted post page (S3 versioning)
 
