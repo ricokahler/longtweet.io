@@ -24,7 +24,8 @@ aws cloudformation describe-stacks --stack-name LongTweet-<stage> --query "Stack
 - **Logs:** CloudWatch Logs, the Lambda's log group, named `LongTweet-<stage>-ApiLogs...` (30 days). One JSON line per API request: `requestId`, `method`, `route`, `status`, `durationMs`, and `error` (a class name) on failures. No IP addresses, user ids, tokens or post content are logged.
 - **No access logs, on purpose.** CloudFront access logging is off and there is no per-post view tracking. Reads are visible only as totals on the dashboard.
 - **Deploy history:** GitHub Actions, workflows "Deploy staging" and "Promote to production". CloudFormation, stack `LongTweet-<stage>`, Events tab, for what changed.
-- **Live eval traces:** each "Deploy staging" run uploads `eval-staging-<sha>` (kept 30 days) with every step, URL, status code and the cleanup result.
+- **Live eval traces:** each "Deploy staging" run uploads `eval-staging-<sha>-attempt-<n>` (kept 30 days) with every step, URL, status code and the cleanup result.
+- **Health checks:** Route 53, Health checks, `LongTweet-<stage>-site-health-check` (a synthetic page, `/lt-health`, stored under `posts/` and read through CloudFront) and `LongTweet-<stage>-api-health-check` (`/api/health` through CloudFront, API Gateway and the Lambda). They run every 30 seconds from 3 regions whatever the traffic. The fixture page is not a post: no account owns it and it says so.
 
 Useful Logs Insights queries (pick the Lambda's log group):
 
@@ -47,42 +48,75 @@ filter @type = "REPORT" or @message like /Task timed out/
 
 ## One-time setup
 
-Done once per AWS account, by a person with admin access (for example through `aws sso login`). Nothing here uses long-lived keys.
+Done once, by a person with admin access (for example through `aws sso login`). Nothing here uses long-lived keys.
 
-**Use two AWS accounts: one for staging, one for production.** The CDK bootstrap roles can deploy any stack in their account, so in a shared account the staging deploy role could change production without the production approval. The OIDC stack refuses to put both roles in one account unless you pass `-c githubOidcSharedAccount=true` to accept that risk.
+**Use two AWS accounts in one AWS Organization: one for staging, one for production.** Each stage can then only ever reach its own account. The deploy access stack refuses to put both stages' roles in one account unless you pass `-c githubOidcSharedAccount=true`. (Under one payer the always-free tiers are shared by both accounts; see [cost.md](cost.md).)
 
-1. **Bootstrap CDK** in each account, in us-east-1:
+In each account (staging account with `staging`, production account with `production`):
 
-   ```sh
-   npx cdk bootstrap aws://<account id>/us-east-1
-   ```
-
-2. **Deploy the GitHub OIDC stack** (`infra/lib/github-oidc-stack.ts`) in each account, naming that account's GitHub environment. It creates the GitHub OIDC identity provider and the deploy role. The role can only be assumed by a GitHub Actions job from `ricokahler/longtweet.io` running in that GitHub environment, and it can only assume the CDK bootstrap roles.
+1. **Deploy the deploy access stack** (`infra/lib/github-oidc-stack.ts`) with your own credentials. It needs no CDK bootstrap, which is the point: it creates the policies bootstrap uses next.
 
    ```sh
-   npx cdk deploy LongTweet-GitHubOidc -c githubEnvironments=staging      # in the staging account
-   npx cdk deploy LongTweet-GitHubOidc -c githubEnvironments=production   # in the production account
+   npm ci && npm run build
+   npx cdk deploy LongTweet-GitHubOidc -c githubEnvironments=staging      # staging account
+   npx cdk deploy LongTweet-GitHubOidc -c githubEnvironments=production   # production account
    ```
 
-   - The account already has a GitHub OIDC provider (only one is allowed per account): add `-c githubOidcProviderArn=<its ARN>`.
-   - The stack outputs the role ARN (`DeployRoleArn<environment>`).
+   It creates:
+   - the GitHub OIDC identity provider (add `-c githubOidcProviderArn=<ARN>` if the account already has one; only one is allowed per account);
+   - `longtweet-permissions-boundary`: every role in the stage carries it. It allows only the services Long Tweet uses and denies creating a role without the boundary, removing a boundary, editing the guardrail policies, touching the deploy roles, and creating IAM users or access keys;
+   - `longtweet-cfn-execution`: what CloudFormation may do (those services, with IAM limited to the stage's own `LongTweet-*` roles);
+   - `longtweet-github-deploy-<env>`: assumed only by the expected workflow file on `master` in the matching GitHub environment (step 3). It can only assume the two roles below and the CDK file publishing role;
+   - `longtweet-cdk-deploy-<env>`: can change only the `LongTweet-<env>` stack (it cannot delete it) and pass only the next role;
+   - `longtweet-cfn-exec-<env>`: what CloudFormation runs as, with the execution policy and the boundary.
 
-3. **GitHub environments** (repository Settings, Environments):
-   - `staging`: deployment branches limited to `master`.
-   - `production`: required reviewers (Rico), deployment branches limited to `master`, and "Allow administrators to bypass configured protection rules" turned off. This approval is what stops any automatic production change. "Promote to production" checks these rules through the GitHub API and refuses to run if the environment has no required reviewers or no branch limit (for example if it was deleted, since GitHub would recreate it without protection).
+2. **Bootstrap CDK with the same guardrails**, so even a manual deploy cannot use AdministratorAccess. The stack prints this command as its `BootstrapCommand` output:
 
-4. **GitHub variables** with the role ARNs from step 2 (a role ARN is not a secret; the role's trust policy is what protects it; a secret with the same name also works):
-   - `AWS_STAGING_ROLE_ARN` as a **repository** variable (Settings, Secrets and variables, Actions, Variables). "Deploy staging" checks for it before entering the environment; until it is set, it builds and tests, then skips the deploy with a notice.
-   - `AWS_PRODUCTION_ROLE_ARN` as a variable of the **`production` environment**, so deleting the environment also removes it.
+   ```sh
+   npx cdk bootstrap aws://<account id>/us-east-1 \
+     --cloudformation-execution-policies arn:aws:iam::<account id>:policy/longtweet-cfn-execution \
+     --custom-permissions-boundary longtweet-permissions-boundary
+   ```
 
-5. **Alarm email:** set `alarmEmail` (and `monthlyBudgetUsd`) for the stage in `infra/config.ts`. After the first deploy AWS sends a confirmation email; nothing is delivered until someone clicks the link. The budget covers the whole AWS account, which is one more reason for one account per stage.
+   If the account was bootstrapped before with the defaults, running this again updates it. GitHub Actions uses only the bootstrap bucket and file publishing role; its deploys go through the stage roles from step 1.
 
-6. **X sign-in keys (optional):** see [Rotate the X API keys](#rotate-the-x-api-keys). X sign-in turns on when both parameters exist.
+Once for the repository:
+
+3. **Put the workflow file in GitHub's OIDC token.** The deploy roles trust a subject that names the environment and the exact workflow file on `master`, for example `repo:ricokahler/longtweet.io:environment:production:job_workflow_ref:ricokahler/longtweet.io/.github/workflows/promote-production.yml@refs/heads/master`. GitHub only puts the workflow in the subject after this one call (until then every token is refused, which is the safe failure):
+
+   ```sh
+   gh api -X PUT repos/ricokahler/longtweet.io/actions/oidc/customization/sub --input - <<'JSON'
+   {"use_default": false, "include_claim_keys": ["repo", "context", "job_workflow_ref"]}
+   JSON
+   ```
+
+4. **GitHub environments** (Settings, Environments):
+   - `staging`: deployment branches "Selected branches", exactly `master`.
+   - `production`: required reviewers (Rico), deployment branches "Selected branches" with exactly one rule, `master` (no patterns, no tags), and "Allow administrators to bypass configured protection rules" off. "Promote to production" checks all three through the GitHub API and fails if any is missing, for example if the environment was deleted (GitHub would recreate it without protection).
+
+5. **GitHub variables and secrets** (role ARNs from step 1's outputs; a role ARN is not secret, the trust policy protects it):
+   - `AWS_STAGING_ROLE_ARN`: a **repository** variable. "Deploy staging" checks for it before entering the environment; until it is set, it builds and tests, then skips the deploy with a notice.
+   - `AWS_PRODUCTION_ROLE_ARN`: a variable of the **`production` environment**, so it disappears with the environment.
+   - `LONGTWEET_ALARM_EMAIL`: a secret in **each** environment. It is never committed (this repository is public). Staging and production refuse to deploy without it.
+
+6. **Confirm the alarm email** after the first deploy of each stage. AWS sends a confirmation email; nothing is delivered until someone clicks the link. Check, then send a test alarm:
+
+   ```sh
+   aws sns list-subscriptions-by-topic --topic-arn <AlarmTopicArn output> \
+     --query "Subscriptions[].SubscriptionArn" --output text      # must not say PendingConfirmation
+   aws cloudwatch set-alarm-state --alarm-name LongTweet-<stage>-lambda-errors \
+     --state-value ALARM --state-reason "Test of the alarm email"
+   ```
+
+   The test email arrives within a minute, and the alarm returns to OK at its next evaluation.
+
+7. **X sign-in keys (optional):** see [Rotate the X API keys](#rotate-the-x-api-keys). X sign-in turns on when both parameters exist.
 
 ## Deploy
 
-- **Staging** deploys itself: every push to `master` runs "Deploy staging", which builds, tests, deploys `LongTweet-staging` with the staging role, then runs the live eval (`npm run eval:staging`): sign up a throwaway account, publish, read the page through CloudFront, check it, delete it, wait for the 404, delete the account. To redeploy without a new commit, run the workflow from the Actions tab.
-- **Your own dev stack** from your laptop: `npm run deploy` (stage `dev`), `npm run destroy` to remove it.
+- **Staging** deploys itself: every push to `master` runs "Deploy staging", which builds, tests, deploys `LongTweet-staging` through the staging roles, then runs the live eval (`npm run eval:staging`): sign up a throwaway account, publish, read the page through CloudFront, check it, delete it, wait for the 404, delete the account. To redeploy without a new commit, run the workflow from the Actions tab.
+- **Your own dev stack** from your laptop: `npm run deploy` (stage `dev-<you>`), `npm run destroy` to remove it. Dev stages use the default bootstrap roles and need no alarm email.
+- **Synthesizing staging or production locally** (no deploy): `LONGTWEET_ALLOW_NO_ALARM_EMAIL=yes npm run synth -- --stage staging`.
 - **Production is never deployed from a laptop.** Use the promote workflow.
 
 ## Promote
@@ -90,7 +124,7 @@ Done once per AWS account, by a person with admin access (for example through `a
 1. Find the commit on `master` whose "Deploy staging" run is green (deploy and eval both passed).
 2. Actions, "Promote to production", Run workflow from `master`, paste the full 40-character SHA.
 3. The workflow checks that the commit is on `master` and passed staging, then waits for a required reviewer to approve the `production` environment.
-4. After approval it deploys that exact commit to `LongTweet-production` and runs a read-only smoke check (GET only): the home page, `/api/config`, and that an unknown post id returns 404. Set the repository variable `PRODUCTION_SMOKE_POST_PATH` (for example `/abc123XYZ`) to also read one real post.
+4. After approval it deploys that exact commit to `LongTweet-production` and runs a read-only smoke check (GET only, fixed paths, fixed labels in the log): the home page and its HSTS header, `/api/config` reporting `production`, `/api/health`, the synthetic fixture page `/lt-health`, and a 404 for an unknown post id. It never reads a real post.
 
 ## Roll back
 
@@ -236,7 +270,23 @@ The Lambda reads the X consumer key and secret from SSM Parameter Store (SecureS
 
 ## Alarms
 
-Every alarm emails `LongTweet-<stage>-alarms` when it fires and again when it clears. Missing data (no traffic) never fires an alarm.
+Every alarm emails `LongTweet-<stage>-alarms` when it fires and again when it clears. For the traffic alarms, missing data (no traffic) never fires an alarm; for the two health checks, missing data counts as failing.
+
+### site-health-check
+
+Route 53 could not read the synthetic page `/lt-health` through CloudFront for 2 minutes. Readers cannot read posts.
+
+1. `curl -sI "$SITE_URL/lt-health" | head -1`. A 404 means S3 refused the read (the 403 is shown to readers as 404): check the bucket policy and origin access control from the last deploy, and that `posts/lt-health` exists (the monitoring stack writes it on every deploy).
+2. A 5xx or timeout: CloudFront or S3 trouble; check the AWS Health Dashboard. Right after a deploy, the routing function may be broken: roll back.
+3. Route 53, Health checks, the check's "Monitoring" tab shows which regions fail. One region alone is usually that region's network, and the alarm needs all of them to agree before it fires.
+
+### api-health-check
+
+Route 53 could not get a 2xx from `/api/health` through CloudFront, API Gateway and the Lambda for 2 minutes. Sign-in and publishing are down, even if nobody is trying right now.
+
+1. `curl -s "$SITE_URL/api/health"`, then the "Recent failures" query above.
+2. Right after a deploy: roll back.
+3. Throttling or errors: follow lambda-throttles or lambda-errors.
 
 ### lambda-errors
 
@@ -287,11 +337,21 @@ More than 2% of reader requests failed with 5xx in 2 of 3 five-minute periods (o
 
 ### dynamodb-throttles
 
-DynamoDB throttled a read or write. The table is on-demand, so this should not happen.
+DynamoDB throttled a read or write in the last 10 minutes. The table is on-demand, so this should not happen.
 
-1. CloudWatch Contributor Insights is off by default; turn it on for the table briefly to find the hot key, then turn it off.
-2. A rate-limit counter key under heavy traffic from one source is the likely cause. It protects the service; if it continues, block the source with an AWS WAF rule.
-3. Check the table's on-demand maximum throughput setting, if one is set.
+Diagnose with aggregate numbers only (no tool that records keys, such as Contributor Insights, because keys include post ids and user ids):
+
+1. Dashboard, "DynamoDB: throttled requests by operation": which operation (GetItem, PutItem, UpdateItem, DeleteItem, Query) is throttled, and since when.
+2. Dashboard, "Writes: API requests, 4xx, 5xx", and this Logs Insights query, to see which API route the load comes from:
+
+   ```
+   filter msg = "request"
+   | stats count() as requests by route, status, bin(5m)
+   | sort requests desc
+   ```
+
+3. Many sign-in attempts or publishes from somewhere: the app's rate limiter updates one counter per source, which can make that counter hot. The limiter protects the service; if it continues, block the source with an AWS WAF rate-based rule on the distribution (WAF is billed separately).
+4. Check the table's on-demand maximum throughput setting, if one is set.
 
 ### dynamodb-system-errors
 
