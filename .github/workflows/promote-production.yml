@@ -6,7 +6,10 @@
 #    rules (required reviewers, master only) are what make a person approve
 #    every production change. Set them up once: docs/runbook.md#one-time-setup.
 # 3. It deploys that exact commit, then runs a read-only smoke check (GET
-#    requests only; it never signs in, publishes or deletes).
+#    requests only, fixed synthetic paths; it never signs in, publishes,
+#    deletes or reads a real post).
+# 4. The production AWS role trusts only this workflow file on master in the
+#    production environment (a customized GitHub OIDC subject claim).
 #
 # To roll back, run this again with an older commit that passed staging.
 name: Promote to production
@@ -86,17 +89,23 @@ jobs:
           [ -n "$staging_run" ] || fail "Commit $SHA has no \"Deploy staging\" run where the deploy and live eval succeeded."
 
           # The approval below is only real if the production environment
-          # still has required reviewers. If it was deleted, GitHub would
-          # recreate it without any, so refuse instead.
+          # still has its protection. If it was deleted, GitHub would recreate
+          # it without any, so every rule is checked and anything missing fails.
+          setup="docs/runbook.md#one-time-setup"
           env_json="$(gh api "repos/${GITHUB_REPOSITORY}/environments/production")" \
-            || fail "Could not read the production environment. It must exist with required reviewers: docs/runbook.md#one-time-setup"
+            || fail "Could not read the production environment. It must exist with its protection rules: $setup"
           reviewers="$(jq '[.protection_rules[]? | select(.type == "required_reviewers") | .reviewers[]?] | length' <<<"$env_json")"
-          [ "$reviewers" -gt 0 ] || fail "The production environment has no required reviewers. Add them before promoting: docs/runbook.md#one-time-setup"
-          jq -e '.deployment_branch_policy != null' <<<"$env_json" > /dev/null \
-            || fail "The production environment does not limit deployment branches. Limit it to master: docs/runbook.md#one-time-setup"
-          if [ "$(jq -r '.can_admins_bypass' <<<"$env_json")" = "true" ]; then
-            echo "::warning::Admins can bypass the production approval. Turn that off in the environment settings."
-          fi
+          [ "$reviewers" -gt 0 ] || fail "The production environment has no required reviewers: $setup"
+          [ "$(jq -r '.can_admins_bypass' <<<"$env_json")" = "false" ] \
+            || fail "Admins can bypass the production approval. Turn off \"Allow administrators to bypass\": $setup"
+          jq -e '.deployment_branch_policy.custom_branch_policies == true and .deployment_branch_policy.protected_branches == false' \
+            <<<"$env_json" > /dev/null \
+            || fail "The production environment must deploy from selected branches only: $setup"
+          branches_json="$(gh api "repos/${GITHUB_REPOSITORY}/environments/production/deployment-branch-policies")" \
+            || fail "Could not read the production deployment branch policies. Try again later."
+          jq -e '[.branch_policies[] | {name, type: (.type // "branch")}] == [{"name": "master", "type": "branch"}]' \
+            <<<"$branches_json" > /dev/null \
+            || fail "The production environment must allow exactly one branch, master (no patterns, no tags): $setup"
 
           echo "sha=$SHA" >> "$GITHUB_OUTPUT"
           echo "staging_run=$staging_run" >> "$GITHUB_OUTPUT"
@@ -119,12 +128,18 @@ jobs:
       contents: read
       id-token: write # to request the GitHub OIDC token for AWS
     steps:
-      - name: Check the production role is configured
+      - name: Check the production role and alarm email are configured
         env:
-          ROLE_ARN: ${{ vars.AWS_PRODUCTION_ROLE_ARN || secrets.AWS_PRODUCTION_ROLE_ARN }}
+          # Both live in the production environment, so they disappear with it.
+          ROLE_ARN: ${{ vars.AWS_PRODUCTION_ROLE_ARN }}
+          ALARM_EMAIL: ${{ secrets.LONGTWEET_ALARM_EMAIL }}
         run: |
           if [ -z "$ROLE_ARN" ]; then
-            echo "::error::AWS_PRODUCTION_ROLE_ARN is not set, so production cannot be deployed. Setup: docs/runbook.md#one-time-setup"
+            echo "::error::AWS_PRODUCTION_ROLE_ARN is not set on the production environment. Setup: docs/runbook.md#one-time-setup"
+            exit 1
+          fi
+          if [ -z "$ALARM_EMAIL" ]; then
+            echo "::error::LONGTWEET_ALARM_EMAIL is not set on the production environment. Setup: docs/runbook.md#one-time-setup"
             exit 1
           fi
 
@@ -147,13 +162,14 @@ jobs:
       - name: Get short-lived AWS credentials (OIDC)
         uses: aws-actions/configure-aws-credentials@45666896f5d8e0f10ae255413f3a4cdd03bdc8f5 # v6.3.1
         with:
-          role-to-assume: ${{ vars.AWS_PRODUCTION_ROLE_ARN || secrets.AWS_PRODUCTION_ROLE_ARN }}
+          role-to-assume: ${{ vars.AWS_PRODUCTION_ROLE_ARN }}
           role-session-name: longtweet-production-${{ github.run_id }}
           aws-region: ${{ env.AWS_REGION }}
 
       - name: Deploy ${{ env.STACK }}
         env:
           LONGTWEET_ALLOW_PRODUCTION_DEPLOY: 'yes'
+          LONGTWEET_ALARM_EMAIL: ${{ secrets.LONGTWEET_ALARM_EMAIL }}
         run: |
           npx cdk deploy "$STACK" -c stage="$STAGE" \
             --require-approval never \
@@ -172,40 +188,40 @@ jobs:
       - name: Read-only smoke check
         env:
           SITE_URL: ${{ steps.outputs.outputs.site_url }}
-          # Optional: a post path such as /abc123XYZ to read back. GET only.
-          SMOKE_POST_PATH: ${{ vars.PRODUCTION_SMOKE_POST_PATH }}
         run: |
           set -euo pipefail
           failures=0
 
-          # check <path> <expected status> [text the body must contain]
+          # check <label> <path> <expected status> [text the body must contain]
+          # Only fixed paths and labels: no real post is ever read or logged.
           # Retries for a few minutes while CloudFront rolls out the change.
           check() {
-            local path="$1" want="$2" needle="${3:-}" status=""
+            local label="$1" path="$2" want="$3" needle="${4:-}" status=""
             for _ in $(seq 1 12); do
               status="$(curl -sS -o body.txt -D headers.txt -w '%{http_code}' --max-time 15 "${SITE_URL}${path}" || true)"
               if [ "$status" = "$want" ] && { [ -z "$needle" ] || grep -qF -- "$needle" body.txt; }; then
-                echo "ok   GET ${path} -> ${status}"
-                echo "- ok: GET \`${path}\` returned ${status}" >> "$GITHUB_STEP_SUMMARY"
+                echo "ok   ${label} -> ${status}"
+                echo "- ok: ${label} returned ${status}" >> "$GITHUB_STEP_SUMMARY"
                 return 0
               fi
               sleep 15
             done
-            echo "::error::GET ${path} returned ${status}, expected ${want}${needle:+ with \"${needle}\"}"
-            echo "- failed: GET \`${path}\` returned ${status}, expected ${want}" >> "$GITHUB_STEP_SUMMARY"
+            echo "::error::${label} returned ${status}, expected ${want}"
+            echo "- failed: ${label} returned ${status}, expected ${want}" >> "$GITHUB_STEP_SUMMARY"
             failures=$((failures + 1))
           }
 
-          echo "### Smoke check of ${SITE_URL}" >> "$GITHUB_STEP_SUMMARY"
-          check / 200 '<html'
-          grep -qi '^strict-transport-security:' headers.txt || { echo "::error::Home page is missing Strict-Transport-Security"; failures=$((failures + 1)); }
-          check /api/config 200
-          jq -e . body.txt > /dev/null || { echo "::error::/api/config did not return JSON"; failures=$((failures + 1)); }
+          echo "### Smoke check" >> "$GITHUB_STEP_SUMMARY"
+          check "home page" / 200 '<html'
+          grep -qi '^strict-transport-security:' headers.txt || { echo "::error::home page is missing Strict-Transport-Security"; failures=$((failures + 1)); }
+          check "API config" /api/config 200
+          jq -e '.stage == "production"' body.txt > /dev/null || { echo "::error::API config does not report stage production"; failures=$((failures + 1)); }
+          check "API health" /api/health 200
+          # The synthetic page the monitoring stack keeps under posts/ (not a
+          # post): proves CloudFront, the router and S3 serve post pages.
+          check "fixture post page" /lt-health 200 'Long Tweet health check'
           # A well-formed post id that does not exist must be a clean 404.
-          check /smoke-404 404
-          if [ -n "${SMOKE_POST_PATH}" ]; then
-            check "${SMOKE_POST_PATH}" 200 'noindex'
-          fi
+          check "unknown post id" /smoke-404 404
 
           if [ "$failures" -gt 0 ]; then
             echo "::error::Smoke check failed (${failures}). See docs/runbook.md#roll-back"

@@ -76,6 +76,9 @@ jobs:
       - run: npm test
       - run: npm run build
       - name: Synthesize the staging stack (no AWS credentials needed)
+        env:
+          # Synth only: the alarm email is a deploy-time secret.
+          LONGTWEET_ALLOW_NO_ALARM_EMAIL: 'yes'
         run: npx cdk synth "$STACK" -c stage="$STAGE" --quiet
 
   deploy:
@@ -112,6 +115,9 @@ jobs:
           aws-region: ${{ env.AWS_REGION }}
 
       - name: Deploy ${{ env.STACK }}
+        env:
+          # From the staging environment's secrets; the deploy fails without it.
+          LONGTWEET_ALARM_EMAIL: ${{ secrets.LONGTWEET_ALARM_EMAIL }}
         run: |
           npx cdk deploy "$STACK" -c stage="$STAGE" \
             --require-approval never \
@@ -140,7 +146,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: eval-staging-${{ github.sha }}
+          name: eval-staging-${{ github.sha }}-attempt-${{ github.run_attempt }}
           path: eval-results/
           # The eval always writes a trace; a missing one is a failure.
           if-no-files-found: error

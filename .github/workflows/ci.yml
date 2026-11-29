@@ -42,6 +42,9 @@ jobs:
     env:
       # No AWS credentials here: synth must work without an account.
       AWS_EC2_METADATA_DISABLED: 'true'
+      # Synth only, never a deploy: staging and production otherwise refuse
+      # to synthesize without an alarm email (a deploy-time secret).
+      LONGTWEET_ALLOW_NO_ALARM_EMAIL: 'yes'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
