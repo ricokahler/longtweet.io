@@ -27,9 +27,11 @@ import * as dynamodb from 'aws-cdk-lib/aws-dynamodb';
 import * as iam from 'aws-cdk-lib/aws-iam';
 import * as lambda from 'aws-cdk-lib/aws-lambda';
 import * as logs from 'aws-cdk-lib/aws-logs';
+import * as route53 from 'aws-cdk-lib/aws-route53';
 import * as s3 from 'aws-cdk-lib/aws-s3';
 import * as sns from 'aws-cdk-lib/aws-sns';
 import * as subscriptions from 'aws-cdk-lib/aws-sns-subscriptions';
+import * as cr from 'aws-cdk-lib/custom-resources';
 import { Construct } from 'constructs';
 
 /** CloudFront publishes metrics only here, with the dimension Region=Global. */
@@ -64,6 +66,32 @@ export const DEFAULT_PUBLISH_FILTER_PATTERN: logs.IFilterPattern = logs.FilterPa
   logs.FilterPattern.numberValue('$.status', '=', 201),
 );
 
+/**
+ * A synthetic page stored where post pages live (posts/<id>) and read through
+ * CloudFront by a Route 53 health check. It is not a post: no account owns
+ * it, it has no record in the table, and it says so. The id has the shape of
+ * a post id, so the request takes the same path a reader's does.
+ */
+export const HEALTH_FIXTURE_ID = 'lt-health';
+export const HEALTH_FIXTURE_TEXT = 'Long Tweet health check. This page is not a post.';
+const HEALTH_FIXTURE_HTML =
+  '<!doctype html><html lang="en"><head><meta charset="utf-8">' +
+  '<meta name="robots" content="noindex, nofollow"><title>Long Tweet health check</title>' +
+  `</head><body><p>${HEALTH_FIXTURE_TEXT}</p></body></html>`;
+
+/** The API route the API health check calls (no auth, no storage). */
+export const API_HEALTH_PATH = '/api/health';
+
+/**
+ * Route 53 health checkers in three regions: enough to tell an outage from
+ * one checker's network trouble, and fewer requests than the default (all
+ * regions). Route 53 health check metrics exist only in us-east-1.
+ */
+export const HEALTH_CHECK_REGIONS = ['us-east-1', 'us-west-2', 'eu-west-1'];
+
+/** Stages that must have someone to tell when an alarm fires. */
+export const ALARM_EMAIL_REQUIRED_STAGES = ['staging', 'production'];
+
 export interface MonitoringProps {
   /** Stage name, such as staging or production. Used in every name. */
   readonly stage: string;
@@ -92,9 +120,22 @@ export interface MonitoringProps {
   readonly distribution: cloudfront.IDistribution;
   /**
    * Where alarm and budget notifications go. When unset the topic has no
-   * subscription and nobody is told; set it for any stage people rely on.
+   * subscription and nobody is told. `monitorStack` requires it for staging
+   * and production (see `resolveAlarmEmail`).
    */
   readonly alarmEmail?: string;
+  /**
+   * The host the health checks call: the custom domain if the stage has one.
+   * @default the distribution's cloudfront.net domain
+   */
+  readonly siteDomainName?: string;
+  /**
+   * Route 53 health checks on the fixture page and the API health route,
+   * with alarms that treat missing data as failing. They cost a little each
+   * month (docs/cost.md).
+   * @default true
+   */
+  readonly healthChecks?: boolean;
   /**
    * Monthly cost budget in US dollars. AWS Budgets tracks the whole AWS
    * account, so when stages share an account set it on one stage only.
@@ -122,6 +163,8 @@ export interface AlarmSpec {
   readonly datapointsToAlarm: number;
   /** Why this threshold. Goes into the alarm description and the email. */
   readonly reason: string;
+  /** @default NOT_BREACHING: no traffic is not an outage. */
+  readonly treatMissingData?: cloudwatch.TreatMissingData;
 }
 
 const FIVE_MINUTES = Duration.minutes(5);
@@ -135,6 +178,8 @@ export class Monitoring extends Construct {
   public readonly budget?: budgets.CfnBudget;
   /** Successful publishes, counted from the Lambda logs. */
   public readonly publishesMetric: cloudwatch.Metric;
+  /** Route 53 health checks, keyed by alarm id. */
+  public readonly healthChecks: Record<string, route53.CfnHealthCheck> = {};
 
   private readonly prefix: string;
 
@@ -235,6 +280,9 @@ export class Monitoring extends Construct {
 
     const timeout = resolveTimeout(props);
     const specs = buildAlarmSpecs(props, timeout);
+    if (props.healthChecks ?? true) {
+      specs.push(...this.createHealthChecks(props));
+    }
     for (const spec of specs) {
       this.alarms[spec.id] = this.createAlarm(spec);
     }
@@ -265,12 +313,109 @@ export class Monitoring extends Construct {
       evaluationPeriods: spec.evaluationPeriods,
       datapointsToAlarm: spec.datapointsToAlarm,
       // No traffic is not an outage for this site; quiet hours are normal.
-      treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
+      // Health checks say otherwise: no data from them means no checks ran.
+      treatMissingData: spec.treatMissingData ?? cloudwatch.TreatMissingData.NOT_BREACHING,
     });
     const action = new cwActions.SnsAction(this.topic);
     alarm.addAlarmAction(action);
     alarm.addOkAction(action);
     return alarm;
+  }
+
+  /**
+   * Synthetic checks that do not depend on traffic. The rate alarms need a
+   * minimum number of requests, so on a quiet night a full outage, or a bucket
+   * policy that makes S3 answer 403 (which readers see as 404), would stay
+   * green. These checks call the site every 30 seconds from three regions.
+   */
+  private createHealthChecks(props: MonitoringProps): AlarmSpec[] {
+    const fixtureKey = `posts/${HEALTH_FIXTURE_ID}`;
+    // Writes the fixture page on every deploy and removes it with the stack.
+    const object = {
+      service: 'S3',
+      action: 'putObject',
+      parameters: {
+        Bucket: props.bucket.bucketName,
+        Key: fixtureKey,
+        Body: HEALTH_FIXTURE_HTML,
+        ContentType: 'text/html; charset=utf-8',
+        CacheControl: 'public, max-age=60',
+      },
+      physicalResourceId: cr.PhysicalResourceId.of(fixtureKey),
+    };
+    new cr.AwsCustomResource(this, 'HealthFixture', {
+      onCreate: object,
+      onUpdate: object,
+      onDelete: {
+        service: 'S3',
+        action: 'deleteObject',
+        parameters: { Bucket: props.bucket.bucketName, Key: fixtureKey },
+      },
+      policy: cr.AwsCustomResourcePolicy.fromStatements([
+        new iam.PolicyStatement({
+          actions: ['s3:PutObject', 's3:DeleteObject'],
+          resources: [props.bucket.arnForObjects(fixtureKey)],
+        }),
+      ]),
+      installLatestAwsSdk: false,
+      logGroup: new logs.LogGroup(this, 'HealthFixtureLogs', {
+        retention: logs.RetentionDays.ONE_MONTH,
+      }),
+    });
+
+    const host = props.siteDomainName ?? props.distribution.distributionDomainName;
+    const check = (id: string, path: string) => {
+      const healthCheck = new route53.CfnHealthCheck(this, `HealthCheck-${id}`, {
+        healthCheckConfig: {
+          type: 'HTTPS',
+          fullyQualifiedDomainName: host,
+          port: 443,
+          resourcePath: path,
+          enableSni: true,
+          requestInterval: 30,
+          failureThreshold: 3,
+          regions: HEALTH_CHECK_REGIONS,
+        },
+        healthCheckTags: [{ key: 'Name', value: `${this.prefix}-${id}` }],
+      });
+      this.healthChecks[id] = healthCheck;
+      return new cloudwatch.Metric({
+        namespace: 'AWS/Route53',
+        metricName: 'HealthCheckStatus',
+        dimensionsMap: { HealthCheckId: healthCheck.attrHealthCheckId },
+        region: CLOUDFRONT_METRICS_REGION,
+        statistic: cloudwatch.Stats.MINIMUM,
+        period: Duration.minutes(1),
+      });
+    };
+    const LT = cloudwatch.ComparisonOperator.LESS_THAN_THRESHOLD;
+    const BREACHING = cloudwatch.TreatMissingData.BREACHING;
+    return [
+      {
+        id: 'site-health-check',
+        title: 'Reads: the synthetic page is failing through CloudFront for 2 minutes',
+        metric: check('site-health-check', `/${HEALTH_FIXTURE_ID}`),
+        threshold: 1,
+        comparisonOperator: LT,
+        evaluationPeriods: 2,
+        datapointsToAlarm: 2,
+        treatMissingData: BREACHING,
+        reason:
+          'Route 53 reads a synthetic page under posts/ through CloudFront, the routing function and S3 every 30 seconds from 3 regions; it must return 2xx. This fires on a full outage or a broken bucket policy at any traffic level, which the rate alarms cannot. Missing data counts as failing.',
+      },
+      {
+        id: 'api-health-check',
+        title: 'Writes: GET /api/health is failing through CloudFront for 2 minutes',
+        metric: check('api-health-check', API_HEALTH_PATH),
+        threshold: 1,
+        comparisonOperator: LT,
+        evaluationPeriods: 2,
+        datapointsToAlarm: 2,
+        treatMissingData: BREACHING,
+        reason:
+          'Route 53 calls GET /api/health through CloudFront, API Gateway and the Lambda every 30 seconds from 3 regions; it must return 2xx. Sign-in and publishing are down when this fails, even if nobody is trying. Missing data counts as failing.',
+      },
+    ];
   }
 
   private createBudget(stage: string, amountUsd: number): budgets.CfnBudget {
@@ -501,6 +646,50 @@ export class Monitoring extends Construct {
       }),
     );
 
+    // Health checks, and throttles split by operation: aggregate numbers that
+    // show where pressure is without recording any key, post id or user.
+    const healthMetrics = Object.entries(this.healthChecks).map(
+      ([id, check]) =>
+        new cloudwatch.Metric({
+          namespace: 'AWS/Route53',
+          metricName: 'HealthCheckStatus',
+          dimensionsMap: { HealthCheckId: check.attrHealthCheckId },
+          region: CLOUDFRONT_METRICS_REGION,
+          statistic: cloudwatch.Stats.MINIMUM,
+          period: Duration.minutes(1),
+          label: id,
+        }),
+    );
+    dashboard.addWidgets(
+      healthMetrics.length > 0
+        ? new cloudwatch.GraphWidget({
+            title: 'Health checks (1 = healthy)',
+            width: 12,
+            height: h,
+            left: healthMetrics,
+            leftYAxis: { min: 0, max: 1 },
+          })
+        : new cloudwatch.TextWidget({
+            width: 12,
+            height: h,
+            markdown: '### Health checks\nHealth checks are off for this stage.',
+          }),
+      new cloudwatch.GraphWidget({
+        title: 'DynamoDB: throttled requests by operation',
+        width: 12,
+        height: h,
+        left: DYNAMODB_OPERATIONS.map((operation) =>
+          table.metric('ThrottledRequests', {
+            dimensionsMap: { TableName: table.tableName, Operation: operation },
+            statistic: cloudwatch.Stats.SUM,
+            period: FIVE_MINUTES,
+            label: operation,
+          }),
+        ),
+        leftYAxis: { min: 0 },
+      }),
+    );
+
     dashboard.addWidgets(
       new cloudwatch.AlarmStatusWidget({
         title: 'Alarms',
@@ -713,9 +902,9 @@ function s3Metric(
 export interface MonitoredStack extends Construct {
   readonly config: {
     readonly stage: string;
-    readonly alarmEmail?: string;
     readonly monthlyBudgetUsd?: number;
     readonly cloudFrontAdditionalMetrics?: boolean;
+    readonly domain?: { readonly name: string };
   };
   readonly fn: lambda.IFunction;
   readonly logGroup: logs.ILogGroup;
@@ -723,6 +912,51 @@ export interface MonitoredStack extends Construct {
   readonly table: dynamodb.ITable;
   readonly bucket: s3.IBucket;
   readonly distribution: cloudfront.IDistribution;
+}
+
+const EMAIL_PATTERN = /^[^@\s]+@[^@\s]+\.[^@\s]+$/;
+
+/**
+ * The alarm email for a stage. It is never committed (this repository is
+ * public): it comes from `-c alarmEmail=...` or the LONGTWEET_ALARM_EMAIL
+ * environment variable, which the deploy workflows set from a GitHub secret.
+ *
+ * Staging and production refuse to synthesize without one, so a deploy can
+ * never create alarms that tell nobody. Synthesizing without deploying (CI)
+ * opts out explicitly with LONGTWEET_ALLOW_NO_ALARM_EMAIL=yes or
+ * `-c allowNoAlarmEmail=true`.
+ */
+export function resolveAlarmEmail(
+  scope: Construct,
+  stage: string,
+  env: NodeJS.ProcessEnv = process.env,
+): string | undefined {
+  const fromContext: unknown = scope.node.tryGetContext('alarmEmail');
+  const email =
+    (typeof fromContext === 'string' && fromContext.trim()) ||
+    env.LONGTWEET_ALARM_EMAIL?.trim() ||
+    undefined;
+  if (email !== undefined) {
+    if (!EMAIL_PATTERN.test(email)) {
+      throw new Error(`Monitoring: the alarm email for ${stage} is not an email address.`);
+    }
+    return email;
+  }
+  if (!ALARM_EMAIL_REQUIRED_STAGES.includes(stage)) return undefined;
+  const allowMissing =
+    env.LONGTWEET_ALLOW_NO_ALARM_EMAIL === 'yes' ||
+    String(scope.node.tryGetContext('allowNoAlarmEmail') ?? '') === 'true';
+  if (!allowMissing) {
+    throw new Error(
+      `Monitoring: ${stage} needs an alarm email. Set LONGTWEET_ALARM_EMAIL (or -c alarmEmail=...). ` +
+        'To synthesize without deploying, set LONGTWEET_ALLOW_NO_ALARM_EMAIL=yes.',
+    );
+  }
+  Annotations.of(scope).addWarningV2(
+    'longtweet:monitoring-no-alarm-email',
+    `Monitoring: ${stage} has no alarm email. Fine for a synth check, never for a deploy.`,
+  );
+  return undefined;
 }
 
 /**
@@ -739,8 +973,9 @@ export function monitorStack(stack: MonitoredStack): Monitoring {
     table: stack.table,
     bucket: stack.bucket,
     distribution: stack.distribution,
-    alarmEmail: config.alarmEmail,
+    alarmEmail: resolveAlarmEmail(stack, config.stage),
     monthlyBudgetUsd: config.monthlyBudgetUsd,
     cloudFrontAdditionalMetrics: config.cloudFrontAdditionalMetrics ?? false,
+    siteDomainName: config.domain?.name,
   });
 }

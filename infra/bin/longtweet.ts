@@ -1,6 +1,10 @@
 import { App } from 'aws-cdk-lib';
 import { DEPLOY_REGION, PRODUCTION_STAGE, stackName, stageConfig } from '../config';
-import { GitHubOidcStack } from '../lib/github-oidc-stack';
+import {
+  applyDeployGuardrails,
+  deployAccessSynthesizer,
+  GitHubOidcStack,
+} from '../lib/github-oidc-stack';
 import { LongTweetStack } from '../lib/longtweet-stack';
 import { monitorStack } from '../lib/monitoring';
 
@@ -28,7 +32,7 @@ if (stage === PRODUCTION_STAGE && process.env.LONGTWEET_ALLOW_PRODUCTION_DEPLOY 
   );
 }
 
-new LongTweetStack(app, stackName(stage), {
+const stack = new LongTweetStack(app, stackName(stage), {
   config,
   description: `Long Tweet (${stage}): on-demand static site generation on S3 and CloudFront`,
   // Every stage lives in us-east-1, where CloudFront certificates and
@@ -37,10 +41,15 @@ new LongTweetStack(app, stackName(stage), {
   env: { account: process.env.CDK_DEFAULT_ACCOUNT, region: DEPLOY_REGION },
   tags: { project: 'longtweet', stage },
   monitoring: monitorStack,
+  // Staging and production deploy through their own scoped roles, with a
+  // permissions boundary on every role (see infra/lib/github-oidc-stack.ts).
+  synthesizer: deployAccessSynthesizer(stage),
 });
+applyDeployGuardrails(stack, stage);
 
-// GitHub Actions deploy roles (OIDC, no stored AWS keys). Deployed by hand,
-// once per AWS account, and only defined when asked for:
+// GitHub Actions deploy access and IAM guardrails (OIDC, no stored AWS keys).
+// Deployed by hand with your own credentials, once per AWS account, before
+// `cdk bootstrap`, and only defined when asked for:
 //   npx cdk deploy LongTweet-GitHubOidc -c githubEnvironments=staging
 // See docs/runbook.md, "One-time setup".
 const githubEnvironments = app.node.tryGetContext('githubEnvironments') as string | undefined;

@@ -15,10 +15,14 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { DEPLOY_REGION, stackName, stageConfig } from '../config';
 import { LongTweetStack } from '../lib/longtweet-stack';
 import {
+  API_HEALTH_PATH,
   DYNAMODB_OPERATIONS,
+  HEALTH_CHECK_REGIONS,
+  HEALTH_FIXTURE_ID,
   Monitoring,
   type MonitoringProps,
   monitorStack,
+  resolveAlarmEmail,
   RUNBOOK_URL,
 } from '../lib/monitoring';
 
@@ -120,7 +124,9 @@ function dashboardBody(template: Template): string {
   return JSON.stringify(props.DashboardBody);
 }
 
+const HEALTH_ALARM_IDS = ['site-health-check', 'api-health-check'];
 const ALARM_IDS = [
+  ...HEALTH_ALARM_IDS,
   'lambda-errors',
   'lambda-throttles',
   'lambda-duration-near-timeout',
@@ -142,7 +148,10 @@ describe('Monitoring', () => {
       expect(alarm.AlarmDescription).toContain(`${RUNBOOK_URL}#${id}`);
       // Title plus a written reason, not just a name.
       expect(alarm.AlarmDescription.length).toBeGreaterThan(120);
-      expect(alarm.TreatMissingData).toBe('notBreaching');
+      // Health checks run all the time, so no data from them means failure.
+      expect(alarm.TreatMissingData).toBe(
+        HEALTH_ALARM_IDS.includes(id) ? 'breaching' : 'notBreaching',
+      );
       expect(alarm.AlarmActions).toEqual(topicRef);
       expect(alarm.OKActions).toEqual(topicRef);
     }
@@ -377,6 +386,67 @@ describe('Monitoring', () => {
     expect(dashboardBody(template)).toContain('CacheHitRate');
   });
 
+  it('checks a synthetic post page and the API through CloudFront, whatever the traffic', () => {
+    const { template, stack } = synth();
+    template.resourceCountIs('AWS::Route53::HealthCheck', 2);
+    const checks = Object.values(
+      template.findResources('AWS::Route53::HealthCheck') as Record<
+        string,
+        { Properties: { HealthCheckConfig: Record<string, unknown> } }
+      >,
+    ).map((r) => r.Properties.HealthCheckConfig);
+    expect(checks.map((c) => c.ResourcePath).sort()).toEqual(
+      [API_HEALTH_PATH, `/${HEALTH_FIXTURE_ID}`].sort(),
+    );
+    for (const c of checks) {
+      expect(c).toMatchObject({
+        Type: 'HTTPS',
+        Port: 443,
+        EnableSNI: true,
+        RequestInterval: 30,
+        FailureThreshold: 3,
+        Regions: HEALTH_CHECK_REGIONS,
+      });
+      // The distribution's own domain when the stage has no custom domain.
+      expect(JSON.stringify(c.FullyQualifiedDomainName)).toContain('DomainName');
+    }
+    for (const id of HEALTH_ALARM_IDS) {
+      const alarm = alarmByName(template, `LongTweet-test-${id}`);
+      expect(alarm).toMatchObject({
+        Namespace: 'AWS/Route53',
+        MetricName: 'HealthCheckStatus',
+        Statistic: 'Minimum',
+        Period: 60,
+        Threshold: 1,
+        ComparisonOperator: 'LessThanThreshold',
+        EvaluationPeriods: 2,
+        DatapointsToAlarm: 2,
+        TreatMissingData: 'breaching',
+      });
+    }
+    // The fixture is written where post pages live, by a role that can write
+    // that one key and nothing else.
+    const fixture = JSON.stringify(template.findResources('Custom::AWS'));
+    expect(fixture).toContain(`posts/${HEALTH_FIXTURE_ID}`);
+    expect(fixture).toContain('putObject');
+    const policies = JSON.stringify(template.findResources('AWS::IAM::Policy'));
+    expect(policies).toContain(`/posts/${HEALTH_FIXTURE_ID}`);
+    expect(stack.node.tryFindChild('Monitoring')).toBeDefined();
+  });
+
+  it('points the health checks at the custom domain when there is one', () => {
+    const { template } = synth({ siteDomainName: 'staging.example.com' });
+    template.allResourcesProperties('AWS::Route53::HealthCheck', {
+      HealthCheckConfig: Match.objectLike({ FullyQualifiedDomainName: 'staging.example.com' }),
+    });
+  });
+
+  it('can leave the health checks out', () => {
+    const { template } = synth({ healthChecks: false });
+    template.resourceCountIs('AWS::Route53::HealthCheck', 0);
+    template.resourceCountIs('AWS::CloudWatch::Alarm', ALARM_IDS.length - 2);
+  });
+
   it('rejects a stage name that would make invalid resource names', () => {
     expect(() => synth({ stage: 'my stage' })).toThrow(/stage/);
   });
@@ -402,8 +472,8 @@ describe('monitorStack on the real app stack', () => {
   afterAll(() => rmSync(webAssetsDir, { recursive: true, force: true }));
 
   it('attaches to LongTweetStack through its monitoring hook, with the stage config', () => {
-    const app = new App();
-    const config = { ...stageConfig('staging'), alarmEmail: 'ops@example.com' };
+    const app = new App({ context: { alarmEmail: 'ops@example.com' } });
+    const config = stageConfig('staging');
     const stack = new LongTweetStack(app, stackName('staging'), {
       config,
       webAssetsDir,
@@ -429,5 +499,59 @@ describe('monitorStack on the real app stack', () => {
     });
     template.hasResourceProperties('AWS::SNS::Subscription', { Endpoint: 'ops@example.com' });
     template.resourceCountIs('AWS::CloudFront::MonitoringSubscription', 0);
+  });
+});
+
+describe('resolveAlarmEmail', () => {
+  const scope = (context: Record<string, string> = {}) =>
+    new Stack(new App({ context }), 'S', { env: { account: '111111111111', region: 'us-east-1' } });
+
+  it('requires an email for staging and production, from context or the environment', () => {
+    for (const stage of ['staging', 'production']) {
+      expect(() => resolveAlarmEmail(scope(), stage, {})).toThrow(/needs an alarm email/);
+      expect(resolveAlarmEmail(scope({ alarmEmail: 'a@example.com' }), stage, {})).toBe(
+        'a@example.com',
+      );
+      expect(resolveAlarmEmail(scope(), stage, { LONGTWEET_ALARM_EMAIL: 'b@example.com' })).toBe(
+        'b@example.com',
+      );
+    }
+  });
+
+  it('lets a synth-only run go without one, explicitly, with a warning', () => {
+    const viaEnv = scope();
+    expect(resolveAlarmEmail(viaEnv, 'staging', { LONGTWEET_ALLOW_NO_ALARM_EMAIL: 'yes' })).toBe(
+      undefined,
+    );
+    Annotations.fromStack(viaEnv).hasWarning('*', Match.stringLikeRegexp('no alarm email'));
+    expect(resolveAlarmEmail(scope({ allowNoAlarmEmail: 'true' }), 'production', {})).toBe(
+      undefined,
+    );
+  });
+
+  it('does not require one for a personal dev stage, and rejects a malformed one', () => {
+    expect(resolveAlarmEmail(scope(), 'dev-rico', {})).toBe(undefined);
+    expect(() =>
+      resolveAlarmEmail(scope(), 'staging', { LONGTWEET_ALARM_EMAIL: 'not an email' }),
+    ).toThrow(/not an email address/);
+  });
+
+  it('makes monitorStack fail for staging without an email', () => {
+    const saved = { ...process.env };
+    delete process.env.LONGTWEET_ALARM_EMAIL;
+    delete process.env.LONGTWEET_ALLOW_NO_ALARM_EMAIL;
+    try {
+      const stack = scope();
+      expect(() =>
+        monitorStack(
+          Object.assign(stack, {
+            ...standIns(stack),
+            config: { stage: 'staging' },
+          }),
+        ),
+      ).toThrow(/needs an alarm email/);
+    } finally {
+      process.env = saved;
+    }
   });
 });

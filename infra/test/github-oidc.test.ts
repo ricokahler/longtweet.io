@@ -1,33 +1,55 @@
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
 import { App } from 'aws-cdk-lib';
 import { Annotations, Match, Template } from 'aws-cdk-lib/assertions';
-import { describe, expect, it } from 'vitest';
-import { GitHubOidcStack, type GitHubOidcStackProps } from '../lib/github-oidc-stack';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { DEPLOY_REGION, stackName, stageConfig } from '../config';
+import {
+  applyDeployGuardrails,
+  CFN_EXECUTION_POLICY_NAME,
+  deployAccessSynthesizer,
+  GitHubOidcStack,
+  type GitHubOidcStackProps,
+  LONGTWEET_SERVICES,
+  PERMISSIONS_BOUNDARY_NAME,
+} from '../lib/github-oidc-stack';
+import { LongTweetStack } from '../lib/longtweet-stack';
+import { monitorStack } from '../lib/monitoring';
 
 /** The parts of synthesized IAM resources the tests read. */
 interface Statement {
+  Sid?: string;
   Effect: string;
   Action: string | string[];
   Resource?: unknown;
   Principal?: unknown;
-  Condition?: unknown;
+  Condition?: Record<string, Record<string, unknown>>;
 }
 interface RoleProps {
   RoleName: string;
-  MaxSessionDuration: number;
-  ManagedPolicyArns?: unknown;
+  MaxSessionDuration?: number;
+  ManagedPolicyArns?: unknown[];
+  PermissionsBoundary?: unknown;
   AssumeRolePolicyDocument: { Statement: Statement[] };
+  Policies?: { PolicyName: string; PolicyDocument: { Statement: Statement[] } }[];
+}
+interface ManagedPolicyProps {
+  ManagedPolicyName: string;
+  PolicyDocument: { Statement: Statement[] };
 }
 interface PolicyProps {
+  Roles: unknown[];
   PolicyDocument: { Statement: Statement[] };
 }
 
-/** Both roles in one account, so the tests can check both side by side. */
+const ACCOUNT = '111111111111';
+
 function synth(props: Partial<GitHubOidcStackProps> = {}) {
   const app = new App();
   const stack = new GitHubOidcStack(app, 'LongTweet-GitHubOidc', {
-    env: { account: '111111111111', region: 'us-east-1' },
-    environments: ['staging', 'production'],
-    sharedAccount: true,
+    env: { account: ACCOUNT, region: 'us-east-1' },
+    environments: ['staging'],
     ...props,
   });
   return { stack, template: Template.fromStack(stack) };
@@ -38,18 +60,40 @@ function propsOf<T>(template: Template, type: string): T[] {
     (r) => r.Properties,
   );
 }
+const roles = (t: Template) => propsOf<RoleProps>(t, 'AWS::IAM::Role');
+const managedPolicies = (t: Template) => propsOf<ManagedPolicyProps>(t, 'AWS::IAM::ManagedPolicy');
 
-const roles = (template: Template) => propsOf<RoleProps>(template, 'AWS::IAM::Role');
-const policies = (template: Template) => propsOf<PolicyProps>(template, 'AWS::IAM::Policy');
-
-function onlyStatement(policy: PolicyProps | undefined): Statement {
-  expect(policy?.PolicyDocument.Statement).toHaveLength(1);
-  const statement = policy?.PolicyDocument.Statement[0];
-  if (!statement) throw new Error('no statement');
-  return statement;
+function role(t: Template, name: string): RoleProps {
+  const found = roles(t).filter((r) => r.RoleName === name);
+  expect(found, name).toHaveLength(1);
+  const [first] = found;
+  if (!first) throw new Error(name);
+  return first;
 }
+function managedPolicy(t: Template, name: string): ManagedPolicyProps {
+  const found = managedPolicies(t).filter((p) => p.ManagedPolicyName === name);
+  expect(found, name).toHaveLength(1);
+  const [first] = found;
+  if (!first) throw new Error(name);
+  return first;
+}
+function statement(statements: Statement[], sid: string): Statement {
+  const found = statements.find((s) => s.Sid === sid);
+  if (!found) throw new Error(`no statement ${sid}`);
+  return found;
+}
+const actions = (s: Statement) => (Array.isArray(s.Action) ? s.Action : [s.Action]);
+const json = (value: unknown) => JSON.stringify(value);
 
 describe('GitHubOidcStack', () => {
+  it('needs no CDK bootstrap, so it can create the policies bootstrap uses', () => {
+    const { template } = synth();
+    // CliCredentialsStackSynthesizer: no bootstrap version parameter or rule.
+    const body = template.toJSON() as Record<string, unknown>;
+    expect(body).not.toHaveProperty('Parameters.BootstrapVersion');
+    expect(body).not.toHaveProperty('Rules.CheckBootstrapVersion');
+  });
+
   it('creates the GitHub OIDC provider once, for the STS audience, and keeps it on delete', () => {
     const { template } = synth();
     template.resourceCountIs('AWS::IAM::OIDCProvider', 1);
@@ -60,126 +104,251 @@ describe('GitHubOidcStack', () => {
     template.hasResource('AWS::IAM::OIDCProvider', { DeletionPolicy: 'Retain' });
   });
 
-  it('creates one deploy role per environment, trusting only that environment of this repo', () => {
-    const { template, stack } = synth();
-    const all = roles(template);
-    expect(all.map((r) => r.RoleName).sort()).toEqual([
-      'longtweet-github-deploy-production',
-      'longtweet-github-deploy-staging',
-    ]);
-    for (const env of ['staging', 'production']) {
-      const role = all.find((r) => r.RoleName === `longtweet-github-deploy-${env}`);
-      expect(role?.AssumeRolePolicyDocument.Statement).toEqual([
-        {
-          Effect: 'Allow',
-          Action: 'sts:AssumeRoleWithWebIdentity',
-          Principal: { Federated: expect.anything() as unknown },
-          Condition: {
-            // Exact matches only: no StringLike, no wildcards.
-            StringEquals: {
-              'token.actions.githubusercontent.com:aud': 'sts.amazonaws.com',
-              'token.actions.githubusercontent.com:sub': `repo:ricokahler/longtweet.io:environment:${env}`,
-            },
+  it('trusts only the expected workflow file on master, in the matching environment', () => {
+    const { template } = synth({ environments: ['production'] });
+    const github = role(template, 'longtweet-github-deploy-production');
+    expect(github.AssumeRolePolicyDocument.Statement).toEqual([
+      {
+        Effect: 'Allow',
+        Action: 'sts:AssumeRoleWithWebIdentity',
+        Principal: { Federated: expect.anything() as unknown },
+        Condition: {
+          // Exact matches only: no StringLike, no wildcards.
+          StringEquals: {
+            'token.actions.githubusercontent.com:aud': 'sts.amazonaws.com',
+            'token.actions.githubusercontent.com:sub':
+              'repo:ricokahler/longtweet.io:environment:production:job_workflow_ref:ricokahler/longtweet.io/.github/workflows/promote-production.yml@refs/heads/master',
           },
         },
-      ]);
-      expect(role?.MaxSessionDuration).toBe(3600);
-      expect(stack.deployRoles[env]).toBeDefined();
-    }
+      },
+    ]);
+    expect(github.MaxSessionDuration).toBe(3600);
+    const staging = synth().template;
+    expect(
+      json(role(staging, 'longtweet-github-deploy-staging').AssumeRolePolicyDocument),
+    ).toContain(
+      'environment:staging:job_workflow_ref:ricokahler/longtweet.io/.github/workflows/deploy-staging.yml@refs/heads/master',
+    );
   });
 
-  it('lets a deploy role do nothing but assume the CDK bootstrap roles', () => {
+  it('lets the GitHub role assume only its stage deploy role and the file publishing role', () => {
     const { template } = synth();
-    const all = policies(template);
-    expect(all).toHaveLength(2);
-    for (const policy of all) {
-      const statement = onlyStatement(policy);
-      expect(statement.Effect).toBe('Allow');
-      expect(statement.Action).toEqual(['sts:AssumeRole', 'sts:TagSession']);
-      const resources = JSON.stringify(statement.Resource);
-      for (const kind of [
-        'deploy-role',
-        'file-publishing-role',
-        'image-publishing-role',
-        'lookup-role',
-      ]) {
-        expect(resources).toContain(`:role/cdk-hnb659fds-${kind}-`);
+    const policies = propsOf<PolicyProps>(template, 'AWS::IAM::Policy');
+    const forGithub = policies.filter((p) => json(p.Roles).includes('DeployRolestaging'));
+    expect(forGithub).toHaveLength(1);
+    const statements = forGithub[0]?.PolicyDocument.Statement ?? [];
+    expect(statements).toHaveLength(1);
+    const assume = statement(statements, 'AssumeStageDeployRoles');
+    expect(actions(assume)).toEqual(['sts:AssumeRole', 'sts:TagSession']);
+    const resources = json(assume.Resource);
+    expect(resources).toContain('CdkDeployRolestaging');
+    expect(resources).toContain(':role/cdk-hnb659fds-file-publishing-role-');
+    // Not the bootstrap deploy role (AdministratorAccess execution), lookup or images.
+    expect(resources).not.toMatch(/cdk-hnb659fds-(deploy|lookup|image-publishing)-role/);
+  });
+
+  it('scopes the CDK deploy role to the LongTweet-<env> stack and its own execution role', () => {
+    const { template } = synth();
+    const deploy = role(template, 'longtweet-cdk-deploy-staging');
+    expect(json(deploy.AssumeRolePolicyDocument)).toContain('DeployRolestaging');
+    expect(deploy.AssumeRolePolicyDocument.Statement).toHaveLength(1);
+    const statements = deploy.Policies?.[0]?.PolicyDocument.Statement ?? [];
+    const change = statement(statements, 'ChangeThisStackOnly');
+    expect(json(change.Resource)).toContain(':stack/LongTweet-staging/*');
+    expect(actions(change)).not.toContain('cloudformation:DeleteStack');
+    const pass = statement(statements, 'PassOnlyThisExecutionRole');
+    expect(json(pass.Resource)).toContain('ExecutionRolestaging');
+    expect(pass.Condition).toEqual({
+      StringEquals: { 'iam:PassedToService': 'cloudformation.amazonaws.com' },
+    });
+    // No statement allows every action, and nothing outside CloudFormation
+    // reads, staged templates, the bootstrap version and the key.
+    for (const s of statements) expect(actions(s)).not.toContain('*');
+    expect(json(statements)).not.toContain('iam:CreateRole');
+  });
+
+  it('runs CloudFormation as a role with the limited execution policy and the boundary', () => {
+    const { template } = synth();
+    const exec = role(template, 'longtweet-cfn-exec-staging');
+    expect(exec.AssumeRolePolicyDocument.Statement).toEqual([
+      {
+        Effect: 'Allow',
+        Action: 'sts:AssumeRole',
+        Principal: { Service: 'cloudformation.amazonaws.com' },
+      },
+    ]);
+    expect(json(exec.PermissionsBoundary)).toContain('PermissionsBoundary');
+    expect(json(exec.ManagedPolicyArns)).toContain('ExecutionPolicy');
+    expect(json(exec.ManagedPolicyArns)).not.toContain('AdministratorAccess');
+  });
+
+  it('allows only the services a stage uses, with IAM limited to the stage roles', () => {
+    const { template } = synth();
+    const policy = managedPolicy(template, CFN_EXECUTION_POLICY_NAME).PolicyDocument.Statement;
+    const services = statement(policy, 'LongTweetServices');
+    expect(actions(services).sort()).toEqual(LONGTWEET_SERVICES.map((s) => `${s}:*`).sort());
+    for (const s of policy) {
+      expect(actions(s)).not.toContain('*');
+      expect(actions(s)).not.toContain('iam:*');
+      if (actions(s).some((a) => a.startsWith('iam:'))) {
+        expect(json(s.Resource)).toContain(':role/LongTweet-*');
+        expect(json(s.Resource)).not.toBe('"*"');
       }
-      expect(statement.Resource).toHaveLength(4);
-      expect(resources).not.toMatch(/"\*"/);
     }
-    // No managed policies attached either.
-    for (const role of roles(template)) {
-      expect(role.ManagedPolicyArns).toBeUndefined();
+    expect(statement(policy, 'OnlyLambdaBasicExecution').Condition).toEqual({
+      ArnEquals: {
+        'iam:PolicyARN': 'arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole',
+      },
+    });
+    expect(statement(policy, 'PassStageRolesToLambda').Condition).toEqual({
+      StringEquals: { 'iam:PassedToService': 'lambda.amazonaws.com' },
+    });
+    expect(json(policy)).not.toMatch(/iam:Create(User|AccessKey|Policy)/);
+  });
+
+  it('builds a boundary that keeps itself on every new role and protects the guardrails', () => {
+    const { template } = synth();
+    const boundary = managedPolicy(template, PERMISSIONS_BOUNDARY_NAME).PolicyDocument.Statement;
+    expect(actions(statement(boundary, 'OnlyLongTweetServices')).sort()).toEqual(
+      [...LONGTWEET_SERVICES.map((s) => `${s}:*`), 'iam:*'].sort(),
+    );
+    const keep = statement(boundary, 'NewRolesKeepThisBoundary');
+    expect(keep.Effect).toBe('Deny');
+    expect(actions(keep)).toEqual(['iam:CreateRole', 'iam:PutRolePermissionsBoundary']);
+    expect(json(keep.Condition)).toContain(`policy/${PERMISSIONS_BOUNDARY_NAME}`);
+    expect(statement(boundary, 'NoBoundaryRemoval').Effect).toBe('Deny');
+    const guard = statement(boundary, 'NoGuardrailChanges');
+    expect(guard.Effect).toBe('Deny');
+    expect(json(guard.Resource)).toContain(`policy/${PERMISSIONS_BOUNDARY_NAME}`);
+    expect(json(guard.Resource)).toContain(`policy/${CFN_EXECUTION_POLICY_NAME}`);
+    const access = statement(boundary, 'NoDeployAccessChanges');
+    expect(access.Effect).toBe('Deny');
+    for (const name of [
+      'longtweet-github-deploy-*',
+      'longtweet-cdk-deploy-*',
+      'longtweet-cfn-exec-*',
+    ]) {
+      expect(json(access.Resource)).toContain(`role/${name}`);
     }
+    expect(json(access.Resource)).toContain('oidc-provider/token.actions.githubusercontent.com');
+    expect(actions(statement(boundary, 'NoLongLivedCredentials'))).toEqual(
+      expect.arrayContaining(['iam:CreateUser', 'iam:CreateAccessKey']),
+    );
+  });
+
+  it('prints the bootstrap command that limits even manual CDK deploys', () => {
+    const { template } = synth();
+    const outputs = template.findOutputs('BootstrapCommand') as Record<string, { Value: unknown }>;
+    const value = json(Object.values(outputs)[0]?.Value);
+    expect(value).toContain('--cloudformation-execution-policies');
+    expect(value).toContain(`policy/${CFN_EXECUTION_POLICY_NAME}`);
+    expect(value).toContain(`--custom-permissions-boundary ${PERMISSIONS_BOUNDARY_NAME}`);
   });
 
   it('creates no IAM users or access keys', () => {
-    const { template } = synth();
+    const { template } = synth({ environments: ['staging', 'production'], sharedAccount: true });
     template.resourceCountIs('AWS::IAM::User', 0);
     template.resourceCountIs('AWS::IAM::AccessKey', 0);
   });
 
   it('reuses an existing provider instead of creating a second one', () => {
-    const arn = 'arn:aws:iam::111111111111:oidc-provider/token.actions.githubusercontent.com';
+    const arn = `arn:aws:iam::${ACCOUNT}:oidc-provider/token.actions.githubusercontent.com`;
     const { template } = synth({ existingProviderArn: arn });
     template.resourceCountIs('AWS::IAM::OIDCProvider', 0);
     template.hasResourceProperties('AWS::IAM::Role', {
+      RoleName: 'longtweet-github-deploy-staging',
       AssumeRolePolicyDocument: {
         Statement: [Match.objectLike({ Principal: { Federated: arn } })],
       },
     });
   });
 
-  it('supports a custom qualifier and more regions', () => {
-    const { template } = synth({
-      environments: ['staging'],
-      cdkQualifier: 'lt2026',
-      regions: ['us-east-1', 'us-west-2'],
-    });
-    expect(roles(template).map((r) => r.RoleName)).toEqual(['longtweet-github-deploy-staging']);
-    const statement = onlyStatement(policies(template)[0]);
-    const resources = JSON.stringify(statement.Resource);
-    expect(resources).toContain('cdk-lt2026-deploy-role-');
-    expect(resources).toContain('-us-west-2');
-    expect(statement.Resource).toHaveLength(8);
+  it('refuses production next to another environment unless the shared account is accepted', () => {
+    const both = { environments: ['staging', 'production'] };
+    expect(() => synth({ ...both })).toThrow(/separate AWS account for production/);
+    const { stack, template } = synth({ ...both, sharedAccount: true });
+    Annotations.fromStack(stack).hasWarning('*', Match.stringLikeRegexp('shares an account'));
+    expect(
+      roles(template)
+        .map((r) => r.RoleName)
+        .sort(),
+    ).toEqual([
+      'longtweet-cdk-deploy-production',
+      'longtweet-cdk-deploy-staging',
+      'longtweet-cfn-exec-production',
+      'longtweet-cfn-exec-staging',
+      'longtweet-github-deploy-production',
+      'longtweet-github-deploy-staging',
+    ]);
   });
 
   it('outputs each role ARN under the name of the GitHub variable it goes into', () => {
-    const { template } = synth();
+    const { template } = synth({ environments: ['production'] });
     const outputs = template.findOutputs('*') as Record<string, { Description?: string }>;
-    const descriptions = Object.values(outputs).map((o) => o.Description);
-    expect(descriptions).toEqual(
-      expect.arrayContaining([
-        expect.stringContaining('AWS_STAGING_ROLE_ARN') as unknown,
-        expect.stringContaining('AWS_PRODUCTION_ROLE_ARN') as unknown,
-      ]),
+    expect(Object.values(outputs).map((o) => o.Description)).toEqual(
+      expect.arrayContaining([expect.stringContaining('AWS_PRODUCTION_ROLE_ARN') as unknown]),
     );
-  });
-
-  it('refuses production next to another environment unless the shared account is accepted', () => {
-    expect(() => synth({ sharedAccount: false })).toThrow(/separate AWS account for production/);
-    expect(() => synth({ sharedAccount: undefined })).toThrow(
-      /separate AWS account for production/,
-    );
-    const { stack } = synth({ sharedAccount: true });
-    Annotations.fromStack(stack).hasWarning(
-      '*',
-      Match.stringLikeRegexp('can deploy production without the production approval'),
-    );
-  });
-
-  it('needs no opt-in for one environment per account', () => {
-    for (const env of ['staging', 'production']) {
-      const { template, stack } = synth({ environments: [env], sharedAccount: undefined });
-      expect(roles(template).map((r) => r.RoleName)).toEqual([`longtweet-github-deploy-${env}`]);
-      Annotations.fromStack(stack).hasNoWarning('*', Match.anyValue());
-    }
   });
 
   it('rejects bad input', () => {
     expect(() => synth({ repository: 'not-a-repo' })).toThrow(/owner\/name/);
     expect(() => synth({ environments: [] })).toThrow(/at least one/);
     expect(() => synth({ environments: ['Prod*'] })).toThrow(/environment/);
+    expect(() => synth({ environments: ['preview'] })).toThrow(/no workflow file/);
+  });
+});
+
+describe('stage stacks deployed through GitHub Actions', () => {
+  let webAssetsDir: string;
+
+  beforeAll(() => {
+    webAssetsDir = mkdtempSync(path.join(tmpdir(), 'longtweet-deploy-access-'));
+    mkdirSync(path.join(webAssetsDir, 'assets'));
+    writeFileSync(path.join(webAssetsDir, 'index.html'), '<!doctype html><html></html>');
+    writeFileSync(path.join(webAssetsDir, '404.html'), '<!doctype html><html></html>');
+    writeFileSync(path.join(webAssetsDir, 'assets', 'app.js'), '');
+  });
+  afterAll(() => rmSync(webAssetsDir, { recursive: true, force: true }));
+
+  function stageStack(stage: string) {
+    const app = new App({ context: { alarmEmail: 'ops@example.com' } });
+    const stack = new LongTweetStack(app, stackName(stage), {
+      config: stageConfig(stage),
+      webAssetsDir,
+      env: { account: ACCOUNT, region: DEPLOY_REGION },
+      synthesizer: deployAccessSynthesizer(stage),
+      monitoring: monitorStack,
+    });
+    applyDeployGuardrails(stack, stage);
+    const artifact = app.synth().getStackByName(stack.stackName);
+    return { stack, artifact, template: Template.fromStack(stack) };
+  }
+
+  it('deploys staging and production through their own roles, not the bootstrap ones', () => {
+    for (const stage of ['staging', 'production']) {
+      const { artifact } = stageStack(stage);
+      expect(artifact.assumeRoleArn).toBe(
+        `arn:\${AWS::Partition}:iam::${ACCOUNT}:role/longtweet-cdk-deploy-${stage}`,
+      );
+      expect(artifact.cloudFormationExecutionRoleArn).toBe(
+        `arn:\${AWS::Partition}:iam::${ACCOUNT}:role/longtweet-cfn-exec-${stage}`,
+      );
+    }
+  });
+
+  it('puts the permissions boundary on every role in the stack, helper Lambdas included', () => {
+    const { template } = stageStack('staging');
+    const all = roles(template);
+    // API Lambda, site deploy helper, health fixture helper at least.
+    expect(all.length).toBeGreaterThanOrEqual(3);
+    for (const r of all) {
+      expect(json(r.PermissionsBoundary)).toContain(`policy/${PERMISSIONS_BOUNDARY_NAME}`);
+    }
+  });
+
+  it('leaves personal dev stages on the default bootstrap roles', () => {
+    expect(deployAccessSynthesizer('dev-rico')).toBeUndefined();
+    const { template } = stageStack('dev-rico');
+    for (const r of roles(template)) expect(r.PermissionsBoundary).toBeUndefined();
   });
 });

@@ -23,8 +23,6 @@ export interface StageConfig {
   readonly signups: 'open' | 'closed';
   /** Optional custom domain. Without it the site uses its cloudfront.net URL. */
   readonly domain?: DomainConfig;
-  /** Where alarms go (used by the monitoring construct). */
-  readonly alarmEmail?: string;
   /** Monthly AWS budget in USD (used by the monitoring construct). */
   readonly monthlyBudgetUsd?: number;
   /**
@@ -67,7 +65,8 @@ const STAGES: Record<string, Omit<StageConfig, 'stage'>> = {
     ...defaults,
     // Fill in when production moves off legacy/:
     // domain: { name: 'longtweet.io', certificateArn: '...', hostedZone: { id: '...', name: 'longtweet.io' } },
-    // alarmEmail: '...',
+    // The alarm email is never committed (this repo is public): deploys pass
+    // it as LONGTWEET_ALARM_EMAIL or -c alarmEmail=... (docs/runbook.md).
     monthlyBudgetUsd: 25,
     priceClass: 'PriceClass_All',
     apiThrottle: { rateLimit: 200, burstLimit: 400 },
