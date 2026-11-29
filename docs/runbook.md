@@ -18,9 +18,9 @@ aws cloudformation describe-stacks --stack-name LongTweet-<stage> --query "Stack
 
 ## Where to look
 
-- **Dashboard:** CloudWatch, Dashboards, `LongTweet-<stage>` (the stack output `DashboardUrl` links to it). Top row is reads (CloudFront requests, bytes, error rate, cache hit rate), then writes (publishes per hour, Lambda duration and errors, API requests and latency), then DynamoDB and S3, then every alarm's state.
+- **Dashboard:** CloudWatch, Dashboards, `LongTweet-<stage>` (the stack output `DashboardUrl` links to it). Top row is reads (CloudFront requests, bytes, error rate, cache hit rate), then writes (publishes per hour, Lambda duration and errors, API requests and latency), then DynamoDB and S3, then health checks, the deletion sweep and DynamoDB throttles by operation, then every alarm's state.
 - **Alarms:** CloudWatch, Alarms, names start with `LongTweet-<stage>-`. Each alarm's description says why its threshold is what it is and links to its section below.
-- **Notifications:** one SNS topic, `LongTweet-<stage>-alarms`, emails the stage's `alarmEmail` from `infra/config.ts` when an alarm fires and when it clears. Budget alerts go to the same topic.
+- **Notifications:** one SNS topic, `LongTweet-<stage>-alarms`, emails the stage's alarm address (the `AlarmEmail` deploy parameter, from the environment secret `LONGTWEET_ALARM_EMAIL`) when an alarm fires and when it clears. Budget alerts go to the same topic.
 - **Logs:** CloudWatch Logs, the Lambda's log group, named `LongTweet-<stage>-ApiLogs...` (30 days). One JSON line per API request: `requestId`, `method`, `route`, `status`, `durationMs`, and `error` (a class name) on failures. No IP addresses, user ids, tokens or post content are logged.
 - **No access logs, on purpose.** CloudFront access logging is off and there is no per-post view tracking. Reads are visible only as totals on the dashboard.
 - **Deploy history:** GitHub Actions, workflows "Deploy staging" and "Promote to production". CloudFormation, stack `LongTweet-<stage>`, Events tab, for what changed.
@@ -135,17 +135,30 @@ Once for the repository:
 
 ## Deploy
 
-- **Staging** deploys itself: every push to `master` runs "Deploy staging". It builds and tests, synthesizes `LongTweet-staging` in a job that has no way to AWS, deploys that artifact through the staging roles in a job that runs no repository code (only that job can request an OIDC token), then runs the live eval (`npm run eval:staging`): sign up a throwaway account, publish, read the page through CloudFront, check it, delete it, wait for the 404, delete the account. To redeploy without a new commit, run the workflow from the Actions tab.
+- **Staging** deploys itself: every push to `master` runs "Deploy staging". It builds and tests, synthesizes `LongTweet-staging` in a job that has no way to AWS, then deploys that artifact through the staging roles in a job that runs no repository code (only that job can request an OIDC token). Before it signs in to AWS, the deploy job checks the artifact with `.github/scripts/validate-cloud-assembly.mjs` from the workflow's own commit: plain files only, one stack, the stage's roles, nothing that could run code (see [Deploy tooling](#deploy-tooling)). Then it runs the live eval (`npm run eval:staging`): sign up a throwaway account, publish, read the page through CloudFront, check it, delete it, wait for the 404, delete the account. To redeploy without a new commit, run the workflow from the Actions tab.
 - **Your own dev stack** from your laptop: `npm run deploy` (stage `dev-<you>`), `npm run destroy` to remove it. Dev stages use the default bootstrap roles and need no alarm email.
 - **The alarm email is a deploy parameter.** Staging and production templates take it as the NoEcho CloudFormation parameter `AlarmEmail` with no default, so it is never in the repository, a synthesized template or a CI artifact, and a deploy without it fails. The workflows pass it from the environment secret `LONGTWEET_ALARM_EMAIL`; for a deploy from your laptop, set `LONGTWEET_ALARM_EMAIL` and it becomes the default in your local template.
 - **Production is never deployed from a laptop.** Use the promote workflow.
+
+### Deploy tooling
+
+The jobs that hold AWS credentials run only three things, all from `.github/` on the workflow's commit:
+
+- `scripts/check-production-environment.sh`: the production environment still has its protection (promote only).
+- `scripts/validate-cloud-assembly.mjs`: the build job's output is safe to deploy. A CDK asset manifest can tell the CLI to run a command or build a Docker image; the validator refuses those, any path or symlink that leaves the assembly, another stack or other roles, and any manifest schema version or key it does not know.
+- `cdk-cli/`: a `package.json` and `package-lock.json` that pin the CDK CLI by exact version and integrity hash. `npm ci` there fails if the downloaded package does not match.
+
+Two upgrades need a matching change, and a unit test fails until it is made:
+
+- **Upgrading `aws-cdk`** in the root `package.json`: set the same version in `.github/cdk-cli/package.json` and run `npm install --package-lock-only --ignore-scripts` in that folder.
+- **A new cloud assembly schema version** (the validator says "unexpected manifest schema version"): read what changed in the CDK release notes, check the validator still covers every asset source type, then add the version to `EXPECTED_SCHEMA_VERSIONS`. Keep the old one while commits built with it may still be promoted.
 
 ## Promote
 
 1. Find the commit on `master` whose "Deploy staging" run is green (deploy and eval both passed).
 2. Actions, "Promote to production", Run workflow from `master`, paste the full 40-character SHA.
 3. The workflow checks that the commit is on `master` and passed staging (its staging deploy and its live eval both succeeded), synthesizes that exact commit in a job that has no way to AWS, then waits for a required reviewer to approve the `production` environment.
-4. After approval the deploy job first checks the environment's protection rules again, then deploys the synthesized artifact to `LongTweet-production` with a pinned CDK CLI (no repository code runs in that job). A last job runs a read-only smoke check (GET only, fixed paths, fixed labels in the log): the home page and its HSTS header, `/api/config` reporting `production`, `/api/health?deep=1`, the health fixture page `/healthchk`, and a 404 for an unknown post id. It never reads a real post.
+4. After approval the deploy job first checks the environment's protection rules again, then validates the synthesized artifact (plain files only, one stack, production's roles) and deploys it to `LongTweet-production` with the pinned CDK CLI. The checks, the validator and the CLI lockfile come from the workflow's own commit on `master`; no code from the promoted commit runs in that job. A last job runs a read-only smoke check (GET only, fixed paths, fixed labels in the log): the home page and its HSTS header, `/api/config` reporting `production`, `/api/health?deep=1`, the health fixture page `/healthchk`, and a 404 for an unknown post id. It never reads a real post.
 
 ## Roll back
 
@@ -308,6 +321,31 @@ Route 53 could not get `"deep":"ok"` from `/api/health?deep=1` through CloudFron
 1. `curl -s "$SITE_URL/api/health?deep=1"` (a 503 means DynamoDB or S3 failed), then the "Recent failures" query above.
 2. Right after a deploy: roll back.
 3. Throttling or errors: follow lambda-throttles or lambda-errors.
+
+### deletion-sweep-failures
+
+The deletion sweep failed in 2 of the last 3 fifteen-minute periods. The sweep is a scheduled run of the API function that finishes account deletions people asked for; a failing sweep means those deletions are not completing.
+
+1. Find the failing runs (the line has counts and the error class names, never an account):
+
+   ```
+   filter msg = "sweep"
+   | fields @timestamp, level, finished, pending, failed, deferred, oldestOpenSeconds, failures, errorName
+   | sort @timestamp desc
+   | limit 20
+   ```
+
+2. `errorName` with no counts: the sweep could not run at all. Check DynamoDB (dynamodb-throttles, dynamodb-system-errors) and the AWS Health Dashboard.
+3. `failed` above 0 with `failures` naming S3 or CloudFront errors: the sweep cannot delete pages or clear the CDN copy. Check the function role's permissions from the last deploy; roll back if a deploy caused it.
+4. The sweep retries on its own every 15 minutes; the alarm clears when the jobs finish. Nothing has to be re-queued by hand.
+
+### deletion-sweep-stalled
+
+No sweep has reported for an hour, or a deletion has been open for over an hour (a healthy one closes within a sweep or two). Missing data counts as failing. This alarm also fires once right after a stage is first created, and clears when the first sweeps report.
+
+1. Run the query above. No lines in the last hour: the schedule is not invoking the function. EventBridge, Rules, the `LongTweet-<stage>-DeletionSweeper...` rule must be enabled, and its metrics show invocations; then follow lambda-errors and lambda-throttles.
+2. Lines with a growing `oldestOpenSeconds` and `pending` or `deferred` above 0 but no failures: one deletion is stuck without erroring. The dashboard's "Deletion sweep" widget shows since when. Look for a very large account (many posts take several sweeps; that is fine as long as `finished` keeps moving) or a job the sweep keeps deferring.
+3. If a deploy caused it, roll back; the open jobs are kept in the table and the next sweep picks them up.
 
 ### lambda-errors
 
