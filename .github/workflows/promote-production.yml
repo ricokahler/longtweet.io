@@ -69,10 +69,14 @@ jobs:
           git cat-file -e "${SHA}^{commit}" 2>/dev/null || fail "Commit $SHA is not in this repository."
           git merge-base --is-ancestor "$SHA" origin/master || fail "Commit $SHA is not on master."
 
+          # Separate "the API call failed" from "there is no evidence".
+          runs_json="$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/deploy-staging.yml/runs?head_sha=${SHA}&status=success&per_page=50")" \
+            || fail "Could not read \"Deploy staging\" runs from the GitHub API. Try again later."
           staging_run=""
-          for run_id in $(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/deploy-staging.yml/runs?head_sha=${SHA}&status=success&per_page=50" --jq '.workflow_runs[].id'); do
-            conclusion="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${run_id}/jobs" \
-              | jq -r --arg name "$STAGING_DEPLOY_JOB" '.jobs[] | select(.name == $name) | .conclusion')"
+          for run_id in $(jq -r '.workflow_runs[].id' <<<"$runs_json"); do
+            jobs_json="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${run_id}/jobs")" \
+              || fail "Could not read the jobs of run ${run_id} from the GitHub API. Try again later."
+            conclusion="$(jq -r --arg name "$STAGING_DEPLOY_JOB" '.jobs[] | select(.name == $name) | .conclusion' <<<"$jobs_json")"
             # A run where the deploy job was skipped (role not set) does not count.
             if [ "$conclusion" = "success" ]; then
               staging_run="$run_id"
@@ -80,6 +84,19 @@ jobs:
             fi
           done
           [ -n "$staging_run" ] || fail "Commit $SHA has no \"Deploy staging\" run where the deploy and live eval succeeded."
+
+          # The approval below is only real if the production environment
+          # still has required reviewers. If it was deleted, GitHub would
+          # recreate it without any, so refuse instead.
+          env_json="$(gh api "repos/${GITHUB_REPOSITORY}/environments/production")" \
+            || fail "Could not read the production environment. It must exist with required reviewers: docs/runbook.md#one-time-setup"
+          reviewers="$(jq '[.protection_rules[]? | select(.type == "required_reviewers") | .reviewers[]?] | length' <<<"$env_json")"
+          [ "$reviewers" -gt 0 ] || fail "The production environment has no required reviewers. Add them before promoting: docs/runbook.md#one-time-setup"
+          jq -e '.deployment_branch_policy != null' <<<"$env_json" > /dev/null \
+            || fail "The production environment does not limit deployment branches. Limit it to master: docs/runbook.md#one-time-setup"
+          if [ "$(jq -r '.can_admins_bypass' <<<"$env_json")" = "true" ]; then
+            echo "::warning::Admins can bypass the production approval. Turn that off in the environment settings."
+          fi
 
           echo "sha=$SHA" >> "$GITHUB_OUTPUT"
           echo "staging_run=$staging_run" >> "$GITHUB_OUTPUT"

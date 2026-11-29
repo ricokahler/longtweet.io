@@ -3,6 +3,24 @@ import { Annotations, Match, Template } from 'aws-cdk-lib/assertions';
 import { describe, expect, it } from 'vitest';
 import { GitHubOidcStack, type GitHubOidcStackProps } from '../lib/github-oidc-stack';
 
+/** The parts of synthesized IAM resources the tests read. */
+interface Statement {
+  Effect: string;
+  Action: string | string[];
+  Resource?: unknown;
+  Principal?: unknown;
+  Condition?: unknown;
+}
+interface RoleProps {
+  RoleName: string;
+  MaxSessionDuration: number;
+  ManagedPolicyArns?: unknown;
+  AssumeRolePolicyDocument: { Statement: Statement[] };
+}
+interface PolicyProps {
+  PolicyDocument: { Statement: Statement[] };
+}
+
 /** Both roles in one account, so the tests can check both side by side. */
 function synth(props: Partial<GitHubOidcStackProps> = {}) {
   const app = new App();
@@ -15,8 +33,20 @@ function synth(props: Partial<GitHubOidcStackProps> = {}) {
   return { stack, template: Template.fromStack(stack) };
 }
 
-function roles(template: Template) {
-  return Object.values(template.findResources('AWS::IAM::Role')).map((r) => r.Properties);
+function propsOf<T>(template: Template, type: string): T[] {
+  return (Object.values(template.findResources(type)) as { Properties: T }[]).map(
+    (r) => r.Properties,
+  );
+}
+
+const roles = (template: Template) => propsOf<RoleProps>(template, 'AWS::IAM::Role');
+const policies = (template: Template) => propsOf<PolicyProps>(template, 'AWS::IAM::Policy');
+
+function onlyStatement(policy: PolicyProps | undefined): Statement {
+  expect(policy?.PolicyDocument.Statement).toHaveLength(1);
+  const statement = policy?.PolicyDocument.Statement[0];
+  if (!statement) throw new Error('no statement');
+  return statement;
 }
 
 describe('GitHubOidcStack', () => {
@@ -39,39 +69,43 @@ describe('GitHubOidcStack', () => {
     ]);
     for (const env of ['staging', 'production']) {
       const role = all.find((r) => r.RoleName === `longtweet-github-deploy-${env}`);
-      const statements = role.AssumeRolePolicyDocument.Statement;
-      expect(statements).toHaveLength(1);
-      expect(statements[0]).toEqual({
-        Effect: 'Allow',
-        Action: 'sts:AssumeRoleWithWebIdentity',
-        Principal: { Federated: expect.anything() },
-        Condition: {
-          // Exact matches only: no StringLike, no wildcards.
-          StringEquals: {
-            'token.actions.githubusercontent.com:aud': 'sts.amazonaws.com',
-            'token.actions.githubusercontent.com:sub': `repo:ricokahler/longtweet.io:environment:${env}`,
+      expect(role?.AssumeRolePolicyDocument.Statement).toEqual([
+        {
+          Effect: 'Allow',
+          Action: 'sts:AssumeRoleWithWebIdentity',
+          Principal: { Federated: expect.anything() as unknown },
+          Condition: {
+            // Exact matches only: no StringLike, no wildcards.
+            StringEquals: {
+              'token.actions.githubusercontent.com:aud': 'sts.amazonaws.com',
+              'token.actions.githubusercontent.com:sub': `repo:ricokahler/longtweet.io:environment:${env}`,
+            },
           },
         },
-      });
-      expect(role.MaxSessionDuration).toBe(3600);
+      ]);
+      expect(role?.MaxSessionDuration).toBe(3600);
       expect(stack.deployRoles[env]).toBeDefined();
     }
   });
 
   it('lets a deploy role do nothing but assume the CDK bootstrap roles', () => {
     const { template } = synth();
-    const policies = Object.values(template.findResources('AWS::IAM::Policy')).map((p) => p.Properties);
-    expect(policies).toHaveLength(2);
-    for (const policy of policies) {
-      const statements = policy.PolicyDocument.Statement;
-      expect(statements).toHaveLength(1);
-      expect(statements[0].Effect).toBe('Allow');
-      expect(statements[0].Action).toEqual(['sts:AssumeRole', 'sts:TagSession']);
-      const resources = JSON.stringify(statements[0].Resource);
-      for (const kind of ['deploy-role', 'file-publishing-role', 'image-publishing-role', 'lookup-role']) {
+    const all = policies(template);
+    expect(all).toHaveLength(2);
+    for (const policy of all) {
+      const statement = onlyStatement(policy);
+      expect(statement.Effect).toBe('Allow');
+      expect(statement.Action).toEqual(['sts:AssumeRole', 'sts:TagSession']);
+      const resources = JSON.stringify(statement.Resource);
+      for (const kind of [
+        'deploy-role',
+        'file-publishing-role',
+        'image-publishing-role',
+        'lookup-role',
+      ]) {
         expect(resources).toContain(`:role/cdk-hnb659fds-${kind}-`);
       }
-      expect(statements[0].Resource).toHaveLength(4);
+      expect(statement.Resource).toHaveLength(4);
       expect(resources).not.toMatch(/"\*"/);
     }
     // No managed policies attached either.
@@ -97,32 +131,37 @@ describe('GitHubOidcStack', () => {
     });
   });
 
-  it('supports one environment per account, a custom qualifier and more regions', () => {
-    const { template } = synth({ environments: ['staging'], cdkQualifier: 'lt2026', regions: ['us-east-1', 'us-west-2'] });
-    const all = roles(template);
-    expect(all.map((r) => r.RoleName)).toEqual(['longtweet-github-deploy-staging']);
-    const policy = Object.values(template.findResources('AWS::IAM::Policy'))[0].Properties;
-    const resources = JSON.stringify(policy.PolicyDocument.Statement[0].Resource);
+  it('supports a custom qualifier and more regions', () => {
+    const { template } = synth({
+      environments: ['staging'],
+      cdkQualifier: 'lt2026',
+      regions: ['us-east-1', 'us-west-2'],
+    });
+    expect(roles(template).map((r) => r.RoleName)).toEqual(['longtweet-github-deploy-staging']);
+    const statement = onlyStatement(policies(template)[0]);
+    const resources = JSON.stringify(statement.Resource);
     expect(resources).toContain('cdk-lt2026-deploy-role-');
     expect(resources).toContain('-us-west-2');
-    expect(policy.PolicyDocument.Statement[0].Resource).toHaveLength(8);
+    expect(statement.Resource).toHaveLength(8);
   });
 
   it('outputs each role ARN under the name of the GitHub variable it goes into', () => {
     const { template } = synth();
-    const outputs = template.findOutputs('*');
+    const outputs = template.findOutputs('*') as Record<string, { Description?: string }>;
     const descriptions = Object.values(outputs).map((o) => o.Description);
     expect(descriptions).toEqual(
       expect.arrayContaining([
-        expect.stringContaining('AWS_STAGING_ROLE_ARN'),
-        expect.stringContaining('AWS_PRODUCTION_ROLE_ARN'),
+        expect.stringContaining('AWS_STAGING_ROLE_ARN') as unknown,
+        expect.stringContaining('AWS_PRODUCTION_ROLE_ARN') as unknown,
       ]),
     );
   });
 
   it('refuses production next to another environment unless the shared account is accepted', () => {
     expect(() => synth({ sharedAccount: false })).toThrow(/separate AWS account for production/);
-    expect(() => synth({ sharedAccount: undefined })).toThrow(/separate AWS account for production/);
+    expect(() => synth({ sharedAccount: undefined })).toThrow(
+      /separate AWS account for production/,
+    );
     const { stack } = synth({ sharedAccount: true });
     Annotations.fromStack(stack).hasWarning(
       '*',

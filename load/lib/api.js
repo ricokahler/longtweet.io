@@ -1,11 +1,19 @@
 // Small client for the Long Tweet API, used by the k6 scripts for setup and
-// cleanup. Every URL is built from the origin that parseTarget() validated.
+// cleanup. Every URL is built from the origin that parseTarget() validated,
+// and no request follows a redirect (set per request, because K6_MAX_REDIRECTS
+// in the environment would override a script-wide option).
 import http from 'k6/http';
 import { sleep } from 'k6';
 
-export const USER_AGENT = 'longtweet-load-test (k6; https://github.com/ricokahler/longtweet.io/blob/master/docs/load-test.md)';
+export const USER_AGENT =
+  'longtweet-load-test (k6; https://github.com/ricokahler/longtweet.io/blob/master/docs/load-test.md)';
 
 const JSON_HEADERS = { 'Content-Type': 'application/json', 'User-Agent': USER_AGENT };
+
+/** Per-request params. Redirects are never followed. */
+export function params(extra) {
+  return { ...extra, redirects: 0 };
+}
 
 function authHeaders(token) {
   return { ...JSON_HEADERS, Authorization: `Bearer ${token}` };
@@ -20,6 +28,43 @@ function describe(res) {
   return `${res.request.method} ${res.url} -> ${res.status} ${body}`;
 }
 
+/**
+ * Asks the target which stage it is (GET /api/config, read only) and throws
+ * unless it is `expected`. Production always refuses, whatever `expected`
+ * says. A host check alone cannot tell that a bare cloudfront.net name is
+ * production; the stack itself can.
+ */
+export function assertStage(origin, expected) {
+  const res = http.get(
+    `${origin}/api/config`,
+    params({
+      headers: { 'User-Agent': USER_AGENT },
+      responseType: 'text',
+      tags: { name: 'setup:stage-check' },
+    }),
+  );
+  let stage;
+  try {
+    stage = res.status === 200 ? res.json('stage') : undefined;
+  } catch {
+    stage = undefined;
+  }
+  if (typeof stage !== 'string' || stage === '') {
+    throw new Error(
+      `Refusing to run: ${origin}/api/config does not report a stage (${res.status}).`,
+    );
+  }
+  if (stage === 'production') {
+    throw new Error(`Refusing to run: ${origin} reports stage "production".`);
+  }
+  if (stage !== expected) {
+    throw new Error(
+      `Refusing to run: ${origin} reports stage "${stage}", expected "${expected}" (set EXPECT_STAGE).`,
+    );
+  }
+  return stage;
+}
+
 /** A throwaway handle: 3 to 30 characters of [a-z0-9_]. */
 export function throwawayHandle() {
   return `lt_load_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
@@ -31,23 +76,32 @@ export function throwawayPassword() {
 
 /** Creates a local account and returns its session token. */
 export function signUp(origin, handle, password) {
-  const res = http.post(`${origin}/api/auth/local/sign-up`, JSON.stringify({ handle, password }), {
-    headers: JSON_HEADERS,
-    responseType: 'text',
-    tags: { name: 'setup:sign-up' },
-  });
-  if (!ok(res)) throw new Error(`Sign-up failed (are sign-ups open on this stage?): ${describe(res)}`);
+  const res = http.post(
+    `${origin}/api/auth/local/sign-up`,
+    JSON.stringify({ handle, password }),
+    params({
+      headers: JSON_HEADERS,
+      responseType: 'text',
+      tags: { name: 'setup:sign-up' },
+    }),
+  );
+  if (!ok(res))
+    throw new Error(`Sign-up failed (are sign-ups open on this stage?): ${describe(res)}`);
   const token = res.json('token');
   if (!token) throw new Error(`Sign-up returned no token: ${describe(res)}`);
   return token;
 }
 
 export function signIn(origin, handle, password) {
-  const res = http.post(`${origin}/api/auth/local/sign-in`, JSON.stringify({ handle, password }), {
-    headers: JSON_HEADERS,
-    responseType: 'text',
-    tags: { name: 'cleanup:sign-in' },
-  });
+  const res = http.post(
+    `${origin}/api/auth/local/sign-in`,
+    JSON.stringify({ handle, password }),
+    params({
+      headers: JSON_HEADERS,
+      responseType: 'text',
+      tags: { name: 'cleanup:sign-in' },
+    }),
+  );
   if (!ok(res)) throw new Error(`Sign-in failed: ${describe(res)}`);
   return res.json('token');
 }
@@ -57,22 +111,29 @@ export function signIn(origin, handle, password) {
  * The caller decides whether a failure is fatal.
  */
 export function publish(origin, token, post, tags = { name: 'publish' }) {
-  const res = http.post(`${origin}/api/posts`, JSON.stringify(post), {
-    headers: authHeaders(token),
-    responseType: 'text',
-    tags,
-  });
+  const res = http.post(
+    `${origin}/api/posts`,
+    JSON.stringify(post),
+    params({
+      headers: authHeaders(token),
+      responseType: 'text',
+      tags,
+    }),
+  );
   const id = ok(res) ? res.json('id') : null;
   return { res, id: typeof id === 'string' ? id : null };
 }
 
 /** The ids of the posts this account owns. */
 export function listPostIds(origin, token) {
-  const res = http.get(`${origin}/api/posts`, {
-    headers: authHeaders(token),
-    responseType: 'text',
-    tags: { name: 'cleanup:list-posts' },
-  });
+  const res = http.get(
+    `${origin}/api/posts`,
+    params({
+      headers: authHeaders(token),
+      responseType: 'text',
+      tags: { name: 'cleanup:list-posts' },
+    }),
+  );
   if (!ok(res)) throw new Error(`Listing posts failed: ${describe(res)}`);
   const body = res.json();
   const posts = Array.isArray(body) ? body : body && Array.isArray(body.posts) ? body.posts : [];
@@ -80,21 +141,29 @@ export function listPostIds(origin, token) {
 }
 
 export function deletePost(origin, token, id) {
-  const res = http.del(`${origin}/api/posts/${encodeURIComponent(id)}`, null, {
-    headers: authHeaders(token),
-    responseType: 'text',
-    tags: { name: 'cleanup:delete-post' },
-  });
+  const res = http.del(
+    `${origin}/api/posts/${encodeURIComponent(id)}`,
+    null,
+    params({
+      headers: authHeaders(token),
+      responseType: 'text',
+      tags: { name: 'cleanup:delete-post' },
+    }),
+  );
   return ok(res) || res.status === 404;
 }
 
 /** Deletes the account, its sessions and any posts it still has. */
 export function deleteAccount(origin, token) {
-  const res = http.del(`${origin}/api/me`, null, {
-    headers: authHeaders(token),
-    responseType: 'text',
-    tags: { name: 'cleanup:delete-account' },
-  });
+  const res = http.del(
+    `${origin}/api/me`,
+    null,
+    params({
+      headers: authHeaders(token),
+      responseType: 'text',
+      tags: { name: 'cleanup:delete-account' },
+    }),
+  );
   return ok(res);
 }
 
@@ -104,14 +173,14 @@ export function deleteAccount(origin, token) {
  */
 export function waitForStatus(origin, path, wantStatus, timeoutSeconds, tags) {
   const started = Date.now();
-  const params = {
+  const options = params({
     headers: { 'User-Agent': USER_AGENT },
     responseType: 'none',
     tags,
     responseCallback: http.expectedStatuses(200, 403, 404),
-  };
+  });
   while (Date.now() - started < timeoutSeconds * 1000) {
-    const res = http.get(`${origin}${path}`, params);
+    const res = http.get(`${origin}${path}`, options);
     if (res.status === wantStatus) return Date.now() - started;
     sleep(0.5);
   }

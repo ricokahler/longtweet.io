@@ -1,3 +1,6 @@
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
 import { App, Duration, Stack } from 'aws-cdk-lib';
 import { Annotations, Match, Template } from 'aws-cdk-lib/assertions';
 import * as apigwv2 from 'aws-cdk-lib/aws-apigatewayv2';
@@ -8,14 +11,47 @@ import * as dynamodb from 'aws-cdk-lib/aws-dynamodb';
 import * as lambda from 'aws-cdk-lib/aws-lambda';
 import * as logs from 'aws-cdk-lib/aws-logs';
 import * as s3 from 'aws-cdk-lib/aws-s3';
-import { describe, expect, it } from 'vitest';
-import { Monitoring, type MonitoringProps, RUNBOOK_URL } from '../lib/monitoring';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { DEPLOY_REGION, stackName, stageConfig } from '../config';
+import { LongTweetStack } from '../lib/longtweet-stack';
+import {
+  DYNAMODB_OPERATIONS,
+  Monitoring,
+  type MonitoringProps,
+  monitorStack,
+  RUNBOOK_URL,
+} from '../lib/monitoring';
+
+/** The parts of a synthesized AWS::CloudWatch::Alarm the tests read. */
+interface AlarmMetric {
+  Id: string;
+  Expression?: string;
+  MetricStat?: {
+    Stat: string;
+    Metric: {
+      Namespace: string;
+      MetricName: string;
+      Dimensions?: { Name: string; Value: unknown }[];
+    };
+  };
+}
+interface AlarmProps {
+  AlarmName: string;
+  AlarmDescription: string;
+  TreatMissingData: string;
+  AlarmActions: unknown[];
+  OKActions: unknown[];
+  Threshold: number;
+  EvaluationPeriods: number;
+  DatapointsToAlarm?: number;
+  Metrics: AlarmMetric[];
+}
 
 /** Stand-ins for the app stack's resources, shaped like the real ones. */
 function standIns(stack: Stack) {
   const logGroup = new logs.LogGroup(stack, 'FnLogs', { retention: logs.RetentionDays.ONE_MONTH });
   const fn = new lambda.Function(stack, 'Fn', {
-    runtime: lambda.Runtime.NODEJS_22_X,
+    runtime: lambda.Runtime.NODEJS_24_X,
     architecture: lambda.Architecture.ARM_64,
     handler: 'index.handler',
     code: lambda.Code.fromInline('exports.handler = async () => ({ statusCode: 200 })'),
@@ -57,13 +93,31 @@ function synth(
   return { stack, monitoring, template: Template.fromStack(stack) };
 }
 
-function alarmByName(template: Template, name: string) {
-  const alarms = template.findResources('AWS::CloudWatch::Alarm', {
-    Properties: { AlarmName: name },
-  });
-  const values = Object.values(alarms);
-  expect(values, `alarm ${name}`).toHaveLength(1);
-  return values[0].Properties;
+/** The Properties of the one resource of a type (optionally matching props). */
+function onlyProps<T>(template: Template, type: string, props?: Record<string, unknown>): T {
+  const values = Object.values(
+    template.findResources(type, props ? { Properties: props } : undefined),
+  ) as { Properties: T }[];
+  expect(values, type).toHaveLength(1);
+  const [first] = values;
+  if (!first) throw new Error(`no ${type}`);
+  return first.Properties;
+}
+
+function alarmByName(template: Template, name: string): AlarmProps {
+  return onlyProps<AlarmProps>(template, 'AWS::CloudWatch::Alarm', { AlarmName: name });
+}
+
+function metricStats(alarm: AlarmProps) {
+  return alarm.Metrics.flatMap((m) => (m.MetricStat ? [m.MetricStat] : []));
+}
+
+function dashboardBody(template: Template): string {
+  const props = onlyProps<{ DashboardName: string; DashboardBody: unknown }>(
+    template,
+    'AWS::CloudWatch::Dashboard',
+  );
+  return JSON.stringify(props.DashboardBody);
 }
 
 const ALARM_IDS = [
@@ -82,7 +136,7 @@ describe('Monitoring', () => {
     const { template, monitoring } = synth();
     template.resourceCountIs('AWS::CloudWatch::Alarm', ALARM_IDS.length);
     expect(Object.keys(monitoring.alarms).sort()).toEqual([...ALARM_IDS].sort());
-    const topicRef = [{ Ref: expect.stringMatching(/AlarmTopic/) }];
+    const topicRef = [{ Ref: expect.stringMatching(/AlarmTopic/) as unknown }];
     for (const id of ALARM_IDS) {
       const alarm = alarmByName(template, `LongTweet-test-${id}`);
       expect(alarm.AlarmDescription).toContain(`${RUNBOOK_URL}#${id}`);
@@ -121,22 +175,21 @@ describe('Monitoring', () => {
 
   it('uses an explicit timeout when given one', () => {
     const { template } = synth({ fnTimeout: Duration.seconds(29) });
-    expect(alarmByName(template, 'LongTweet-test-lambda-duration-near-timeout').Threshold).toBe(23200);
+    const alarm = alarmByName(template, 'LongTweet-test-lambda-duration-near-timeout');
+    expect(alarm.Threshold).toBe(23200);
   });
 
   it('alarms on the API 5xx rate with a request floor, and on p95 latency', () => {
     const { template } = synth();
     const rate = alarmByName(template, 'LongTweet-test-api-5xx-rate');
-    expect(rate.Threshold).toBe(5);
-    expect(rate.EvaluationPeriods).toBe(3);
-    expect(rate.DatapointsToAlarm).toBe(2);
-    const expression = rate.Metrics.find((m: { Expression?: string }) => m.Expression);
-    expect(expression.Expression).toBe('IF(requests >= 20, 100 * FILL(errors, 0) / requests, 0)');
-    const names = rate.Metrics.filter((m: { MetricStat?: unknown }) => m.MetricStat).map(
-      (m: { MetricStat: { Metric: { MetricName: string; Namespace: string } } }) =>
-        `${m.MetricStat.Metric.Namespace}/${m.MetricStat.Metric.MetricName}`,
+    expect(rate).toMatchObject({ Threshold: 5, EvaluationPeriods: 3, DatapointsToAlarm: 2 });
+    expect(rate.Metrics.find((m) => m.Expression)?.Expression).toBe(
+      'IF(requests >= 20, 100 * FILL(errors, 0) / requests, 0)',
     );
-    expect(names.sort()).toEqual(['AWS/ApiGateway/5xx', 'AWS/ApiGateway/Count']);
+    const stats = metricStats(rate).map((m) => `${m.Metric.MetricName}:${m.Stat}`);
+    // Count keeps the HTTP API construct's SampleCount statistic.
+    expect(stats.sort()).toEqual(['5xx:Sum', 'Count:SampleCount']);
+    for (const m of metricStats(rate)) expect(m.Metric.Namespace).toBe('AWS/ApiGateway');
 
     expect(alarmByName(template, 'LongTweet-test-api-p95-latency')).toMatchObject({
       Namespace: 'AWS/ApiGateway',
@@ -150,14 +203,14 @@ describe('Monitoring', () => {
     const { template } = synth();
     const alarm = alarmByName(template, 'LongTweet-test-cloudfront-5xx-rate');
     expect(alarm.Threshold).toBe(2);
-    const stats = alarm.Metrics.filter((m: { MetricStat?: unknown }) => m.MetricStat);
+    const stats = metricStats(alarm);
     expect(stats).toHaveLength(2);
     for (const m of stats) {
-      expect(m.MetricStat.Metric.Namespace).toBe('AWS/CloudFront');
-      expect(m.MetricStat.Metric.Dimensions).toEqual(
+      expect(m.Metric.Namespace).toBe('AWS/CloudFront');
+      expect(m.Metric.Dimensions).toEqual(
         expect.arrayContaining([
           { Name: 'Region', Value: 'Global' },
-          { Name: 'DistributionId', Value: expect.anything() },
+          { Name: 'DistributionId', Value: expect.anything() as unknown },
         ]),
       );
     }
@@ -169,22 +222,30 @@ describe('Monitoring', () => {
 
   it('warns, but synthesizes, when the stack has no explicit region', () => {
     const { stack } = synth({}, null);
-    Annotations.fromStack(stack).hasWarning('*', Match.stringLikeRegexp('CloudFront metrics exist only in us-east-1'));
+    Annotations.fromStack(stack).hasWarning(
+      '*',
+      Match.stringLikeRegexp('CloudFront metrics exist only in us-east-1'),
+    );
   });
 
-  it('alarms on DynamoDB throttles and system errors', () => {
+  it('alarms on DynamoDB throttles (1 of 2 periods, for late data) and system errors', () => {
     const { template } = synth();
     const throttles = alarmByName(template, 'LongTweet-test-dynamodb-throttles');
-    const throttleNames = throttles.Metrics.filter((m: { MetricStat?: unknown }) => m.MetricStat).map(
-      (m: { MetricStat: { Metric: { MetricName: string } } }) => m.MetricStat.Metric.MetricName,
-    );
-    expect(throttleNames.sort()).toEqual(['ReadThrottleEvents', 'WriteThrottleEvents']);
+    expect(throttles).toMatchObject({ EvaluationPeriods: 2, DatapointsToAlarm: 1, Threshold: 1 });
+    expect(
+      metricStats(throttles)
+        .map((m) => m.Metric.MetricName)
+        .sort(),
+    ).toEqual(['ReadThrottleEvents', 'WriteThrottleEvents']);
+
     const errors = alarmByName(template, 'LongTweet-test-dynamodb-system-errors');
-    const errorMetrics = errors.Metrics.filter((m: { MetricStat?: unknown }) => m.MetricStat);
-    expect(errorMetrics.length).toBeGreaterThanOrEqual(4);
-    for (const m of errorMetrics) {
-      expect(m.MetricStat.Metric.MetricName).toBe('SystemErrors');
-    }
+    const errorStats = metricStats(errors);
+    expect(errorStats).toHaveLength(DYNAMODB_OPERATIONS.length);
+    for (const m of errorStats) expect(m.Metric.MetricName).toBe('SystemErrors');
+    const operations = errorStats.map(
+      (m) => m.Metric.Dimensions?.find((d) => d.Name === 'Operation')?.Value,
+    );
+    expect(operations.sort()).toEqual(['DeleteItem', 'GetItem', 'PutItem', 'Query', 'UpdateItem']);
   });
 
   it('subscribes the alarm email to one topic that only accepts TLS', () => {
@@ -197,9 +258,18 @@ describe('Monitoring', () => {
     template.hasResourceProperties('AWS::SNS::TopicPolicy', {
       PolicyDocument: {
         Statement: Match.arrayWith([
-          Match.objectLike({ Effect: 'Deny', Condition: { Bool: { 'aws:SecureTransport': 'false' } } }),
-          Match.objectLike({ Sid: 'AllowCloudWatchAlarms', Principal: { Service: 'cloudwatch.amazonaws.com' } }),
-          Match.objectLike({ Sid: 'AllowBudgets', Principal: { Service: 'budgets.amazonaws.com' } }),
+          Match.objectLike({
+            Effect: 'Deny',
+            Condition: { Bool: { 'aws:SecureTransport': 'false' } },
+          }),
+          Match.objectLike({
+            Sid: 'AllowCloudWatchAlarms',
+            Principal: { Service: 'cloudwatch.amazonaws.com' },
+          }),
+          Match.objectLike({
+            Sid: 'AllowBudgets',
+            Principal: { Service: 'budgets.amazonaws.com' },
+          }),
         ]),
       },
     });
@@ -213,6 +283,15 @@ describe('Monitoring', () => {
 
   it('creates a monthly cost budget with alerts at 80% actual, 100% forecast and 100% actual', () => {
     const { template } = synth();
+    const notification = (type: string, threshold: number) =>
+      Match.objectLike({
+        Notification: {
+          NotificationType: type,
+          ComparisonOperator: 'GREATER_THAN',
+          Threshold: threshold,
+          ThresholdType: 'PERCENTAGE',
+        },
+      });
     template.hasResourceProperties('AWS::Budgets::Budget', {
       Budget: {
         BudgetName: 'LongTweet-test-monthly-cost',
@@ -221,14 +300,22 @@ describe('Monitoring', () => {
         BudgetLimit: { Amount: 25, Unit: 'USD' },
       },
       NotificationsWithSubscribers: [
-        Match.objectLike({ Notification: { NotificationType: 'ACTUAL', ComparisonOperator: 'GREATER_THAN', Threshold: 80, ThresholdType: 'PERCENTAGE' } }),
-        Match.objectLike({ Notification: { NotificationType: 'FORECASTED', ComparisonOperator: 'GREATER_THAN', Threshold: 100, ThresholdType: 'PERCENTAGE' } }),
-        Match.objectLike({ Notification: { NotificationType: 'ACTUAL', ComparisonOperator: 'GREATER_THAN', Threshold: 100, ThresholdType: 'PERCENTAGE' } }),
+        notification('ACTUAL', 80),
+        notification('FORECASTED', 100),
+        notification('ACTUAL', 100),
       ],
     });
-    const budget = Object.values(template.findResources('AWS::Budgets::Budget'))[0];
-    for (const n of budget.Properties.NotificationsWithSubscribers) {
-      expect(n.Subscribers).toEqual([{ SubscriptionType: 'SNS', Address: { Ref: expect.stringMatching(/AlarmTopic/) } }]);
+    const budget = onlyProps<{ NotificationsWithSubscribers: { Subscribers: unknown }[] }>(
+      template,
+      'AWS::Budgets::Budget',
+    );
+    for (const n of budget.NotificationsWithSubscribers) {
+      expect(n.Subscribers).toEqual([
+        {
+          SubscriptionType: 'SNS',
+          Address: { Ref: expect.stringMatching(/AlarmTopic/) as unknown },
+        },
+      ]);
     }
   });
 
@@ -243,17 +330,21 @@ describe('Monitoring', () => {
       LogGroupName: { Ref: Match.stringLikeRegexp('FnLogs') },
       FilterPattern: '{ ($.msg = "request") && ($.route = "POST /api/posts") && ($.status = 201) }',
       MetricTransformations: [
-        { MetricNamespace: 'LongTweet/test', MetricName: 'Publishes', MetricValue: '1', Unit: 'Count' },
+        {
+          MetricNamespace: 'LongTweet/test',
+          MetricName: 'Publishes',
+          MetricValue: '1',
+          Unit: 'Count',
+        },
       ],
     });
   });
 
   it('builds a dashboard with read and write golden signals', () => {
     const { template } = synth();
-    const dashboards = template.findResources('AWS::CloudWatch::Dashboard');
-    const [dashboard] = Object.values(dashboards);
-    expect(dashboard.Properties.DashboardName).toBe('LongTweet-test');
-    const body = JSON.stringify(dashboard.Properties.DashboardBody);
+    const props = onlyProps<{ DashboardName: string }>(template, 'AWS::CloudWatch::Dashboard');
+    expect(props.DashboardName).toBe('LongTweet-test');
+    const body = dashboardBody(template);
     for (const text of [
       'Reads: CloudFront requests',
       'Reads: bytes downloaded',
@@ -283,10 +374,7 @@ describe('Monitoring', () => {
         RealtimeMetricsSubscriptionConfig: { RealtimeMetricsSubscriptionStatus: 'Enabled' },
       },
     });
-    const body = JSON.stringify(
-      Object.values(template.findResources('AWS::CloudWatch::Dashboard'))[0].Properties.DashboardBody,
-    );
-    expect(body).toContain('CacheHitRate');
+    expect(dashboardBody(template)).toContain('CacheHitRate');
   });
 
   it('rejects a stage name that would make invalid resource names', () => {
@@ -298,5 +386,48 @@ describe('Monitoring', () => {
     const outputs = Object.keys(template.findOutputs('*'));
     expect(outputs.some((k) => k.includes('DashboardUrl'))).toBe(true);
     expect(outputs.some((k) => k.includes('AlarmTopicArn'))).toBe(true);
+  });
+});
+
+describe('monitorStack on the real app stack', () => {
+  let webAssetsDir: string;
+
+  beforeAll(() => {
+    webAssetsDir = mkdtempSync(path.join(tmpdir(), 'longtweet-monitoring-'));
+    mkdirSync(path.join(webAssetsDir, 'assets'));
+    writeFileSync(path.join(webAssetsDir, 'index.html'), '<!doctype html><html></html>');
+    writeFileSync(path.join(webAssetsDir, '404.html'), '<!doctype html><html></html>');
+    writeFileSync(path.join(webAssetsDir, 'assets', 'app.js'), '');
+  });
+  afterAll(() => rmSync(webAssetsDir, { recursive: true, force: true }));
+
+  it('attaches to LongTweetStack through its monitoring hook, with the stage config', () => {
+    const app = new App();
+    const config = { ...stageConfig('staging'), alarmEmail: 'ops@example.com' };
+    const stack = new LongTweetStack(app, stackName('staging'), {
+      config,
+      webAssetsDir,
+      env: { account: '123456789012', region: DEPLOY_REGION },
+      monitoring: monitorStack,
+    });
+    const template = Template.fromStack(stack);
+
+    template.resourceCountIs('AWS::CloudWatch::Alarm', ALARM_IDS.length);
+    // The real function's 15 s timeout drives the duration alarm.
+    const timeout = stack.fn.timeout?.toMilliseconds() ?? 0;
+    expect(timeout).toBeGreaterThan(0);
+    expect(alarmByName(template, 'LongTweet-staging-lambda-duration-near-timeout').Threshold).toBe(
+      Math.round(timeout * 0.8),
+    );
+    // Publishes are counted from the stack's own log group.
+    const filter = onlyProps<{ LogGroupName: unknown }>(template, 'AWS::Logs::MetricFilter');
+    expect(filter.LogGroupName).toEqual({
+      Ref: stack.getLogicalId(stack.logGroup.node.defaultChild as logs.CfnLogGroup),
+    });
+    template.hasResourceProperties('AWS::Budgets::Budget', {
+      Budget: Match.objectLike({ BudgetLimit: { Amount: config.monthlyBudgetUsd, Unit: 'USD' } }),
+    });
+    template.hasResourceProperties('AWS::SNS::Subscription', { Endpoint: 'ops@example.com' });
+    template.resourceCountIs('AWS::CloudFront::MonitoringSubscription', 0);
   });
 });

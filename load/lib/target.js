@@ -7,7 +7,11 @@
  * Production hosts. A load test against any of these is refused, whatever
  * other settings say. Point the tests at a staging stack instead.
  */
-export const BLOCKED_HOSTS = Object.freeze(['longtweet.io', 'www.longtweet.io', 'api.longtweet.io']);
+export const BLOCKED_HOSTS = Object.freeze([
+  'longtweet.io',
+  'www.longtweet.io',
+  'api.longtweet.io',
+]);
 
 const LOCAL_HOSTS = ['localhost', '127.0.0.1', '[::1]'];
 
@@ -24,9 +28,10 @@ export function parseTarget(raw) {
   }
   // scheme://host[:port][/path]. No user info, query or fragment: "@" in the
   // authority is how a URL hides its real host, so it is rejected outright.
-  const match = /^([A-Za-z][A-Za-z0-9+.-]*):\/\/(\[[0-9A-Fa-f:.]+\]|[^/?#:@\s]+)(?::(\d{1,5}))?(\/[^?#\s]*)?$/.exec(
-    raw.trim(),
-  );
+  const match =
+    /^([A-Za-z][A-Za-z0-9+.-]*):\/\/(\[[0-9A-Fa-f:.]+\]|[^/?#:@\s]+)(?::(\d{1,5}))?(\/[^?#\s]*)?$/.exec(
+      raw.trim(),
+    );
   if (!match) {
     throw new Error(`TARGET_URL is not a plain https URL: ${JSON.stringify(raw)}`);
   }
@@ -40,7 +45,9 @@ export function parseTarget(raw) {
   }
   const local = LOCAL_HOSTS.includes(host);
   if (scheme !== 'https' && !(scheme === 'http' && local)) {
-    throw new Error(`TARGET_URL must use https (http is only allowed for localhost), got ${scheme}://`);
+    throw new Error(
+      `TARGET_URL must use https (http is only allowed for localhost), got ${scheme}://`,
+    );
   }
   if (port !== undefined && (Number(port) < 1 || Number(port) > 65535)) {
     throw new Error(`TARGET_URL has an invalid port: ${port}`);

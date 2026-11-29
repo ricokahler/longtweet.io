@@ -8,20 +8,20 @@ In the commands below, `<stage>` is `staging` or `production`, and the values in
 aws cloudformation describe-stacks --stack-name LongTweet-<stage> --query "Stacks[0].Outputs" --output table
 ```
 
-| Output | Used as |
-| --- | --- |
-| `SiteUrl` | `SITE_URL` |
-| `BucketName` | `BUCKET` |
-| `TableName` | `TABLE` |
+| Output           | Used as           |
+| ---------------- | ----------------- |
+| `SiteUrl`        | `SITE_URL`        |
+| `BucketName`     | `BUCKET`          |
+| `TableName`      | `TABLE`           |
 | `DistributionId` | `DISTRIBUTION_ID` |
-| `FunctionName` | `FUNCTION` |
+| `FunctionName`   | `FUNCTION`        |
 
 ## Where to look
 
 - **Dashboard:** CloudWatch, Dashboards, `LongTweet-<stage>` (the stack output `DashboardUrl` links to it). Top row is reads (CloudFront requests, bytes, error rate, cache hit rate), then writes (publishes per hour, Lambda duration and errors, API requests and latency), then DynamoDB and S3, then every alarm's state.
 - **Alarms:** CloudWatch, Alarms, names start with `LongTweet-<stage>-`. Each alarm's description says why its threshold is what it is and links to its section below.
 - **Notifications:** one SNS topic, `LongTweet-<stage>-alarms`, emails the stage's `alarmEmail` from `infra/config.ts` when an alarm fires and when it clears. Budget alerts go to the same topic.
-- **Logs:** CloudWatch Logs, the Lambda's log group (30 days). One JSON line per API request: `requestId`, `method`, `route`, `status`, `durationMs`, and `error` (a class name) on failures. No IP addresses, user ids, tokens or post content are logged.
+- **Logs:** CloudWatch Logs, the Lambda's log group, named `LongTweet-<stage>-ApiLogs...` (30 days). One JSON line per API request: `requestId`, `method`, `route`, `status`, `durationMs`, and `error` (a class name) on failures. No IP addresses, user ids, tokens or post content are logged.
 - **No access logs, on purpose.** CloudFront access logging is off and there is no per-post view tracking. Reads are visible only as totals on the dashboard.
 - **Deploy history:** GitHub Actions, workflows "Deploy staging" and "Promote to production". CloudFormation, stack `LongTweet-<stage>`, Events tab, for what changed.
 - **Live eval traces:** each "Deploy staging" run uploads `eval-staging-<sha>` (kept 30 days) with every step, URL, status code and the cleanup result.
@@ -49,29 +49,33 @@ filter @type = "REPORT" or @message like /Task timed out/
 
 Done once per AWS account, by a person with admin access (for example through `aws sso login`). Nothing here uses long-lived keys.
 
+**Use two AWS accounts: one for staging, one for production.** The CDK bootstrap roles can deploy any stack in their account, so in a shared account the staging deploy role could change production without the production approval. The OIDC stack refuses to put both roles in one account unless you pass `-c githubOidcSharedAccount=true` to accept that risk.
+
 1. **Bootstrap CDK** in each account, in us-east-1:
 
    ```sh
    npx cdk bootstrap aws://<account id>/us-east-1
    ```
 
-2. **Deploy the GitHub OIDC stack** (`infra/lib/github-oidc-stack.ts`). It creates the GitHub OIDC identity provider and one deploy role per GitHub environment. A role can only be assumed by a GitHub Actions job from `ricokahler/longtweet.io` running in the matching GitHub environment, and it can only assume the CDK bootstrap roles.
+2. **Deploy the GitHub OIDC stack** (`infra/lib/github-oidc-stack.ts`) in each account, naming that account's GitHub environment. It creates the GitHub OIDC identity provider and the deploy role. The role can only be assumed by a GitHub Actions job from `ricokahler/longtweet.io` running in that GitHub environment, and it can only assume the CDK bootstrap roles.
 
    ```sh
-   npx cdk deploy LongTweet-GitHubOidc
+   npx cdk deploy LongTweet-GitHubOidc -c githubEnvironments=staging      # in the staging account
+   npx cdk deploy LongTweet-GitHubOidc -c githubEnvironments=production   # in the production account
    ```
 
-   - Staging and production in separate accounts (recommended): deploy it in each account with only that environment, `-c githubEnvironments=staging` or `-c githubEnvironments=production`.
    - The account already has a GitHub OIDC provider (only one is allowed per account): add `-c githubOidcProviderArn=<its ARN>`.
-   - The stack outputs the role ARNs.
+   - The stack outputs the role ARN (`DeployRoleArn<environment>`).
 
 3. **GitHub environments** (repository Settings, Environments):
    - `staging`: deployment branches limited to `master`.
-   - `production`: required reviewers (Rico), deployment branches limited to `master`. This approval is what stops any automatic production change.
+   - `production`: required reviewers (Rico), deployment branches limited to `master`, and "Allow administrators to bypass configured protection rules" turned off. This approval is what stops any automatic production change. "Promote to production" checks these rules through the GitHub API and refuses to run if the environment has no required reviewers or no branch limit (for example if it was deleted, since GitHub would recreate it without protection).
 
-4. **GitHub variables** (repository Settings, Secrets and variables, Actions, Variables): `AWS_STAGING_ROLE_ARN` and `AWS_PRODUCTION_ROLE_ARN`, from the stack outputs. Use repository variables (a role ARN is not a secret; the role's trust policy is what protects it). A repository secret with the same name also works. Until `AWS_STAGING_ROLE_ARN` is set, "Deploy staging" builds and tests, then skips the deploy with a notice.
+4. **GitHub variables** with the role ARNs from step 2 (a role ARN is not a secret; the role's trust policy is what protects it; a secret with the same name also works):
+   - `AWS_STAGING_ROLE_ARN` as a **repository** variable (Settings, Secrets and variables, Actions, Variables). "Deploy staging" checks for it before entering the environment; until it is set, it builds and tests, then skips the deploy with a notice.
+   - `AWS_PRODUCTION_ROLE_ARN` as a variable of the **`production` environment**, so deleting the environment also removes it.
 
-5. **Alarm email:** set `alarmEmail` (and `monthlyBudgetUsd`) for the stage in `infra/config.ts`. After the first deploy AWS sends a confirmation email; nothing is delivered until someone clicks the link.
+5. **Alarm email:** set `alarmEmail` (and `monthlyBudgetUsd`) for the stage in `infra/config.ts`. After the first deploy AWS sends a confirmation email; nothing is delivered until someone clicks the link. The budget covers the whole AWS account, which is one more reason for one account per stage.
 
 6. **X sign-in keys (optional):** see [Rotate the X API keys](#rotate-the-x-api-keys). X sign-in turns on when both parameters exist.
 
@@ -100,35 +104,45 @@ If a deploy fails halfway, CloudFormation rolls the stack back to the previous v
 
 ### Restore an overwritten or deleted post page (S3 versioning)
 
-The bucket keeps every version of every object. A delete adds a "delete marker" on top; an overwrite adds a new version on top.
+The bucket keeps every version of every object for **30 days** (a lifecycle rule then removes old versions). A delete adds a "delete marker" on top; an overwrite adds a new version on top. Each post has two objects: the page `posts/<id>` and its body `content/<id>.json` (the Markdown, used for "My posts" and export). Restore both.
+
+Post ids are 7 to 14 characters, so a prefix such as `posts/abc123XYZ` also matches a longer id like `posts/abc123XYZ9`. The commands below keep only the exact key.
 
 ```sh
-ID=abc123XYZ   # the 9-character id from the post URL
-aws s3api list-object-versions --bucket "$BUCKET" --prefix "posts/$ID" \
-  --query "{versions: Versions[].{id: VersionId, latest: IsLatest, at: LastModified}, deletes: DeleteMarkers[].{id: VersionId, latest: IsLatest, at: LastModified}}"
+ID=abc123XYZ   # the id from the post URL
+for KEY in "posts/$ID" "content/$ID.json"; do
+  aws s3api list-object-versions --bucket "$BUCKET" --prefix "$KEY" --output json \
+    | jq --arg key "$KEY" '{key: $key,
+        versions: [.Versions[]? | select(.Key == $key) | {id: .VersionId, latest: .IsLatest, at: .LastModified}],
+        deletes: [.DeleteMarkers[]? | select(.Key == $key) | {id: .VersionId, latest: .IsLatest, at: .LastModified}]}'
+done
 ```
+
+For each of the two keys:
 
 - **Deleted:** remove the delete marker, and the previous version becomes current again:
 
   ```sh
-  aws s3api delete-object --bucket "$BUCKET" --key "posts/$ID" --version-id <delete marker id>
+  aws s3api delete-object --bucket "$BUCKET" --key "$KEY" --version-id <delete marker id>
   ```
 
 - **Overwritten:** copy the good version back on top (its content type and cache headers come with it):
 
   ```sh
-  aws s3api copy-object --bucket "$BUCKET" --key "posts/$ID" \
-    --copy-source "$BUCKET/posts/$ID?versionId=<good version id>"
+  aws s3api copy-object --bucket "$BUCKET" --key "$KEY" \
+    --copy-source "$BUCKET/$KEY?versionId=<good version id>"
   ```
 
-Then clear the CDN copy and check:
+Then clear the CDN copy (readers ask for `/<id>`, the router rewrites it to `/posts/<id>`, so clear both) and check:
 
 ```sh
-aws cloudfront create-invalidation --distribution-id "$DISTRIBUTION_ID" --paths "/$ID"
-curl -sI "$SITE_URL/$ID" | head -1
+INV=$(aws cloudfront create-invalidation --distribution-id "$DISTRIBUTION_ID" \
+  --paths "/$ID" "/posts/$ID" --query Invalidation.Id --output text)
+aws cloudfront wait invalidation-completed --distribution-id "$DISTRIBUTION_ID" --id "$INV"
+curl -sI "$SITE_URL/$ID" | head -1   # expect 200
 ```
 
-A post deleted through the app also lost its DynamoDB records (the post with its Markdown, and its entry in the author's list). Restoring only the page makes the link work again, but the author will not see the post in "My posts" and cannot delete it. To restore those records too, use the next section.
+A post deleted through the app also lost its DynamoDB records (the post record and its entry in the author's list). Restoring only the objects makes the link work again, but the author will not see the post in "My posts" and cannot delete it. To restore those records too, use the next section.
 
 ### Restore DynamoDB (point-in-time recovery)
 
@@ -156,40 +170,46 @@ For a post, copy both `posts` / `<id>` and its index entry `user-posts/<author i
 
 Long Tweet has no moderation features. Remove a post only when the law requires it (for example a court order). This is a manual procedure for the owner of the AWS account.
 
-1. Keep a record of the request and the legal basis outside this repository. Note the post id (the 9 characters after the domain).
+1. Keep a record of the request and the legal basis outside this repository. Note the post id (the characters after the domain).
 2. Read the post record, to know its author id for step 4:
 
    ```sh
+   ID=<id>
    aws dynamodb get-item --table-name "$TABLE" \
-     --key '{"pk": {"S": "posts"}, "sk": {"S": "<id>"}}'
+     --key "{\"pk\": {\"S\": \"posts\"}, \"sk\": {\"S\": \"$ID\"}}" --query Item.v.S --output text
    ```
 
-3. Delete the page and every older version of it (a normal delete would only hide it behind a delete marker):
+3. Delete the page `posts/<id>`, the body `content/<id>.json`, and every older version and delete marker of both (a normal delete only hides an object behind a delete marker). The `select` keeps exact keys only, so a longer id that starts with the same characters is never touched:
 
    ```sh
-   aws s3api list-object-versions --bucket "$BUCKET" --prefix "posts/<id>" \
-     --query "[Versions, DeleteMarkers][].{Key: Key, VersionId: VersionId}" --output json > versions.json
-   jq -c '.[]' versions.json | while read -r v; do
-     aws s3api delete-object --bucket "$BUCKET" \
-       --key "$(jq -r .Key <<<"$v")" --version-id "$(jq -r .VersionId <<<"$v")"
+   for KEY in "posts/$ID" "content/$ID.json"; do
+     aws s3api list-object-versions --bucket "$BUCKET" --prefix "$KEY" --output json \
+       | jq -r --arg key "$KEY" '[.Versions[]?, .DeleteMarkers[]?] | .[] | select(.Key == $key) | .VersionId' \
+       | while read -r VERSION; do
+           aws s3api delete-object --bucket "$BUCKET" --key "$KEY" --version-id "$VERSION"
+         done
    done
    ```
 
 4. Delete the two DynamoDB records:
 
    ```sh
-   aws dynamodb delete-item --table-name "$TABLE" --key '{"pk": {"S": "posts"}, "sk": {"S": "<id>"}}'
-   aws dynamodb delete-item --table-name "$TABLE" --key '{"pk": {"S": "user-posts/<author id>"}, "sk": {"S": "<id>"}}'
+   aws dynamodb delete-item --table-name "$TABLE" \
+     --key "{\"pk\": {\"S\": \"posts\"}, \"sk\": {\"S\": \"$ID\"}}"
+   aws dynamodb delete-item --table-name "$TABLE" \
+     --key "{\"pk\": {\"S\": \"user-posts/<author id>\"}, \"sk\": {\"S\": \"$ID\"}}"
    ```
 
-5. Clear the CDN copy and check it is gone:
+5. Clear both CDN paths, wait until CloudFront has finished, and check it is gone:
 
    ```sh
-   aws cloudfront create-invalidation --distribution-id "$DISTRIBUTION_ID" --paths "/<id>"
-   curl -sI "$SITE_URL/<id>" | head -1   # expect 404
+   INV=$(aws cloudfront create-invalidation --distribution-id "$DISTRIBUTION_ID" \
+     --paths "/$ID" "/posts/$ID" --query Invalidation.Id --output text)
+   aws cloudfront wait invalidation-completed --distribution-id "$DISTRIBUTION_ID" --id "$INV"
+   curl -sI "$SITE_URL/$ID" | head -1   # expect 404
    ```
 
-6. Point-in-time recovery backups still hold the DynamoDB record until they age out after 35 days. Do not restore a backup over that period without removing the record again.
+6. Point-in-time recovery backups still hold the DynamoDB records until they age out after 35 days. Do not restore a backup from that period without removing the records again.
 
 ## Rotate the X API keys
 

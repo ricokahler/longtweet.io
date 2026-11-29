@@ -79,6 +79,8 @@ jobs:
         run: npx cdk synth "$STACK" -c stage="$STAGE" --quiet
 
   deploy:
+    # promote-production.yml finds this job by name to prove a commit passed
+    # staging. Renaming it means older commits no longer count as passed.
     name: Deploy to staging and run the live eval
     needs: [preflight, test]
     # Skipped (not green) when the role is not configured. Only master deploys.
@@ -140,5 +142,6 @@ jobs:
         with:
           name: eval-staging-${{ github.sha }}
           path: eval-results/
-          if-no-files-found: warn
+          # The eval always writes a trace; a missing one is a failure.
+          if-no-files-found: error
           retention-days: 30

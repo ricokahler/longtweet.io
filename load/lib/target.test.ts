@@ -49,7 +49,11 @@ describe('load test target guard', () => {
   });
 
   it('blocks exactly the production hosts', () => {
-    expect([...BLOCKED_HOSTS].sort()).toEqual(['api.longtweet.io', 'longtweet.io', 'www.longtweet.io']);
+    expect([...BLOCKED_HOSTS].sort()).toEqual([
+      'api.longtweet.io',
+      'longtweet.io',
+      'www.longtweet.io',
+    ]);
   });
 
   it('reads positive numbers from settings', () => {

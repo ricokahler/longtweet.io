@@ -115,14 +115,20 @@ export class GitHubOidcStack extends Stack {
     for (const env of environments) {
       // GitHub allows more, but these names end up in role names and claims.
       if (!/^[a-z0-9-]+$/.test(env)) {
-        throw new Error(`GitHubOidcStack: environment must be lowercase letters, digits or hyphens, got "${env}"`);
+        throw new Error(
+          `GitHubOidcStack: environment must be lowercase letters, digits or hyphens, got "${env}"`,
+        );
       }
     }
     const qualifier = props.cdkQualifier ?? 'hnb659fds';
     const regions = props.regions ?? ['us-east-1'];
 
     this.provider = props.existingProviderArn
-      ? iam.OidcProviderNative.fromOidcProviderArn(this, 'GitHubProvider', props.existingProviderArn)
+      ? iam.OidcProviderNative.fromOidcProviderArn(
+          this,
+          'GitHubProvider',
+          props.existingProviderArn,
+        )
       : new iam.OidcProviderNative(this, 'GitHubProvider', {
           url: GITHUB_OIDC_URL,
           clientIds: [GITHUB_OIDC_AUDIENCE],

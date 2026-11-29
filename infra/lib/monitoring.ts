@@ -17,14 +17,7 @@
  * interfaces), so it can be attached to the app stack in one line and tested on
  * its own with stand-in resources.
  */
-import {
-  Annotations,
-  Aws,
-  CfnOutput,
-  Duration,
-  Stack,
-  Token,
-} from 'aws-cdk-lib';
+import { Annotations, Aws, CfnOutput, Duration, Stack, Token } from 'aws-cdk-lib';
 import * as apigwv2 from 'aws-cdk-lib/aws-apigatewayv2';
 import * as budgets from 'aws-cdk-lib/aws-budgets';
 import * as cloudfront from 'aws-cdk-lib/aws-cloudfront';
@@ -43,8 +36,7 @@ import { Construct } from 'constructs';
 export const CLOUDFRONT_METRICS_REGION = 'us-east-1';
 
 /** Every alarm description links to the matching section of the runbook. */
-export const RUNBOOK_URL =
-  'https://github.com/ricokahler/longtweet.io/blob/master/docs/runbook.md';
+export const RUNBOOK_URL = 'https://github.com/ricokahler/longtweet.io/blob/master/docs/runbook.md';
 
 /**
  * The DynamoDB operations the app uses (the same five its IAM policy allows).
@@ -66,12 +58,11 @@ export const DYNAMODB_OPERATIONS: readonly dynamodb.Operation[] = [
  * A log metric filter turns it into the "publishes" metric, so the app needs
  * no extra metrics code and nothing about the post or its author is recorded.
  */
-export const DEFAULT_PUBLISH_FILTER_PATTERN: logs.IFilterPattern =
-  logs.FilterPattern.all(
-    logs.FilterPattern.stringValue('$.msg', '=', 'request'),
-    logs.FilterPattern.stringValue('$.route', '=', 'POST /api/posts'),
-    logs.FilterPattern.numberValue('$.status', '=', 201),
-  );
+export const DEFAULT_PUBLISH_FILTER_PATTERN: logs.IFilterPattern = logs.FilterPattern.all(
+  logs.FilterPattern.stringValue('$.msg', '=', 'request'),
+  logs.FilterPattern.stringValue('$.route', '=', 'POST /api/posts'),
+  logs.FilterPattern.numberValue('$.status', '=', 201),
+);
 
 export interface MonitoringProps {
   /** Stage name, such as staging or production. Used in every name. */
@@ -151,9 +142,7 @@ export class Monitoring extends Construct {
     super(scope, id);
 
     if (!/^[A-Za-z0-9-]+$/.test(props.stage)) {
-      throw new Error(
-        `Monitoring: stage must be letters, digits or hyphens, got "${props.stage}"`,
-      );
+      throw new Error(`Monitoring: stage must be letters, digits or hyphens, got "${props.stage}"`);
     }
     this.prefix = `LongTweet-${props.stage}`;
 
@@ -207,9 +196,7 @@ export class Monitoring extends Construct {
       }),
     );
     if (props.alarmEmail) {
-      this.topic.addSubscription(
-        new subscriptions.EmailSubscription(props.alarmEmail),
-      );
+      this.topic.addSubscription(new subscriptions.EmailSubscription(props.alarmEmail));
     }
 
     if (props.cloudFrontAdditionalMetrics) {
@@ -324,10 +311,7 @@ export class Monitoring extends Construct {
     return budget;
   }
 
-  private createDashboard(
-    props: MonitoringProps,
-    timeout: Duration,
-  ): cloudwatch.Dashboard {
+  private createDashboard(props: MonitoringProps, timeout: Duration): cloudwatch.Dashboard {
     const cf = cloudFrontMetrics(props.distribution);
     const { fn, api, table, bucket } = props;
     const dashboard = new cloudwatch.Dashboard(this, 'Dashboard', {
@@ -406,9 +390,21 @@ export class Monitoring extends Construct {
         width: 6,
         height: h,
         left: [
-          fn.metricDuration({ statistic: cloudwatch.Stats.p(50), period: FIVE_MINUTES, label: 'p50' }),
-          fn.metricDuration({ statistic: cloudwatch.Stats.p(95), period: FIVE_MINUTES, label: 'p95' }),
-          fn.metricDuration({ statistic: cloudwatch.Stats.p(99), period: FIVE_MINUTES, label: 'p99' }),
+          fn.metricDuration({
+            statistic: cloudwatch.Stats.p(50),
+            period: FIVE_MINUTES,
+            label: 'p50',
+          }),
+          fn.metricDuration({
+            statistic: cloudwatch.Stats.p(95),
+            period: FIVE_MINUTES,
+            label: 'p95',
+          }),
+          fn.metricDuration({
+            statistic: cloudwatch.Stats.p(99),
+            period: FIVE_MINUTES,
+            label: 'p99',
+          }),
         ],
         leftYAxis: { min: 0 },
         leftAnnotations: [
@@ -433,8 +429,16 @@ export class Monitoring extends Construct {
         height: h,
         left: [api.metricCount({ period: FIVE_MINUTES, label: 'Requests' })],
         right: [
-          api.metricClientError({ statistic: cloudwatch.Stats.SUM, period: FIVE_MINUTES, label: '4xx' }),
-          api.metricServerError({ statistic: cloudwatch.Stats.SUM, period: FIVE_MINUTES, label: '5xx' }),
+          api.metricClientError({
+            statistic: cloudwatch.Stats.SUM,
+            period: FIVE_MINUTES,
+            label: '4xx',
+          }),
+          api.metricServerError({
+            statistic: cloudwatch.Stats.SUM,
+            period: FIVE_MINUTES,
+            label: '5xx',
+          }),
         ],
         leftYAxis: { min: 0 },
         rightYAxis: { min: 0 },
@@ -448,8 +452,16 @@ export class Monitoring extends Construct {
         width: 6,
         height: h,
         left: [
-          api.metricLatency({ statistic: cloudwatch.Stats.p(50), period: FIVE_MINUTES, label: 'p50' }),
-          api.metricLatency({ statistic: cloudwatch.Stats.p(95), period: FIVE_MINUTES, label: 'p95' }),
+          api.metricLatency({
+            statistic: cloudwatch.Stats.p(50),
+            period: FIVE_MINUTES,
+            label: 'p50',
+          }),
+          api.metricLatency({
+            statistic: cloudwatch.Stats.p(95),
+            period: FIVE_MINUTES,
+            label: 'p95',
+          }),
         ],
         leftYAxis: { min: 0 },
       }),
@@ -458,8 +470,16 @@ export class Monitoring extends Construct {
         width: 6,
         height: h,
         left: [
-          table.metricConsumedReadCapacityUnits({ statistic: cloudwatch.Stats.SUM, period: FIVE_MINUTES, label: 'Read units' }),
-          table.metricConsumedWriteCapacityUnits({ statistic: cloudwatch.Stats.SUM, period: FIVE_MINUTES, label: 'Write units' }),
+          table.metricConsumedReadCapacityUnits({
+            statistic: cloudwatch.Stats.SUM,
+            period: FIVE_MINUTES,
+            label: 'Read units',
+          }),
+          table.metricConsumedWriteCapacityUnits({
+            statistic: cloudwatch.Stats.SUM,
+            period: FIVE_MINUTES,
+            label: 'Write units',
+          }),
         ],
         leftYAxis: { min: 0 },
       }),
@@ -549,7 +569,8 @@ export function buildAlarmSpecs(
     },
     {
       id: 'api-5xx-rate',
-      title: 'API: 5xx rate above 5% for 10 of 15 minutes (with at least 20 requests per 5 minutes)',
+      title:
+        'API: 5xx rate above 5% for 10 of 15 minutes (with at least 20 requests per 5 minutes)',
       metric: new cloudwatch.MathExpression({
         expression: 'IF(requests >= 20, 100 * FILL(errors, 0) / requests, 0)',
         usingMetrics: {
@@ -646,8 +667,14 @@ function dynamoThrottles(table: dynamodb.ITable): cloudwatch.IMetric {
   return new cloudwatch.MathExpression({
     expression: 'FILL(reads, 0) + FILL(writes, 0)',
     usingMetrics: {
-      reads: table.metric('ReadThrottleEvents', { statistic: cloudwatch.Stats.SUM, period: FIVE_MINUTES }),
-      writes: table.metric('WriteThrottleEvents', { statistic: cloudwatch.Stats.SUM, period: FIVE_MINUTES }),
+      reads: table.metric('ReadThrottleEvents', {
+        statistic: cloudwatch.Stats.SUM,
+        period: FIVE_MINUTES,
+      }),
+      writes: table.metric('WriteThrottleEvents', {
+        statistic: cloudwatch.Stats.SUM,
+        period: FIVE_MINUTES,
+      }),
     },
     period: FIVE_MINUTES,
     label: 'Throttle events',

@@ -1,3 +1,4 @@
+/* global __ENV */
 // Write-path load test: publishing at a steady, low rate.
 //
 // setup() creates throwaway accounts, the test publishes PUBLISH_PER_MINUTE
@@ -7,7 +8,10 @@
 //
 //   k6 run -e TARGET_URL=https://<staging distribution>.cloudfront.net load/write.js
 //
-// Settings (all optional): PUBLISH_PER_MINUTE (2), DURATION_MINUTES (10),
+// Before any load, setup() asks the target its stage (GET /api/config) and
+// stops unless it says EXPECT_STAGE (staging by default, never production).
+//
+// Settings (all optional): EXPECT_STAGE (staging), PUBLISH_PER_MINUTE (2), DURATION_MINUTES (10),
 // POST_CHARS (2000), P95_PUBLISH_MS (1500). See docs/load-test.md.
 //
 // The app's own limits shape this test: 30 posts per account per hour and 10
@@ -19,6 +23,7 @@ import exec from 'k6/execution';
 import { Counter, Trend } from 'k6/metrics';
 import {
   USER_AGENT,
+  assertStage,
   cleanUpAccount,
   publish,
   samplePost,
@@ -31,6 +36,7 @@ import { parseTarget, positiveNumber } from './lib/target.js';
 
 // Runs in every VU and before anything is sent: a production URL stops here.
 const { origin } = parseTarget(__ENV.TARGET_URL);
+const EXPECT_STAGE = __ENV.EXPECT_STAGE || 'staging';
 const PER_MINUTE = positiveNumber(__ENV.PUBLISH_PER_MINUTE, 2, 'PUBLISH_PER_MINUTE');
 const DURATION_MINUTES = positiveNumber(__ENV.DURATION_MINUTES, 10, 'DURATION_MINUTES');
 const POST_CHARS = Math.round(positiveNumber(__ENV.POST_CHARS, 2000, 'POST_CHARS'));
@@ -73,10 +79,13 @@ export const options = {
     // From the publish response to the page being served by CloudFront.
     publish_to_readable: ['p(95)<5000'],
     'checks{scenario:publish}': ['rate>0.99'],
+    // Every planned publish must run, or the rate was not tested.
+    dropped_iterations: ['count<1'],
   },
 };
 
 export function setup() {
+  assertStage(origin, EXPECT_STAGE);
   const accounts = [];
   try {
     for (let i = 0; i < ACCOUNTS; i += 1) {
@@ -88,7 +97,8 @@ export function setup() {
     }
   } catch (e) {
     console.error(`Setup failed, cleaning up: ${e}`);
-    for (const a of accounts) console.log(JSON.stringify(cleanUpAccount(origin, a.token, a.handle)));
+    for (const a of accounts)
+      console.log(JSON.stringify(cleanUpAccount(origin, a.token, a.handle)));
     throw e;
   }
   console.log(
@@ -121,5 +131,6 @@ export function teardown(data) {
     console.log(`Cleanup: ${JSON.stringify(result)}`);
     if (!result.accountDeleted || result.postsDeleted !== result.postsFound) ok = false;
   }
-  if (!ok) console.error('Cleanup incomplete. Remove the accounts above with load/cleanup.js');
+  // Marks the run failed (non-zero exit) without skipping the rest.
+  if (!ok) exec.test.fail('Cleanup incomplete. Remove the accounts above with load/cleanup.js');
 }

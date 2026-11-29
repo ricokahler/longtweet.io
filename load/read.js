@@ -1,3 +1,4 @@
+/* global __ENV */
 // Read-path load test: post pages and the home page through CloudFront.
 //
 // Posts are unlisted, so the test reads only posts it publishes itself:
@@ -7,7 +8,10 @@
 //
 //   k6 run -e TARGET_URL=https://<staging distribution>.cloudfront.net load/read.js
 //
-// Settings (all optional): PEAK_RPS (300), WARMUP_MINUTES (1),
+// Before any load, setup() asks the target its stage (GET /api/config) and
+// stops unless it says EXPECT_STAGE (staging by default, never production).
+//
+// Settings (all optional): EXPECT_STAGE (staging), PEAK_RPS (300), WARMUP_MINUTES (1),
 // RAMP_MINUTES (2), HOLD_MINUTES (5), POSTS (5), P95_POST_MS (300),
 // P95_HOME_MS (500). See docs/load-test.md.
 import http from 'k6/http';
@@ -15,7 +19,9 @@ import { check, fail } from 'k6';
 import exec from 'k6/execution';
 import {
   USER_AGENT,
+  assertStage,
   cleanUpAccount,
+  params,
   publish,
   samplePost,
   signUp,
@@ -27,6 +33,7 @@ import { parseTarget, positiveNumber } from './lib/target.js';
 
 // Runs in every VU and before anything is sent: a production URL stops here.
 const { origin } = parseTarget(__ENV.TARGET_URL);
+const EXPECT_STAGE = __ENV.EXPECT_STAGE || 'staging';
 const PEAK_RPS = positiveNumber(__ENV.PEAK_RPS, 300, 'PEAK_RPS');
 const WARMUP_MINUTES = positiveNumber(__ENV.WARMUP_MINUTES, 1, 'WARMUP_MINUTES');
 const RAMP_MINUTES = positiveNumber(__ENV.RAMP_MINUTES, 2, 'RAMP_MINUTES');
@@ -71,6 +78,7 @@ export const options = {
 };
 
 export function setup() {
+  assertStage(origin, EXPECT_STAGE);
   const handle = throwawayHandle();
   const password = throwawayPassword();
   const token = signUp(origin, handle, password);
@@ -82,9 +90,14 @@ export function setup() {
   try {
     const sizes = [1500, 3000, 6000, 12000, 2500];
     for (let i = 0; i < POSTS; i += 1) {
-      const { res, id } = publish(origin, token, samplePost(sizes[i % sizes.length], `read test ${i + 1}`), {
-        name: 'setup:publish',
-      });
+      const { res, id } = publish(
+        origin,
+        token,
+        samplePost(sizes[i % sizes.length], `read test ${i + 1}`),
+        {
+          name: 'setup:publish',
+        },
+      );
       if (!id) throw new Error(`Publish failed: ${res.status} ${res.body}`);
       ids.push(id);
     }
@@ -100,7 +113,10 @@ export function setup() {
   }
 
   // The home page's own assets, as a first visit would load them.
-  const home = http.get(`${origin}/`, { responseType: 'text', tags: { name: 'setup:home' } });
+  const home = http.get(
+    `${origin}/`,
+    params({ responseType: 'text', tags: { name: 'setup:home' } }),
+  );
   const assets = [];
   if (home.status === 200 && typeof home.body === 'string') {
     const re = /(?:src|href)="(\/assets\/[^"?#]+)"/g;
@@ -109,7 +125,9 @@ export function setup() {
       if (!assets.includes(m[1])) assets.push(m[1]);
     }
   }
-  console.log(`Reading ${ids.length} posts, the home page and ${assets.length} assets, up to ${PEAK_RPS} requests/s`);
+  console.log(
+    `Reading ${ids.length} posts, the home page and ${assets.length} assets, up to ${PEAK_RPS} requests/s`,
+  );
   return { handle, token, ids, assets };
 }
 
@@ -120,8 +138,12 @@ export default function (data) {
   if (page === 'asset' && data.assets.length === 0) page = 'post';
   const n = exec.scenario.iterationInTest;
   const path =
-    page === 'post' ? `/${data.ids[n % data.ids.length]}` : page === 'home' ? '/' : data.assets[n % data.assets.length];
-  const res = http.get(`${origin}${path}`, { tags: { page, name: page } });
+    page === 'post'
+      ? `/${data.ids[n % data.ids.length]}`
+      : page === 'home'
+        ? '/'
+        : data.assets[n % data.assets.length];
+  const res = http.get(`${origin}${path}`, params({ tags: { page, name: page } }));
   check(res, {
     'status is 200': (r) => r.status === 200,
     'has a content type': (r) => Boolean(r.headers['Content-Type']),
@@ -136,7 +158,8 @@ export function teardown(data) {
     const ms = waitForStatus(origin, `/${id}`, 404, 120, { name: 'cleanup:wait-for-404' });
     console.log(ms >= 0 ? `/${id} is gone after ${ms} ms` : `/${id} still served after 120 s`);
   }
-  if (!result.accountDeleted) {
-    console.error(`Cleanup incomplete. Remove ${data.handle} with load/cleanup.js`);
+  if (!result.accountDeleted || result.postsDeleted !== result.postsFound) {
+    // Marks the run failed (non-zero exit) without skipping the rest.
+    exec.test.fail(`Cleanup incomplete. Remove ${data.handle} with load/cleanup.js`);
   }
 }
