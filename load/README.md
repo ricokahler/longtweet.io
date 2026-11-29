@@ -19,4 +19,4 @@ node load/run.mjs read  --target https://<staging distribution>.cloudfront.net
 node load/run.mjs write --target https://<staging distribution>.cloudfront.net
 ```
 
-Never point these at production. The scripts refuse the production hosts by name, then ask the target `GET /api/config` and stop unless it reports `"stage": "staging"` (set `EXPECT_STAGE` for a personal dev stage; `production` is always refused). No request follows a redirect.
+Never point these at production. The scripts refuse the production hosts by name, then ask the target `GET /api/config` and stop unless it reports `"stage": "staging"` (pass `--expect-stage <name>` for a personal dev stage; `production` is always refused). No request follows a redirect, and only k6 output options may follow `--`.
