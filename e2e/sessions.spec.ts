@@ -77,6 +77,55 @@ test('a late answer for the previous account never shows on My posts', async ({
   await context.close();
 });
 
+test('a loaded list is never shown under another account, not even for a moment', async ({
+  browser,
+  request,
+}) => {
+  const first = await createAccount(request);
+  const second = await createAccount(request);
+  await publishAs(request, first, 'Post of the first account');
+  await publishAs(request, second, 'Post of the second account');
+
+  const context = await browser.newContext();
+  const page = await context.newPage();
+  await signedIn(page, first);
+  await page.goto('/posts');
+  await expect(page.locator('.postlist__title')).toHaveText(['Post of the first account']);
+
+  // The second account's list is held, so nothing can replace the first one's.
+  const gate: { release?: () => void } = {};
+  const held = new Promise<void>((resolve) => {
+    gate.release = resolve;
+  });
+  await page.route('**/api/posts', async (route) => {
+    await held;
+    await route.continue().catch(() => undefined);
+  });
+  // Watch every change of the page: the first account's post must never be
+  // on it together with the second account's name.
+  await page.evaluate((handle) => {
+    const seen: string[] = [];
+    (window as unknown as { mixed: string[] }).mixed = seen;
+    new MutationObserver(() => {
+      const text = document.body.textContent;
+      if (text.includes(handle) && text.includes('Post of the first account')) seen.push(text);
+    }).observe(document.body, { childList: true, subtree: true, characterData: true });
+  }, second.user.handle);
+
+  // Another tab signs in to the second account.
+  const other = await context.newPage();
+  await signedIn(other, second);
+  await expect(page.getByText(`Signed in as ${second.user.handle}.`)).toBeVisible();
+  await expect(page.locator('.postlist__title')).toHaveCount(0);
+  await expect(page.getByText('Loading…')).toBeVisible();
+  expect(await page.evaluate(() => (window as unknown as { mixed: string[] }).mixed)).toEqual([]);
+
+  gate.release?.();
+  await expect(page.locator('.postlist__title')).toHaveText(['Post of the second account']);
+  expect(await page.evaluate(() => (window as unknown as { mixed: string[] }).mixed)).toEqual([]);
+  await context.close();
+});
+
 test('the author controls leave the page when the author signs out in another tab', async ({
   browser,
   request,
@@ -95,6 +144,26 @@ test('the author controls leave the page when the author signs out in another ta
   await other.evaluate(() => localStorage.removeItem('longtweet.session'));
   await expect(controls).toHaveCount(0);
   await context.close();
+});
+
+test('the author controls leave an open page when the session runs out', async ({
+  page,
+  request,
+}) => {
+  const author = await createAccount(request);
+  const id = await publishAs(request, author, 'Open for a while');
+  await page.goto('/');
+  // The same session, but with only a few seconds left.
+  await page.evaluate((value) => localStorage.setItem('longtweet.session', JSON.stringify(value)), {
+    ...author,
+    expiresAt: new Date(Date.now() + 6_000).toISOString(),
+  });
+  await page.goto(`/${id}`);
+  const controls = page.getByRole('complementary', { name: 'This is your post' });
+  await expect(controls).toBeVisible();
+  // Nothing else happens: no storage event, no focus change. Time passes.
+  await expect(controls).toHaveCount(0, { timeout: 20_000 });
+  await expect(page.getByRole('heading', { level: 1 })).toHaveText('Open for a while');
 });
 
 test('Delete reads the session again, and never sends another account’s token', async ({
@@ -153,19 +222,44 @@ test('the Delete link of older post pages, /posts?delete=<id>, asks and then del
   await expect(page.getByRole('alert')).toContainText('That could not be found');
 });
 
-test('a reader’s cold load of a post page is exactly one request', async ({ browser, request }) => {
+test('a cold load of a post page is exactly one request, for a reader and for an expired session', async ({
+  browser,
+  request,
+}) => {
   const author = await createAccount(request);
   const id = await publishAs(request, author, 'One request');
-  const context = await browser.newContext();
-  const page = await context.newPage();
-  const requests: string[] = [];
-  page.on('request', (r) => {
-    if (!r.url().startsWith('data:')) requests.push(r.url());
-  });
-  await page.goto(`/${id}`, { waitUntil: 'networkidle' });
-  await expect(page.getByRole('heading', { level: 1 })).toHaveText('One request');
-  expect(requests).toEqual([`${E2E_BASE_URL}/${id}`]);
-  await context.close();
+  const url = `${E2E_BASE_URL}/${id}`;
+
+  async function coldLoad(session?: SessionResponse): Promise<string[]> {
+    const context = await browser.newContext();
+    if (session) {
+      // In storage before the first load, as it would be on a return visit.
+      await context.addInitScript(
+        (value) => localStorage.setItem('longtweet.session', JSON.stringify(value)),
+        session,
+      );
+    }
+    const page = await context.newPage();
+    const requests: string[] = [];
+    page.on('request', (r) => {
+      if (!r.url().startsWith('data:')) requests.push(r.url());
+    });
+    await page.goto(url, { waitUntil: 'networkidle' });
+    await expect(page.getByRole('heading', { level: 1 })).toHaveText('One request');
+    await expect(page.getByRole('complementary', { name: 'This is your post' })).toHaveCount(
+      session && Date.parse(session.expiresAt) > Date.now() ? 1 : 0,
+    );
+    await context.close();
+    return requests;
+  }
+
+  // A reader, with nothing in storage.
+  expect(await coldLoad()).toEqual([url]);
+  // The author, but the session ran out: still nothing but the page.
+  const expired = { ...author, expiresAt: new Date(Date.now() - 60_000).toISOString() };
+  expect(await coldLoad(expired)).toEqual([url]);
+  // The author with a live session is the only one who loads the controls.
+  expect(await coldLoad(author)).toEqual([url, `${E2E_BASE_URL}/author.js`]);
 });
 
 test('sign in with X: start, X, callback, signed in (X mocked)', async ({ page }) => {

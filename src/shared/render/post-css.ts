@@ -95,15 +95,14 @@ header {
   color: var(--rubric);
 }
 
-/* Small outlined button: "Write" in the masthead, the share links below. */
+/* Small outlined button: "Write" in the masthead, the share links below.
+   The line height makes it a 44px touch target with its label centered. */
 .b {
-  display: inline-flex;
-  align-items: center;
-  min-block-size: 2.75rem;
+  display: inline-block;
   padding: 0 1rem;
   border: 1px solid var(--line);
   border-radius: 4px;
-  font: 600 0.9375rem system-ui, sans-serif;
+  font: 600 0.9375rem/2.75rem system-ui, sans-serif;
   text-decoration: none;
 }
 

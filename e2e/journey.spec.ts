@@ -278,7 +278,7 @@ test('old-style 9-character URLs route to posts, with the X byline', async ({ re
   const html = await response.text();
   expect(html).toContain(LEGACY_BODY_HTML);
   expect(html).toContain(
-    'By <a href="https://x.com/ricokahler" rel="nofollow ugc">@ricokahler</a> on X · <time datetime="2020-07-15">July 15, 2020</time>',
+    'By <a href="https://x.com/ricokahler">@ricokahler</a> on X · <time datetime=2020-07-15>July 15, 2020</time>',
   );
   // A trailing slash redirects to the canonical URL.
   const slash = await request.get('/3hiz8afxa/', { maxRedirects: 0 });

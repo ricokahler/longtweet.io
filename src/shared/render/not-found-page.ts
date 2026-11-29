@@ -1,7 +1,7 @@
 import { LOCALES, createTranslator, type Locale } from '../i18n';
 import { escapeHtml } from './text';
 import { postCss } from './post-css';
-import { FAVICON_DATA_URI } from './post-page';
+import { FAVICON_DATA_URI, nameplateHtml } from './post-page';
 
 // The 404 page, built once into app/404.html. CloudFront serves it for
 // unknown paths and deleted posts, so it cannot pick a language per request.
@@ -39,7 +39,7 @@ export function renderNotFoundPage(siteName: string): string {
     `<title>404 | ${escapeHtml(siteName)}</title>`,
     `<link rel="icon" href="${FAVICON_DATA_URI}">`,
     `<style>${postCss(sections)}${EXTRA_CSS}</style>`,
-    `<header><a class="w" href="/" aria-label="${escapeHtml(siteName)}"><b>¶</b> ${escapeHtml(siteName)}</a></header>`,
+    `<header>${nameplateHtml(siteName)}</header>`,
     `<main>${sections}</main>`,
   ].join('');
 }

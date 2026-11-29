@@ -20,6 +20,7 @@ interface Session {
 
 const SESSION_KEY = 'longtweet.session';
 const TOAST_MS = 5000;
+const MAX_TIMER_MS = 2 ** 31 - 1;
 
 function readSession(): Session | null {
   try {
@@ -241,22 +242,39 @@ function start(): void {
 
   // The controls are only for the author's live session. Signing out or
   // switching accounts in another tab (a storage event), or the session
-  // running out, takes them off the page.
+  // running out while the page sits open (a timer set for that moment),
+  // takes them off the page.
+  let expiryTimer = 0;
+  function watchExpiry(session: Session): void {
+    window.clearTimeout(expiryTimer);
+    const left = Date.parse(session.expiresAt) - Date.now();
+    // A browser timer cannot wait longer than about 24 days; a longer wait
+    // is cut there, and the check simply runs again.
+    expiryTimer = window.setTimeout(recheck, Math.min(Math.max(left, 0) + 50, MAX_TIMER_MS));
+  }
   function teardown(): void {
+    window.clearTimeout(expiryTimer);
     window.removeEventListener('storage', recheck);
     window.removeEventListener('focus', recheck);
     window.removeEventListener('pageshow', recheck);
+    document.removeEventListener('visibilitychange', recheck);
     if (dialog.open) dialog.close();
     for (const node of [panel, dialog, region, style]) node.remove();
   }
   function recheck(event?: Event): void {
     if (event instanceof StorageEvent && event.key !== null && event.key !== SESSION_KEY) return;
-    if (!authorSession()) teardown();
+    const session = authorSession();
+    // Still the author: the session may be a newer one that lasts longer.
+    if (session) watchExpiry(session);
+    else teardown();
   }
   window.addEventListener('storage', recheck);
   window.addEventListener('focus', recheck);
   // Coming back to this page with the Back button.
   window.addEventListener('pageshow', recheck);
+  // Timers can be held back while a tab is hidden or the device sleeps.
+  document.addEventListener('visibilitychange', recheck);
+  recheck();
 }
 
 start();

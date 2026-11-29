@@ -148,11 +148,11 @@ describe('renderMarkdown', () => {
 describe('renderPostPage', () => {
   it('is a complete document in the post language, with the title, byline and date', () => {
     const html = page({ lang: 'es', title: 'Hola' }, { markdown: 'Texto.' });
-    expect(html.startsWith('<!doctype html><html lang="es"><meta charset="utf-8">')).toBe(true);
+    expect(html.startsWith('<!doctype html><html lang="es"><meta charset=utf-8>')).toBe(true);
     expect(html).toContain('<title>Hola</title>');
     expect(html).toContain('<h1>Hola</h1>');
     expect(html).toContain(
-      '<p class="by">Por rico · <time datetime="2026-11-29">29 de noviembre de 2026</time></p>',
+      '<p class=by>Por rico · <time datetime=2026-11-29>29 de noviembre de 2026</time></p>',
     );
     expect(html).toContain('<article><p>Texto.</p>\n</article>');
   });
@@ -160,25 +160,25 @@ describe('renderPostPage', () => {
   it('has the design structure: nameplate and Write, then main, then the footer', () => {
     const html = page();
     expect(html).toContain(
-      '<header><a class="w" href="/" aria-label="Long Tweet"><b>¶</b> Long Tweet</a><a class="b" href="/compose">Write</a></header>',
+      '<header><a class=w href=/><b aria-hidden=true>¶</b> Long Tweet</a><a class=b href=/compose>Write</a></header>',
     );
     expect(html).toContain('<main data-author="l-author000000001"><h1>Hello world</h1>');
     // The favicon is inlined, so a reader's browser makes one request.
-    expect(html).toContain(`<link rel="icon" href="${FAVICON_DATA_URI}">`);
+    expect(html).toContain(`<link rel=icon href="${FAVICON_DATA_URI}">`);
     expect(FAVICON_DATA_URI.startsWith('data:image/svg+xml,')).toBe(true);
     expect(html).not.toContain('/favicon.svg');
     expect(html).toContain(
       '<p>Published with Long Tweet. Free, with no ads, no cookies and no trackers.</p>',
     );
-    expect(html).toContain('<p><a href="/about">About</a><a href="/privacy">Privacy</a></p>');
+    expect(html).toContain('<p><a href=/about>About</a><a href=/privacy>Privacy</a></p>');
     // No language switcher, no list of other posts, no report link: a post stands alone.
     expect(html).not.toMatch(/report|hreflang/i);
   });
 
   it('sets right-to-left direction for RTL languages, and keeps English words left to right', () => {
     const html = page({ lang: 'ar' });
-    expect(html).toContain('<html lang="ar" dir="rtl">');
-    expect(html).toContain('<header lang="en" dir="ltr">');
+    expect(html).toContain('<html lang="ar" dir=rtl>');
+    expect(html).toContain('<header lang=en dir=ltr>');
     expect(textDirection('he')).toBe('rtl');
     expect(textDirection('ckb')).toBe('rtl');
     expect(textDirection('ha')).toBe('ltr');
@@ -225,8 +225,10 @@ describe('renderPostPage', () => {
       const user = { id: 'l-author000000001' };
       expect(run({ token: 't', expiresAt: future, user })).toEqual([AUTHOR_SCRIPT_PATH]);
       expect(run({ token: 't', expiresAt: future, user: { id: 'someone-else' } })).toEqual([]);
-      // /author.js checks the expiry itself, and then shows nothing.
-      expect(run({ token: 't', expiresAt: past, user })).toEqual([AUTHOR_SCRIPT_PATH]);
+      // An expired session loads nothing, like a reader.
+      expect(run({ token: 't', expiresAt: past, user })).toEqual([]);
+      expect(run({ token: 't', user })).toEqual([]);
+      expect(run({ token: 't', expiresAt: 'not a date', user })).toEqual([]);
       expect(run(undefined)).toEqual([]);
       expect(run('not an object')).toEqual([]);
     });
@@ -240,53 +242,76 @@ describe('renderPostPage', () => {
     expect(html).not.toMatch(/font-face|fonts\.googleapis/);
   });
 
-  it('has the tags link previews need, and no more', () => {
+  it('has the tags link previews need, each once', () => {
     const html = page({ title: 'My title', excerpt: 'About things.' });
-    expect(html).toContain('<meta property="og:title" content="My title">');
+    expect(html).toContain('<meta property=og:title content="My title">');
     expect(html).toContain(
-      '<meta name="description" property="og:description" content="About things.">',
+      '<meta name=description property=og:description content="About things.">',
     );
-    expect(html).toContain('<meta name="twitter:card" content="summary">');
+    expect(html).toContain('<meta name=twitter:card content=summary>');
+    // X reads the og: tags, so nothing is said twice for it.
+    expect(html).not.toMatch(/twitter:title|twitter:description/);
     expect(html).not.toMatch(/og:url|og:type|og:site_name|article:published_time/);
+    expect(html.match(/About things\./g)).toHaveLength(1);
   });
 
-  it('keeps the description short: 160 characters, and 256 bytes in other scripts', () => {
-    const long = page({ excerpt: 'word '.repeat(60).trim() });
-    const english = /name="description" property="og:description" content="([^"]*)"/.exec(
-      long,
-    )?.[1];
+  const DESCRIPTION = /name=description property=og:description content="([^"]*)"/;
+  const PREVIEW_TITLE = /property=og:title content="([^"]*)"/;
+  const utf8 = (text: string | undefined) => new TextEncoder().encode(text ?? '').length;
+
+  it('keeps the description short: 160 bytes in any script', () => {
+    const english = DESCRIPTION.exec(page({ excerpt: 'word '.repeat(60).trim() }))?.[1];
     expect(Array.from(english ?? '').length).toBeLessThanOrEqual(160);
     expect(english?.endsWith('…')).toBe(true);
     const japanese = page({ lang: 'ja', excerpt: '静的なページは小さくて速い。'.repeat(20) });
-    const ja = /name="description" property="og:description" content="([^"]*)"/.exec(japanese)?.[1];
-    expect(new TextEncoder().encode(ja ?? '').length).toBeLessThanOrEqual(256);
+    expect(utf8(DESCRIPTION.exec(japanese)?.[1])).toBeLessThanOrEqual(160);
+  });
+
+  it('shortens a long title for the preview only: 70 characters and 120 bytes', () => {
+    const long = 'A title that runs on and on, well past what any link preview will ever show';
+    const english = page({ title: long });
+    expect(Array.from(PREVIEW_TITLE.exec(english)?.[1] ?? '').length).toBeLessThanOrEqual(70);
+    expect(PREVIEW_TITLE.exec(english)?.[1]?.endsWith('…')).toBe(true);
+    // The page's own title and heading keep every word.
+    expect(english).toContain(`<title>${long}</title>`);
+    expect(english).toContain(`<h1>${long}</h1>`);
+
+    const kanji =
+      '静的なページと小さな予算について考えたこと、そしてそれがなぜ読者にとって大切なのか';
+    const japanese = page({ lang: 'ja', title: kanji });
+    expect(utf8(PREVIEW_TITLE.exec(japanese)?.[1])).toBeLessThanOrEqual(120);
+    expect(japanese).toContain(`<h1>${kanji}</h1>`);
+    // A short title is not touched.
+    expect(page({ title: 'Hello world' })).toContain(
+      '<meta property=og:title content="Hello world">',
+    );
   });
 
   it('shares only the link: X and Bluesky build the card from the page', () => {
     const html = page({ title: 'Share me' });
     const link = 'https://longtweet.example/abc123XYZ';
     expect(html).toContain(
-      `<a class="b" href="https://x.com/intent/post?url=${link}">Share on X</a>`,
+      `<a class=b href="https://x.com/intent/post?url=${link}">Share on X</a>`,
     );
     expect(html).toContain(
-      `<a class="b" href="https://bsky.app/intent/compose?text=${link}">Share on Bluesky</a>`,
+      `<a class=b href="https://bsky.app/intent/compose?text=${link}">Share on Bluesky</a>`,
     );
   });
 
   it('writes the fixed words in the post language, or in English for other languages', () => {
     const french = page({ lang: 'fr', uiLocale: 'en' });
-    expect(french).toContain('<a class="b" href="/compose">Écrire</a>');
+    expect(french).toContain('<a class=b href=/compose>Écrire</a>');
     expect(french).toContain('Partager sur X');
-    expect(french).toContain('Par rico · <time datetime="2026-11-29">29 novembre 2026</time>');
-    expect(french).not.toContain(' lang="en"');
+    expect(french).toContain('Par rico · <time datetime=2026-11-29>29 novembre 2026</time>');
+    expect(french).not.toMatch(/ lang="?en/);
 
     const brazil = page({ lang: 'pt-BR' });
     expect(brazil).toContain('Compartilhar no Bluesky');
 
     const german = page({ lang: 'de', uiLocale: 'fr' });
-    expect(german).toContain('<footer lang="en">');
+    expect(german).toContain('<footer lang=en>');
     expect(german).toContain(
-      '<p class="by" lang="en">By rico · <time datetime="2026-11-29" lang="de">29. November 2026</time></p>',
+      '<p class=by lang=en>By rico · <time datetime=2026-11-29 lang="de">29. November 2026</time></p>',
     );
     // A language without date data never falls back to the host's locale.
     expect(formatPostDate('tlh', 'en', '2026-11-29T16:49:00.000Z')).toBe('November 29, 2026');
@@ -298,11 +323,11 @@ describe('renderPostPage', () => {
 
   it('links X bylines to the X profile and leaves local bylines plain, without an @', () => {
     expect(page({ provider: 'x', authorHandle: 'rico_kahler' })).toContain(
-      '<p class="by">By <a href="https://x.com/rico_kahler" rel="nofollow ugc">@rico_kahler</a> on X · <time',
+      '<p class=by>By <a href="https://x.com/rico_kahler">@rico_kahler</a> on X · <time',
     );
     const local = page({ provider: 'local' });
-    const byline = /<p class="by">.*?<\/p>/.exec(local)?.[0] ?? '';
-    expect(byline).toMatch(/^<p class="by">By rico · <time/);
+    const byline = /<p class=by>.*?<\/p>/.exec(local)?.[0] ?? '';
+    expect(byline).toMatch(/^<p class=by>By rico · <time/);
     expect(byline).not.toContain('on X');
     expect(byline).not.toContain('<a');
     expect(local).not.toContain('@rico');
@@ -474,6 +499,39 @@ describe('renderPostPage', () => {
       expect(formattingCss(article)).toBeLessThanOrEqual(1024);
       expect(bytes(html) - bytes(article) - formattingCss(article)).toBeLessThanOrEqual(4 * 1024);
       expect(bytes(html)).toBeLessThan(10 * 1024);
+    });
+
+    // The whole page, words included, for a plain 2,000-character post.
+    // Japanese is the hard case: three bytes for every character, here with
+    // a title of 65 of them, which the page says twice in full (the tab
+    // title and the heading) and once shortened (the preview).
+    const longJapaneseTitle =
+      '静的なページと小さな予算について考えたこと、そしてそれがなぜ読者にとって大切なのかを、できるだけ短くまとめた長めの投稿となります。';
+    const totals = [
+      fixtures[0],
+      {
+        name: 'Japanese, all three-byte characters, with a 65-character title',
+        lang: 'ja',
+        title: longJapaneseTitle,
+        markdown: fill(
+          'ロングツイートは、それぞれの投稿を一度だけ小さな静的ページにします。読者はその小さなページを配信ネットワークから直接受け取るので、とても速く開きます。',
+          2000,
+        ),
+      },
+      fixtures[2],
+    ].filter((fixture) => fixture !== undefined);
+
+    it.each(totals)('keeps the whole page at or under 10 kB: $name', (fixture) => {
+      expect(Array.from(fixture.markdown)).toHaveLength(2000);
+      expect(bytes(render(fixture).html)).toBeLessThanOrEqual(10 * 1024);
+    });
+
+    it('has a Japanese fixture with a 65-character title and no one-byte characters', () => {
+      expect(totals).toHaveLength(3);
+      expect(Array.from(longJapaneseTitle)).toHaveLength(65);
+      const japanese = totals[1];
+      const text = `${japanese?.title ?? ''}${japanese?.markdown ?? ''}`.replace(/\n/g, '');
+      expect(bytes(text)).toBe(Array.from(text).length * 3);
     });
 
     it('keeps a 2,000-character English post under 8 kB in all', () => {

@@ -12,12 +12,15 @@ import { postCss } from './post-css';
 import { escapeHtml, textDirection, truncateBytes } from './text';
 
 /**
- * The description for link previews: they show about two lines, and search
- * engines cut at about 160 characters. Bytes are capped too, so a post in
- * Japanese or Arabic does not pay three times as much for the same preview.
+ * Link previews show about two lines of description and one of title (X
+ * cuts a card title at 70 characters), so the two tags written for them are
+ * capped. The caps are in bytes as well as characters, so a post in Japanese
+ * or Arabic does not pay three times as much for the same preview. The
+ * page's own <title> and <h1> always carry the whole title.
  */
-export const DESCRIPTION_CHARS = 160;
-export const DESCRIPTION_BYTES = 200;
+export const DESCRIPTION_BYTES = 160;
+export const PREVIEW_TITLE_CHARS = 70;
+export const PREVIEW_TITLE_BYTES = 120;
 
 // Renders a post into one complete, self-contained HTML document (see
 // design/DESIGN.md, "Post page"). This runs once, when the post is published
@@ -34,15 +37,16 @@ export const AUTHOR_SCRIPT_PATH = '/author.js';
 /**
  * The page's only inline script. Readers run it and nothing happens. When
  * the session the app keeps in localStorage (no cookies) belongs to this
- * post's author, it loads the author controls. Its CSP hash is pinned below;
- * the tests fail if the two drift apart.
+ * post's author and has not expired, it loads the author controls. Anyone
+ * else, an expired session included, makes no second request. Its CSP hash
+ * is pinned below; the tests fail if the two drift apart.
  */
 export const POST_SCRIPT =
-  'try{JSON.parse(localStorage["longtweet.session"]).user.id==' +
-  'document.querySelector("main").dataset.author&&' +
-  `import("${AUTHOR_SCRIPT_PATH}")}catch(e){}`;
+  'try{var s=JSON.parse(localStorage["longtweet.session"]);' +
+  's.user.id==document.querySelector("main").dataset.author&&' +
+  `new Date(s.expiresAt)>new Date&&import("${AUTHOR_SCRIPT_PATH}")}catch(e){}`;
 
-export const POST_SCRIPT_HASH = 'sha256-OrHomo5oIt9qHP4M8Y9S/ExnjzL19/aQcr2SfzT75ys=';
+export const POST_SCRIPT_HASH = 'sha256-sEwXPzS5p/rv/q9Ohgju8AsYqefoXKuzMVJZK0wJ6ig=';
 
 /**
  * The page CSP, delivered in a meta tag because S3 cannot send per-object
@@ -135,10 +139,19 @@ export function bylineHtml(
 ): string {
   const handle = post.authorHandle;
   if (post.provider === 'x') {
-    const link = `<a href="https://x.com/${encodeURIComponent(handle)}" rel="nofollow ugc">@${escapeHtml(handle)}</a>`;
+    // The page's robots tag already says nofollow for every link on it.
+    const link = `<a href="https://x.com/${encodeURIComponent(handle)}">@${escapeHtml(handle)}</a>`;
     return translateHtml(t, 'post.byX', { handle: link, date: dateHtml });
   }
   return translateHtml(t, 'post.byLocal', { handle: escapeHtml(handle), date: dateHtml });
+}
+
+/**
+ * The nameplate: the red pilcrow and the site's name, linking home. The
+ * pilcrow is decoration, so screen readers hear only the name.
+ */
+export function nameplateHtml(siteName: string): string {
+  return `<a class=w href=/><b aria-hidden=true>¶</b> ${escapeHtml(siteName)}</a>`;
 }
 
 export function renderPostPage({ post, content, siteUrl, siteName }: RenderPostPageInput): string {
@@ -154,9 +167,13 @@ export function renderPostPage({ post, content, siteUrl, siteName }: RenderPostP
   // language (and run left to right, inside a right-to-left post).
   const dir = textDirection(post.lang);
   const sameLanguage = primaryLanguage(locale) === primaryLanguage(post.lang);
-  const chromeLang = sameLanguage ? '' : ` lang="${locale}"${dir === 'rtl' ? ' dir="ltr"' : ''}`;
+  // Attribute values that are fixed words of this template (class names,
+  // paths, one of our own locale codes, a date in digits) are written
+  // without quotes, which HTML allows. Anything from a post or its author is
+  // always quoted and escaped.
+  const chromeLang = sameLanguage ? '' : ` lang=${locale}${dir === 'rtl' ? ' dir=ltr' : ''}`;
   const dateLang = sameLanguage ? '' : ` lang="${escapeHtml(post.lang)}"`;
-  const date = `<time datetime="${iso.slice(0, 10)}"${dateLang}>${escapeHtml(formatPostDate(post.lang, locale, iso))}</time>`;
+  const date = `<time datetime=${iso.slice(0, 10)}${dateLang}>${escapeHtml(formatPostDate(post.lang, locale, iso))}</time>`;
   // Only the post's link is shared. ":" and "/" may stay as they are in a query.
   const share = encodeURIComponent(url).replace(/%3A/g, ':').replace(/%2F/g, '/');
   const meta = (attributes: string, value: string) =>
@@ -164,34 +181,35 @@ export function renderPostPage({ post, content, siteUrl, siteName }: RenderPostP
   const body = renderPostBody(content);
 
   return [
-    `<!doctype html><html lang="${escapeHtml(post.lang)}"${dir === 'rtl' ? ' dir="rtl"' : ''}><meta charset="utf-8">`,
+    `<!doctype html><html lang="${escapeHtml(post.lang)}"${dir === 'rtl' ? ' dir=rtl' : ''}><meta charset=utf-8>`,
     `<meta http-equiv="Content-Security-Policy" content="${POST_CSP}">`,
-    '<meta name="viewport" content="width=device-width,initial-scale=1">',
+    '<meta name=viewport content="width=device-width,initial-scale=1">',
     // Referrer-Policy: no-referrer comes as a header with every response.
     '<meta name="robots" content="noindex, nofollow">',
     `<title>${escapeHtml(pageTitle)}</title>`,
-    // Link previews need only a title, a description and the card type. One
-    // tag serves both readers of the description.
+    // Link previews need only a title, a description and the card type (X
+    // reads the og: tags when there is no twitter: one). One tag serves both
+    // readers of the description.
     meta(
-      'name="description" property="og:description"',
-      truncateBytes(post.excerpt, DESCRIPTION_CHARS, DESCRIPTION_BYTES),
+      'name=description property=og:description',
+      truncateBytes(post.excerpt, DESCRIPTION_BYTES, DESCRIPTION_BYTES),
     ),
-    meta('property="og:title"', pageTitle),
-    meta('name="twitter:card"', 'summary'),
-    `<link rel="icon" href="${FAVICON_DATA_URI}">`,
+    meta('property=og:title', truncateBytes(pageTitle, PREVIEW_TITLE_CHARS, PREVIEW_TITLE_BYTES)),
+    '<meta name=twitter:card content=summary>',
+    `<link rel=icon href="${FAVICON_DATA_URI}">`,
     // Only the prose rules this post's formatting needs.
     `<style>${postCss(body)}</style>`,
-    `<header${chromeLang}><a class="w" href="/" aria-label="${escapeHtml(siteName)}"><b>¶</b> ${escapeHtml(siteName)}</a>`,
-    `<a class="b" href="/compose">${escapeHtml(t('post.write'))}</a></header>`,
+    `<header${chromeLang}>${nameplateHtml(siteName)}`,
+    `<a class=b href=/compose>${escapeHtml(t('post.write'))}</a></header>`,
     `<main data-author="${escapeHtml(post.authorId)}">`,
     title ? `<h1>${escapeHtml(title)}</h1>` : '',
-    `<p class="by"${chromeLang}>${bylineHtml(t, post, date)}</p>`,
+    `<p class=by${chromeLang}>${bylineHtml(t, post, date)}</p>`,
     `<article>${body}</article></main>`,
-    `<footer${chromeLang}><p class="s">`,
-    `<a class="b" href="https://x.com/intent/post?url=${share}">${escapeHtml(t('post.shareX'))}</a>`,
-    `<a class="b" href="https://bsky.app/intent/compose?text=${share}">${escapeHtml(t('post.shareBluesky'))}</a></p>`,
+    `<footer${chromeLang}><p class=s>`,
+    `<a class=b href="https://x.com/intent/post?url=${share}">${escapeHtml(t('post.shareX'))}</a>`,
+    `<a class=b href="https://bsky.app/intent/compose?text=${share}">${escapeHtml(t('post.shareBluesky'))}</a></p>`,
     `<p>${escapeHtml(t('post.published', { siteName }))}</p>`,
-    `<p><a href="/about">${escapeHtml(t('footer.about'))}</a><a href="/privacy">${escapeHtml(t('footer.privacy'))}</a></p></footer>`,
+    `<p><a href=/about>${escapeHtml(t('footer.about'))}</a><a href=/privacy>${escapeHtml(t('footer.privacy'))}</a></p></footer>`,
     `<script>${POST_SCRIPT}</script>`,
   ].join('');
 }

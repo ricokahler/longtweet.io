@@ -18,7 +18,12 @@ import { readDraft, remove, STORAGE_KEYS, type Draft } from '../lib/storage';
 
 export function Posts() {
   const { query } = useLocation();
-  return query.deleted === undefined ? <MyPosts /> : <PostDeleted />;
+  const { session } = useApp();
+  if (query.deleted !== undefined) return <PostDeleted />;
+  // One page per account. When the account changes (another tab signs in as
+  // someone else), the page starts again from nothing, in the same render:
+  // one account's list, dialogs and errors are never shown under another's name.
+  return <MyPosts key={session?.user.id ?? ''} />;
 }
 
 const errorKey = (caught: unknown): MessageKey =>
@@ -60,9 +65,9 @@ function MyPosts() {
   const [missingPost, setMissingPost] = useState(false);
   useDocumentTitle(t('posts.title'));
 
-  // Each list request belongs to the account that made it. A newer request,
-  // or a switch to another account (signing in elsewhere in another tab),
-  // aborts it, and a late answer for an old account is never shown.
+  // Each list request belongs to this page, and so to one account (see
+  // Posts above). A newer request, or leaving the page for any reason, a
+  // switch of account included, aborts it, and a late answer is never shown.
   const request = useRef<AbortController | null>(null);
   const load = useCallback(async () => {
     request.current?.abort();
@@ -78,16 +83,13 @@ function MyPosts() {
     }
   }, []);
 
-  // Load once per account. If the account changes, start over, and never
-  // leave a delete dialog open for an account it was not opened for.
   const userId = session?.user.id;
   useEffect(() => {
-    setConfirmDelete(false);
-    setPostToDelete(null);
-    setPosts(null);
-    setLoadError(null);
     if (userId) void load();
-    return () => request.current?.abort();
+    return () => {
+      request.current?.abort();
+      request.current = null;
+    };
   }, [userId, load]);
 
   // /posts?delete=<id>: once the list is here, ask about that post.
