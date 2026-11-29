@@ -6,7 +6,7 @@ import {
   bearerToken,
   createSession,
   resolveSession,
-  revokeAllSessions,
+  revokeSessions,
   SESSION_TTL_MS,
 } from './sessions';
 import {
@@ -89,9 +89,18 @@ describe('sessions', () => {
     expect(await resolveSession(deps, 'x'.repeat(43))).toBeNull();
     const one = await createSession(deps, user);
     const two = await createSession(deps, user);
-    await revokeAllSessions(deps, user.id);
-    expect(await resolveSession(deps, one.token)).toBeNull();
-    expect(await resolveSession(deps, two.token)).toBeNull();
+    const three = await createSession(deps, user);
+    // A bounded number at a time; the answer says whether any are left.
+    expect(await revokeSessions(deps, user.id, 2)).toBe(false);
+    const left = await Promise.all(
+      [one, two, three].map((session) => resolveSession(deps, session.token)),
+    );
+    expect(left.filter((session) => session !== null)).toHaveLength(1);
+    expect(await revokeSessions(deps, user.id, 2)).toBe(true);
+    for (const session of [one, two, three]) {
+      expect(await resolveSession(deps, session.token)).toBeNull();
+    }
+    expect(await revokeSessions(deps, user.id, 2)).toBe(true);
   });
 
   it('parses bearer tokens strictly', () => {

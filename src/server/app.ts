@@ -5,10 +5,11 @@ import { timingSafeEqual } from 'node:crypto';
 import {
   abortPublish,
   beginPublish,
-  deleteAccount,
+  continueDeletion,
   finishPublish,
   handleKey,
   recordSignIn,
+  requestDeletion,
   updateUser,
   userKey,
 } from './accounts';
@@ -43,16 +44,8 @@ import {
   type RandomBytes,
 } from './ids';
 import { silentLogger, type Logger } from './logger';
-import { buildExportZip, planExportParts } from './posts/export';
-import {
-  deletePost,
-  getPost,
-  getPostContent,
-  listUserPosts,
-  mapLimit,
-  publishPost,
-  toSummary,
-} from './posts/store';
+import { buildExportZip, collectExportPart } from './posts/export';
+import { deletePost, getPost, listUserPosts, publishPost, toSummary } from './posts/store';
 import type { RateLimiter } from './rate-limit';
 import { isLocale, DEFAULT_LOCALE, matchLocale, parseAcceptLanguage } from '../shared/i18n';
 import { renderMarkdown } from '../shared/render/markdown';
@@ -113,6 +106,8 @@ export interface AppDeps {
   logger?: Logger;
   fetch?: FetchLike;
   now?: () => number;
+  /** A monotonic clock in milliseconds, for time budgets. Defaults to performance.now. */
+  monotonic?: () => number;
   random?: RandomBytes;
   requestInfo?: (c: RequestLike) => RequestInfo;
 }
@@ -149,6 +144,20 @@ interface SealedXState {
 const HEALTH_PROBE_KEY = 'health/probe';
 /** Deep health results are reused for this long per instance (Route 53 calls every few seconds). */
 export const DEEP_HEALTH_CACHE_MS = 10_000;
+
+/**
+ * The export cursor "<part>.<last post id>": which part comes next and where
+ * it starts. No cursor means the first part. Null when it is malformed.
+ */
+function parseExportCursor(
+  value: string | undefined,
+): { part: number; after: string | null } | null {
+  if (value === undefined) return { part: 1, after: null };
+  const match = /^([1-9][0-9]{0,5})\.([A-Za-z0-9_-]{1,64})$/.exec(value);
+  if (!match) return null;
+  const part = Number(match[1]);
+  return part >= 2 ? { part, after: match[2] ?? null } : null;
+}
 
 function routeLabel(c: Context): string {
   const handlers = matchedRoutes(c).filter((route) => route.method !== 'ALL');
@@ -195,6 +204,7 @@ export function createApp(deps: AppDeps): Hono<AppEnv> {
   const { kv, blobs, config, rateLimiter, cdn } = deps;
   const logger = deps.logger ?? silentLogger;
   const now = deps.now ?? Date.now;
+  const monotonic = deps.monotonic ?? (() => performance.now());
   const random = deps.random ?? defaultRandomBytes;
   const fetchImpl: FetchLike = deps.fetch ?? ((input, init) => fetch(input, init));
   const getRequestInfo = deps.requestInfo ?? (() => ({ ip: 'unknown' }));
@@ -496,10 +506,18 @@ export function createApp(deps: AppDeps): Hono<AppEnv> {
 
   app.get('/api/me', signedIn, (c) => c.json({ user: toPublicUser(c.get('user')) }));
 
-  // Resumable: answers 202 with Retry-After while publishes are still in
-  // flight, and picks up where it stopped after a failure.
+  // Resumable and bounded: the intent is recorded first, then each request
+  // does one slice of the work. 202 with Retry-After means "call again"
+  // (publishes still in flight, or more posts than one slice); if the owner
+  // never does, the scheduled sweeper finishes the job.
   app.delete('/api/me', requireUser({ allowDeleting: true }), async (c) => {
-    const result = await deleteAccount(accountStores, c.get('user').id, now);
+    const user = c.get('user');
+    await requestDeletion(kv, user, now);
+    const started = monotonic();
+    const result = await continueDeletion(accountStores, user.id, now, {
+      maxItems: config.limits.deletionSliceItems,
+      expired: () => monotonic() - started >= config.limits.deletionBudgetMs,
+    });
     if (!result.done) {
       c.header('Retry-After', String(result.retryAfterSeconds));
       return c.json({ status: 'pending', retryAfterSeconds: result.retryAfterSeconds }, 202);
@@ -507,35 +525,38 @@ export function createApp(deps: AppDeps): Hono<AppEnv> {
     return c.body(null, 204);
   });
 
+  // "Download all", one bounded part per request. A part starts after the
+  // cursor the previous one returned (?after=), reads the post index a page
+  // at a time, and ends when it is full or its time is up; `next` is the
+  // cursor for the following part, null after the last. Because a cursor is
+  // a position in the index, posts deleted between two parts cannot shift
+  // the boundary.
   app.get('/api/me/export', signedIn, async (c) => {
     const user = c.get('user');
     const requested = c.req.query('locale');
     const locale = isLocale(requested)
       ? requested
       : matchLocale(parseAcceptLanguage(c.req.header('Accept-Language')));
-    // Bounded work per request: the library is split into parts of at most
-    // exportPartMaxPosts posts and about exportPartMaxBytes of content, and
-    // each part must be read within exportPartBudgetMs. ?part=n picks one;
-    // the answer says how many there are.
-    const parts = planExportParts(await listUserPosts(kv, user.id), {
+    const cursor = parseExportCursor(c.req.query('after'));
+    if (!cursor) throw new ApiError(400, 'bad_request');
+    const started = monotonic();
+    const collected = await collectExportPart({ kv, blobs }, user.id, cursor.after, {
       maxPosts: config.limits.exportPartMaxPosts,
       maxBytes: config.limits.exportPartMaxBytes,
+      expired: () => monotonic() - started >= config.limits.exportPartBudgetMs,
     });
-    const total = Math.max(parts.length, 1);
-    const requestedPart = c.req.query('part');
-    const part = requestedPart === undefined ? 1 : Number(requestedPart);
-    if (!Number.isInteger(part) || part < 1 || part > total) throw new ApiError(400, 'bad_request');
-    const deadline = performance.now() + config.limits.exportPartBudgetMs;
-    const entries = await mapLimit(parts[part - 1] ?? [], 8, async (post) => {
-      if (performance.now() > deadline) throw new ApiError(503, 'busy');
-      return { post, content: (await getPostContent(blobs, post.id)) ?? { markdown: '' } };
-    });
-    if (performance.now() > deadline) throw new ApiError(503, 'busy');
-    const zip = buildExportZip(entries, siteUrlFor(c), new Date(now()), locale);
+    const part = cursor.part;
+    const next = collected.nextAfter === null ? null : `${part + 1}.${collected.nextAfter}`;
+    const only = part === 1 && next === null;
+    if (collected.entries.length === 0 && !only) {
+      // This stretch of the index held no posts any more: just the way on.
+      return c.json({ part, next, url: null, expiresAt: null, fileName: null });
+    }
+    const zip = buildExportZip(collected.entries, siteUrlFor(c), new Date(now()), locale);
     const base = `longtweet-${user.handle.replace(/[^A-Za-z0-9_]/g, '')}-${nowIso().slice(0, 10)}`;
-    const fileName = total > 1 ? `${base}-part-${part}-of-${total}.zip` : `${base}.zip`;
+    const fileName = only ? `${base}.zip` : `${base}-part-${part}.zip`;
     const link = await exportStore.save(zip, fileName);
-    return c.json({ ...link, fileName, part, parts: total });
+    return c.json({ ...link, fileName, part, next });
   });
 
   if (localExports) {
@@ -621,7 +642,8 @@ export function createApp(deps: AppDeps): Hono<AppEnv> {
     const post = isPostId(id) ? await getPost(kv, id) : null;
     // Someone else's post looks exactly like a missing one (404, never 403).
     if (!post || post.authorId !== c.get('user').id) throw new ApiError(404, 'not_found');
-    await deletePost({ kv, blobs, cdn }, post);
+    // deletePost reads the record again and deletes only what this author owns.
+    if (!(await deletePost({ kv, blobs, cdn }, post))) throw new ApiError(404, 'not_found');
     return c.body(null, 204);
   });
 

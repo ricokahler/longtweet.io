@@ -1,4 +1,10 @@
-import type { PostSummary, PublicConfig, PublicUser, SessionResponse } from '../../shared/types';
+import type {
+  ExportPartResponse,
+  PostSummary,
+  PublicConfig,
+  PublicUser,
+  SessionResponse,
+} from '../../shared/types';
 import type { MessageKey } from '../../shared/i18n';
 
 // Same-origin JSON API client. The session token goes in the Authorization
@@ -43,7 +49,6 @@ const KNOWN_ERRORS = new Set([
   'errors.network',
   'errors.account_deleting',
   'errors.forbidden',
-  'errors.busy',
 ]);
 
 type TokenGetter = () => string | null;
@@ -114,19 +119,30 @@ export const api = {
   },
   me: () => json<{ user: PublicUser }>('GET', '/api/me'),
   /**
-   * Deletes the account. The server answers 202 while a publish is still
-   * settling; this waits as told and asks again until it is done.
+   * Deletes the account. The server does the work in slices and answers 202
+   * while there is more (or while a publish is still settling); this waits
+   * as told and asks again. Once the first request is accepted the deletion
+   * is recorded on the server and gets finished there whatever happens here,
+   * so losing the session mid-way, or running out of patience, is not an
+   * error.
    */
   deleteAccount: async (onPending?: () => void) => {
-    for (let attempt = 0; attempt < 20; attempt++) {
-      const response = await request('DELETE', '/api/me');
+    let accepted = false;
+    for (let attempt = 0; attempt < 200; attempt++) {
+      let response: Response;
+      try {
+        response = await request('DELETE', '/api/me');
+      } catch (error) {
+        if (accepted && error instanceof ApiError && error.status === 401) return;
+        throw error;
+      }
       if (response.status !== 202) return;
+      accepted = true;
       onPending?.();
       const body = (await response.json()) as { retryAfterSeconds?: number };
       const seconds = Math.min(Math.max(body.retryAfterSeconds ?? 2, 1), 10);
       await new Promise((resolve) => setTimeout(resolve, seconds * 1000));
     }
-    throw new ApiError(503, 'internal');
   },
   listPosts: () => json<{ posts: PostSummary[] }>('GET', '/api/posts'),
   createPost: (input: { title: string; markdown: string; lang: string; uiLocale: string }) =>
@@ -135,12 +151,15 @@ export const api = {
     await request('DELETE', `/api/posts/${encodeURIComponent(id)}`);
   },
   /**
-   * A short-lived link to one part of the "download all" zip (archives can be
-   * larger than an API response, so they come in parts).
+   * One part of the "download all" zip: a short-lived link to it (null when
+   * that stretch of the library held nothing) and the cursor for the next
+   * part, null after the last. Pass no cursor for the first part.
    */
-  exportPart: (locale: string, part: number) =>
-    json<{ url: string; expiresAt: string; fileName: string; part: number; parts: number }>(
+  exportPart: (locale: string, after: string | null) =>
+    json<ExportPartResponse>(
       'GET',
-      `/api/me/export?locale=${encodeURIComponent(locale)}&part=${part}`,
+      `/api/me/export?locale=${encodeURIComponent(locale)}${
+        after === null ? '' : `&after=${encodeURIComponent(after)}`
+      }`,
     ),
 };

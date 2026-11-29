@@ -99,7 +99,7 @@ export const en = {
   'posts.deleted': 'Post deleted.',
   'posts.download': 'Download all posts (.zip)',
   'posts.downloading': 'Preparing your download…',
-  'posts.downloadingPart': 'Preparing part {part} of {parts}…',
+  'posts.downloadingPart': 'Preparing part {part}…',
   'posts.accountTitle': 'Your account',
   'posts.deleteAccount': 'Delete my account',
   'posts.deleteAccountConfirm': {
@@ -196,6 +196,5 @@ export const en = {
   'errors.internal': 'Something went wrong on our side. Please try again.',
   'errors.account_deleting': 'This account is being deleted.',
   'errors.forbidden': 'This request is not allowed.',
-  'errors.busy': 'That took too long. Please try again in a moment.',
   'errors.network': 'We could not reach the server. Check your connection and try again.',
 } satisfies Record<string, Message>;

@@ -83,13 +83,17 @@ export async function revokeSession(
   await deps.kv.delete(userSessionKey(userId, tokenHash));
 }
 
-export async function revokeAllSessions(
+/**
+ * Revokes up to `limit` of a user's sessions. True when none are left
+ * afterwards, false when there may be more.
+ */
+export async function revokeSessions(
   deps: Pick<SessionDeps, 'kv'>,
   userId: string,
-): Promise<void> {
-  const keys = await deps.kv.list(userSessionsPrefix(userId));
-  for (const key of keys) {
-    const tokenHash = key.slice(userSessionsPrefix(userId).length);
-    await revokeSession(deps, userId, tokenHash);
-  }
+  limit: number,
+): Promise<boolean> {
+  const prefix = userSessionsPrefix(userId);
+  const page = await deps.kv.listPage(prefix, { limit });
+  for (const key of page.keys) await revokeSession(deps, userId, key.slice(prefix.length));
+  return page.next === null;
 }

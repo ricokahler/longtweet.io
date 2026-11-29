@@ -2,9 +2,10 @@ import { unzipSync, strFromU8 } from 'fflate';
 import { describe, expect, it, vi } from 'vitest';
 import { randomBytes } from 'node:crypto';
 import { createMemoryStorage, type MemoryBlobStore } from './adapters/memory';
-import type { BlobStore } from './adapters/types';
-import { sweepDeletions } from './accounts';
+import type { BlobStore, KeyValueStore } from './adapters/types';
+import { requestDeletion, sweepDeletions, type DeletionRecord } from './accounts';
 import { createApp, DEEP_HEALTH_CACHE_MS, type AppDeps } from './app';
+import { publishPost } from './posts/store';
 import {
   ACCESS_TOKEN_URL,
   REQUEST_TOKEN_URL,
@@ -15,7 +16,13 @@ import type { CdnInvalidator } from './cdn';
 import { DEFAULT_LIMITS, type AppConfig } from './config';
 import { createJsonLogger } from './logger';
 import { MemoryRateLimiter } from './rate-limit';
-import type { PostSummary, SessionResponse } from '../shared/types';
+import type {
+  ExportPartResponse,
+  PostRecord,
+  PostSummary,
+  SessionResponse,
+  UserRecord,
+} from '../shared/types';
 
 const SITE = 'https://longtweet.example';
 
@@ -25,19 +32,64 @@ type Call = (
   options?: { body?: unknown; token?: string },
 ) => Promise<Response>;
 
-/** Asks for an export link, follows it (the local store serves it), and unzips. */
+/** Asks for one export part, follows its link (the local store serves it), and unzips. */
 async function downloadExport(call: Call, token: string, query = '') {
   const response = await call('GET', `/api/me/export${query}`, { token });
   expect(response.status).toBe(200);
-  const link = (await response.json()) as { url: string; expiresAt: string; fileName: string };
+  const link = (await response.json()) as ExportPartResponse;
   expect(link.url).toMatch(/^\/api\/exports\/[A-Za-z0-9_-]{32}$/);
-  const archive = await call('GET', link.url);
+  const archive = await call('GET', link.url ?? '');
   expect(archive.status).toBe(200);
   expect(archive.headers.get('Content-Type')).toBe('application/zip');
   expect(archive.headers.get('Content-Disposition')).toBe(
-    `attachment; filename="${link.fileName}"`,
+    `attachment; filename="${link.fileName ?? ''}"`,
   );
   return unzipSync(new Uint8Array(await archive.arrayBuffer()));
+}
+
+/** Downloads every part of an export, following the cursors. */
+async function downloadAllParts(call: Call, token: string) {
+  const parts: Array<{ link: ExportPartResponse; files: string[] }> = [];
+  let after: string | null = null;
+  do {
+    const query: string = after === null ? '' : `?after=${encodeURIComponent(after)}`;
+    const response = await call('GET', `/api/me/export${query}`, { token });
+    expect(response.status).toBe(200);
+    const link = (await response.json()) as ExportPartResponse;
+    let files: string[] = [];
+    if (link.url !== null) {
+      const archive = await call('GET', link.url);
+      files = Object.keys(unzipSync(new Uint8Array(await archive.arrayBuffer())));
+    }
+    parts.push({ link, files });
+    after = link.next;
+  } while (after !== null);
+  return parts;
+}
+
+/** Keys of posts that exist. A deleted post leaves a tombstone at posts/{id}, so its id is never reused. */
+async function livePosts(kv: KeyValueStore): Promise<string[]> {
+  const live: string[] = [];
+  for (const key of await kv.list('posts/')) {
+    const stored = await kv.get<{ deleted?: boolean }>(key);
+    if (stored && !stored.deleted) live.push(key);
+  }
+  return live;
+}
+
+/** Makes the next post id that is generated come out as `id` (9 characters). */
+function forcedPostId() {
+  const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-';
+  const forced: { next: string | null } = { next: null };
+  const random = (size: number) => {
+    if (size === 9 && forced.next !== null) {
+      const id = forced.next;
+      forced.next = null;
+      return Uint8Array.from(id.split('').map((c) => alphabet.indexOf(c)));
+    }
+    return new Uint8Array(randomBytes(size));
+  };
+  return { random, force: (id: string) => (forced.next = id) };
 }
 
 /** Lets a test pause or fail blob writes and deletes. */
@@ -77,6 +129,7 @@ function hookedBlobs(blobs: MemoryBlobStore, hooks: BlobHooks): BlobStore {
       await hooks.beforeDelete?.(key);
       await blobs.deleteVersion(key, versionId);
     },
+    listVersions: (key) => blobs.listVersions(key),
   };
 }
 
@@ -90,8 +143,8 @@ function setup(
   const storage = createMemoryStorage(clock.now);
   const invalidated: string[] = [];
   const cdn: CdnInvalidator = {
-    invalidatePost: (id) => {
-      invalidated.push(id);
+    invalidatePosts: (ids) => {
+      invalidated.push(...ids);
       return Promise.resolve();
     },
   };
@@ -402,7 +455,8 @@ describe('posts', () => {
     expect((await call('DELETE', `/api/posts/${id}`, { token: me.token })).status).toBe(204);
     expect(await storage.blobs.get(`posts/${id}`)).toBeNull();
     expect(await storage.blobs.get(`content/${id}.json`)).toBeNull();
-    expect(await storage.kv.get(`posts/${id}`)).toBeNull();
+    // The record becomes a tombstone: the id is never given out again.
+    expect(await storage.kv.get(`posts/${id}`)).toEqual({ deleted: true });
     expect(await storage.kv.list(`user-posts/${me.user.id}/`)).toEqual([]);
     expect(invalidated).toEqual([id]);
 
@@ -469,9 +523,10 @@ describe('DELETE /api/me', () => {
     for (const id of ids) {
       expect(await storage.blobs.get(`posts/${id}`)).toBeNull();
       expect(await storage.blobs.get(`content/${id}.json`)).toBeNull();
-      expect(await storage.kv.get(`posts/${id}`)).toBeNull();
+      expect(await storage.kv.get(`posts/${id}`)).toEqual({ deleted: true });
     }
     expect(invalidated.sort()).toEqual([...ids].sort());
+    expect(await storage.kv.list('deletions/')).toEqual([]);
     expect(await storage.kv.get(`users/${me.user.id}`)).toBeNull();
     expect(await storage.kv.list(`user-posts/${me.user.id}/`)).toEqual([]);
     expect(await storage.kv.list(`user-sessions/${me.user.id}/`)).toEqual([]);
@@ -890,7 +945,7 @@ describe('account deletion under concurrency and failure', () => {
 
     expect((await call('DELETE', '/api/me', { token })).status).toBe(204);
     expect(storage.blobs.keys()).toEqual([]);
-    expect(await storage.kv.list('posts/')).toEqual([]);
+    expect(await livePosts(storage.kv)).toEqual([]);
     expect(await storage.kv.list(`user-posts/${user.id}/`)).toEqual([]);
     expect(await storage.kv.get(`users/${user.id}`)).toBeNull();
     expect(await storage.kv.get('handles/local:rico')).toBeNull();
@@ -922,7 +977,7 @@ describe('account deletion under concurrency and failure', () => {
     pageWrite.release();
     expect((await stuck).status).toBe(409);
     expect(storage.blobs.keys()).toEqual([]);
-    expect(await storage.kv.list('posts/')).toEqual([]);
+    expect(await livePosts(storage.kv)).toEqual([]);
   });
 
   it('cleans up after a late writer that dies after writing its page', async () => {
@@ -949,19 +1004,20 @@ describe('account deletion under concurrency and failure', () => {
     expect((await call('DELETE', '/api/me', { token })).status).toBe(202);
     // While the writer may still be alive, nothing is removed or forgotten.
     expect(storage.blobs.keys()).toHaveLength(2);
-    expect(await storage.kv.list(`deletion-posts/${user.id}/`)).toHaveLength(1);
+    expect(await livePosts(storage.kv)).toHaveLength(1);
     expect(await storage.kv.list(`user-posts/${user.id}/`)).toHaveLength(1);
+    expect(await storage.kv.list('deletions/')).toEqual([`deletions/${user.id}`]);
 
     clock.advance(31_000);
     expect((await call('DELETE', '/api/me', { token })).status).toBe(204);
     expect(storage.blobs.keys()).toEqual([]);
-    expect(await storage.kv.list('posts/')).toEqual([]);
-    expect(await storage.kv.list(`deletion-posts/${user.id}/`)).toEqual([]);
+    expect(await livePosts(storage.kv)).toEqual([]);
+    expect(await storage.kv.list(`user-posts/${user.id}/`)).toEqual([]);
     expect(await storage.kv.list('deletions/')).toEqual([]);
     expect(await storage.kv.get(`users/${user.id}`)).toBeNull();
   });
 
-  it('keeps a post on the cleanup list until both its objects are confirmed gone', async () => {
+  it('keeps a post on the to-do list until both its objects are confirmed gone', async () => {
     let stubborn = true;
     const { call, signUp, publish, storage, clock, cdn } = setup();
     // A delete that reports success but leaves the object behind.
@@ -971,20 +1027,140 @@ describe('account deletion under concurrency and failure', () => {
       await original(key);
     });
     const { token, user } = await signUp('rico');
-    expect((await publish(token)).status).toBe(201);
+    const { id } = (await (await publish(token)).json()) as { id: string };
 
     expect((await call('DELETE', '/api/me', { token })).status).toBe(500);
-    expect(await storage.kv.list(`deletion-posts/${user.id}/`)).toHaveLength(1);
-    expect(await storage.kv.list(`user-posts/${user.id}/`)).toHaveLength(1);
+    // Still on the index, still owned: the next run finds it and tries again.
+    expect(await storage.kv.list(`user-posts/${user.id}/`)).toEqual([
+      `user-posts/${user.id}/${id}`,
+    ]);
+    expect(await storage.kv.get<PostRecord>(`posts/${id}`)).toMatchObject({ authorId: user.id });
+    expect(await storage.kv.get<DeletionRecord>(`deletions/${user.id}`)).toMatchObject({
+      runs: 1,
+      failedRuns: 1,
+    });
 
     stubborn = false;
-    expect(await sweepDeletions({ ...storage, cdn }, clock.now)).toEqual({
+    expect(await sweepDeletions({ ...storage, cdn }, clock.now)).toMatchObject({
       finished: 1,
       pending: 0,
       failed: 0,
     });
     expect(storage.blobs.keys()).toEqual([]);
-    expect(await storage.kv.list(`deletion-posts/${user.id}/`)).toEqual([]);
+    expect(await storage.kv.list(`user-posts/${user.id}/`)).toEqual([]);
+    expect(await storage.kv.get(`posts/${id}`)).toEqual({ deleted: true });
+  });
+
+  it("never deletes another author's post that a publish registered and then lost", async () => {
+    const ids = forcedPostId();
+    const { call, signUp, publish, storage, clock, invalidated } = setup(
+      {},
+      { random: ids.random },
+    );
+    const victim = await signUp('victim');
+    const theirs = (
+      (await (await publish(victim.token, { title: 'Mine' })).json()) as { id: string }
+    ).id;
+    const page = await storage.blobs.get(`posts/${theirs}`);
+    const body = await storage.blobs.get(`content/${theirs}.json`);
+
+    // The other account's next publish draws the same id. It registers the
+    // id on its user record, then stops just before finding the id taken.
+    const other = await signUp('other');
+    ids.force(theirs);
+    let reached: () => void = () => undefined;
+    let release: () => void = () => undefined;
+    const atClaim = new Promise<void>((resolve) => (reached = resolve));
+    const mayClaim = new Promise<void>((resolve) => (release = resolve));
+    const setIfAbsent = storage.kv.setIfAbsent.bind(storage.kv);
+    vi.spyOn(storage.kv, 'setIfAbsent').mockImplementation(async (key, value, options) => {
+      if (key === `posts/${theirs}`) {
+        reached();
+        await mayClaim;
+      }
+      return setIfAbsent(key, value, options);
+    });
+    const inFlight = publish(other.token);
+    await atClaim;
+    const registered = await storage.kv.get<UserRecord>(`users/${other.user.id}`);
+    expect(Object.keys(registered?.publishing ?? {})).toEqual([theirs]);
+
+    // That account is deleted while the id is still registered to it, and
+    // its publisher never reports back.
+    expect((await call('DELETE', '/api/me', { token: other.token })).status).toBe(202);
+    clock.advance(31_000);
+    expect((await call('DELETE', '/api/me', { token: other.token })).status).toBe(204);
+    expect(await storage.kv.get(`users/${other.user.id}`)).toBeNull();
+
+    // The first author's post is exactly as it was.
+    const intact = async () => {
+      expect(await storage.blobs.get(`posts/${theirs}`)).toEqual(page);
+      expect(await storage.blobs.get(`content/${theirs}.json`)).toEqual(body);
+      expect(await storage.kv.get<PostRecord>(`posts/${theirs}`)).toMatchObject({
+        authorId: victim.user.id,
+        title: 'Mine',
+      });
+      expect(await storage.kv.list(`user-posts/${victim.user.id}/`)).toEqual([
+        `user-posts/${victim.user.id}/${theirs}`,
+      ]);
+      expect(invalidated).toEqual([]);
+    };
+    await intact();
+
+    // If the publisher does wake up, it finds the id taken and its account gone.
+    release();
+    expect((await inFlight).status).toBe(401);
+    await intact();
+    expect(storage.blobs.keys().sort()).toEqual([`content/${theirs}.json`, `posts/${theirs}`]);
+  });
+
+  it('deletes a page only after reading the record at that moment, never from an earlier look', async () => {
+    const { call, signUp, publish, storage } = setup();
+    const me = await signUp('rico');
+    const { id } = (await (await publish(me.token)).json()) as { id: string };
+    // The index says "mine", but the record under the id names someone else
+    // (as if the entry were stale): the page and body stay.
+    const record = await storage.kv.get<PostRecord>(`posts/${id}`);
+    await storage.kv.set(`posts/${id}`, { ...record, authorId: 'l-someone-else' });
+    expect((await call('DELETE', '/api/me', { token: me.token })).status).toBe(204);
+    expect(storage.blobs.keys().sort()).toEqual([`content/${id}.json`, `posts/${id}`]);
+    expect(await storage.kv.get<PostRecord>(`posts/${id}`)).toMatchObject({
+      authorId: 'l-someone-else',
+    });
+    // Only this account's own index entry went.
+    expect(await storage.kv.list(`user-posts/${me.user.id}/`)).toEqual([]);
+  });
+
+  it('writes the deletion intent before marking the account, so a crash in between loses nothing', async () => {
+    const { call, signUp, publish, storage, clock, cdn } = setup();
+    const { token, user } = await signUp('rico');
+    expect((await publish(token)).status).toBe(201);
+    // The request dies right after its first write.
+    const setIfVersion = storage.kv.setIfVersion.bind(storage.kv);
+    const spy = vi
+      .spyOn(storage.kv, 'setIfVersion')
+      .mockImplementation(async (key, value, version, options) => {
+        if (key === `users/${user.id}`) {
+          // The intent is already there when the user is about to be marked.
+          expect(await storage.kv.get(`deletions/${user.id}`)).not.toBeNull();
+          throw new Error('crash');
+        }
+        return setIfVersion(key, value, version, options);
+      });
+    expect((await call('DELETE', '/api/me', { token })).status).toBe(500);
+    spy.mockRestore();
+    expect(await storage.kv.get<UserRecord>(`users/${user.id}`)).not.toHaveProperty('status');
+    expect(await storage.kv.get<DeletionRecord>(`deletions/${user.id}`)).toMatchObject({
+      userId: user.id,
+      userCreatedAt: user.createdAt,
+      failedRuns: 1,
+    });
+
+    // The sweeper finds the job and finishes it without the owner.
+    expect(await sweepDeletions({ ...storage, cdn }, clock.now)).toMatchObject({ finished: 1 });
+    expect(await storage.kv.get(`users/${user.id}`)).toBeNull();
+    expect(storage.blobs.keys()).toEqual([]);
+    expect(await storage.kv.list('deletions/')).toEqual([]);
   });
 
   it('the sweeper finishes a deletion whose owner never came back, after the sessions are gone', async () => {
@@ -992,10 +1168,10 @@ describe('account deletion under concurrency and failure', () => {
     const { call, signUp, publish, storage, clock, cdn } = setup();
     const { token, user } = await signUp('rico');
     for (let i = 0; i < 2; i++) expect((await publish(token)).status).toBe(201);
-    const original = storage.kv.delete.bind(storage.kv);
-    vi.spyOn(storage.kv, 'delete').mockImplementation(async (key) => {
+    const original = storage.kv.deleteIfValue.bind(storage.kv);
+    vi.spyOn(storage.kv, 'deleteIfValue').mockImplementation((key, expected) => {
       if (key.startsWith('handles/') && failHandle) throw new Error('table hiccup');
-      await original(key);
+      return original(key, expected);
     });
 
     // Posts and sessions go, then the handle delete fails: the owner's
@@ -1004,16 +1180,18 @@ describe('account deletion under concurrency and failure', () => {
     expect((await call('DELETE', '/api/me', { token })).status).toBe(401);
     expect(await storage.kv.list('deletions/')).toEqual([`deletions/${user.id}`]);
 
-    expect(await sweepDeletions({ ...storage, cdn }, clock.now)).toEqual({
+    expect(await sweepDeletions({ ...storage, cdn }, clock.now)).toMatchObject({
       finished: 0,
       pending: 0,
       failed: 1,
+      failures: ['Error'],
     });
     failHandle = false;
-    expect(await sweepDeletions({ ...storage, cdn }, clock.now)).toEqual({
+    expect(await sweepDeletions({ ...storage, cdn }, clock.now)).toMatchObject({
       finished: 1,
       pending: 0,
       failed: 0,
+      failures: [],
     });
     expect(await storage.kv.list('deletions/')).toEqual([]);
     expect(await storage.kv.get('handles/local:rico')).toBeNull();
@@ -1044,21 +1222,22 @@ describe('account deletion under concurrency and failure', () => {
     const inFlight = publish(token);
     await atGate;
     expect((await call('DELETE', '/api/me', { token })).status).toBe(202);
-    expect(await sweepDeletions({ ...storage, cdn }, clock.now)).toEqual({
+    expect(await sweepDeletions({ ...storage, cdn }, clock.now)).toMatchObject({
       finished: 0,
       pending: 1,
       failed: 0,
     });
     clock.advance(31_000);
-    expect(await sweepDeletions({ ...storage, cdn }, clock.now)).toEqual({
+    expect(await sweepDeletions({ ...storage, cdn }, clock.now)).toMatchObject({
       finished: 1,
       pending: 0,
       failed: 0,
+      oldestOpenSeconds: 0,
     });
     pageWrite.release();
     expect((await inFlight).status).toBe(409);
     expect(storage.blobs.keys()).toEqual([]);
-    expect(await storage.kv.list('posts/')).toEqual([]);
+    expect(await livePosts(storage.kv)).toEqual([]);
   });
 
   it('picks up where it stopped after a failure', async () => {
@@ -1089,10 +1268,313 @@ describe('account deletion under concurrency and failure', () => {
 
     expect((await call('DELETE', '/api/me', { token })).status).toBe(204);
     expect(storage.blobs.keys()).toEqual([]);
-    expect(await storage.kv.list('posts/')).toEqual([]);
+    expect(await livePosts(storage.kv)).toEqual([]);
     expect(await storage.kv.list(`user-sessions/${user.id}/`)).toEqual([]);
     expect(await storage.kv.get(`users/${user.id}`)).toBeNull();
     expect((await call('GET', '/api/me', { token })).status).toBe(401);
+  });
+
+  it('removes a bounded slice per request and says to call again', async () => {
+    const { call, signUp, publish, storage } = setup({
+      limits: { ...DEFAULT_LIMITS, deletionSliceItems: 3 },
+    });
+    const { token, user } = await signUp('rico');
+    for (let i = 0; i < 7; i++) expect((await publish(token)).status).toBe(201);
+
+    const first = await call('DELETE', '/api/me', { token });
+    expect(first.status).toBe(202);
+    expect(first.headers.get('Retry-After')).toBe('1');
+    expect(await livePosts(storage.kv)).toHaveLength(4);
+    // Progress is on the job, not in the request.
+    expect(await storage.kv.get<DeletionRecord>(`deletions/${user.id}`)).toMatchObject({
+      runs: 1,
+      failedRuns: 0,
+      postsRemoved: 3,
+    });
+    expect((await call('DELETE', '/api/me', { token })).status).toBe(202);
+    expect(await livePosts(storage.kv)).toHaveLength(1);
+    expect((await call('DELETE', '/api/me', { token })).status).toBe(204);
+    expect(storage.blobs.keys()).toEqual([]);
+    expect(await storage.kv.get(`users/${user.id}`)).toBeNull();
+    expect(await storage.kv.list('deletions/')).toEqual([]);
+  });
+
+  it('reports back when its time is up, having finished at least one batch', async () => {
+    let tick = 0;
+    const { call, signUp, publish, storage } = setup(
+      { limits: { ...DEFAULT_LIMITS, deletionBudgetMs: 500 } },
+      { monotonic: () => tick },
+    );
+    const { token } = await signUp('rico');
+    for (let i = 0; i < 25; i++) expect((await publish(token)).status).toBe(201);
+    // Every object delete "takes" 100 ms.
+    const remove = storage.blobs.delete.bind(storage.blobs);
+    vi.spyOn(storage.blobs, 'delete').mockImplementation(async (key) => {
+      tick += 100;
+      await remove(key);
+    });
+    expect((await call('DELETE', '/api/me', { token })).status).toBe(202);
+    expect(await livePosts(storage.kv)).toHaveLength(15);
+    expect((await call('DELETE', '/api/me', { token })).status).toBe(202);
+    expect(await livePosts(storage.kv)).toHaveLength(5);
+    // The last posts use up this request's time; the account itself goes in the next.
+    expect((await call('DELETE', '/api/me', { token })).status).toBe(202);
+    expect(await livePosts(storage.kv)).toHaveLength(0);
+    expect((await call('DELETE', '/api/me', { token })).status).toBe(204);
+  });
+
+  /** Accounts with posts that have all asked to be deleted, in the order given. */
+  async function pendingDeletions(
+    context: ReturnType<typeof setup>,
+    accounts: Array<[handle: string, posts: number]>,
+  ) {
+    const users: SessionResponse[] = [];
+    for (const [handle, posts] of accounts) {
+      const session = await context.signUp(handle);
+      for (let i = 0; i < posts; i++)
+        expect((await context.publish(session.token)).status).toBe(201);
+      users.push(session);
+    }
+    for (const session of users) {
+      await requestDeletion(context.storage.kv, session.user, context.clock.now);
+      context.clock.advance(1000);
+    }
+    return users;
+  }
+
+  /** Records which jobs a sweep picks up, in order. */
+  function pickUpOrder(kv: KeyValueStore) {
+    const order: string[] = [];
+    const setIfValue = kv.setIfValue.bind(kv);
+    vi.spyOn(kv, 'setIfValue').mockImplementation((key, expected, value, options) => {
+      const touched = value as Partial<DeletionRecord>;
+      const before = expected as Partial<DeletionRecord>;
+      if (key.startsWith('deletions/') && touched.runs !== before.runs) {
+        order.push(key.slice('deletions/'.length));
+      }
+      return setIfValue(key, expected, value, options);
+    });
+    return order;
+  }
+
+  it('the sweeper gives each job one bounded slice, so a large account does not hold up the rest', async () => {
+    const context = setup();
+    const { storage, clock, cdn } = context;
+    const [big, small, other] = await pendingDeletions(context, [
+      ['big', 12],
+      ['small', 1],
+      ['other', 1],
+    ]);
+    const order = pickUpOrder(storage.kv);
+
+    const first = await sweepDeletions({ ...storage, cdn }, clock.now, { sliceItems: 5 });
+    expect(first).toMatchObject({ finished: 2, pending: 1, failed: 0, deferred: 0 });
+    expect(order).toEqual([big?.user.id, small?.user.id, other?.user.id]);
+    expect(await livePosts(storage.kv)).toHaveLength(7);
+    expect(await storage.kv.get<DeletionRecord>(`deletions/${big?.user.id ?? ''}`)).toMatchObject({
+      runs: 1,
+      postsRemoved: 5,
+    });
+    expect(await storage.kv.get(`users/${small?.user.id ?? ''}`)).toBeNull();
+    expect(await storage.kv.get(`users/${other?.user.id ?? ''}`)).toBeNull();
+
+    clock.advance(1000);
+    expect(await sweepDeletions({ ...storage, cdn }, clock.now, { sliceItems: 5 })).toMatchObject({
+      finished: 0,
+      pending: 1,
+    });
+    clock.advance(1000);
+    expect(await sweepDeletions({ ...storage, cdn }, clock.now, { sliceItems: 5 })).toMatchObject({
+      finished: 1,
+      pending: 0,
+      oldestOpenSeconds: 0,
+    });
+    expect(storage.blobs.keys()).toEqual([]);
+    expect(await storage.kv.list('deletions/')).toEqual([]);
+  });
+
+  it('the sweeper stops at its time budget and next time starts with the jobs it did not reach', async () => {
+    const context = setup();
+    const { storage, clock, cdn } = context;
+    const [big, small, other] = await pendingDeletions(context, [
+      ['big', 25],
+      ['small', 1],
+      ['other', 1],
+    ]);
+    let tick = 0;
+    const remove = storage.blobs.delete.bind(storage.blobs);
+    vi.spyOn(storage.blobs, 'delete').mockImplementation(async (key) => {
+      tick += 100;
+      await remove(key);
+    });
+    const options = { clock: () => tick, budgetMs: 1000, sliceMs: 400 };
+    const order = pickUpOrder(storage.kv);
+
+    // The large account is first in line and uses up the sweep.
+    const first = await sweepDeletions({ ...storage, cdn }, clock.now, options);
+    expect(first).toMatchObject({ finished: 0, pending: 1, failed: 0, deferred: 2 });
+    expect(first.oldestOpenSeconds).toBeGreaterThan(0);
+    expect(order).toEqual([big?.user.id]);
+    expect(await livePosts(storage.kv)).toHaveLength(17);
+
+    // It was touched, so it now queues behind the two that were not reached.
+    order.length = 0;
+    clock.advance(1000);
+    const second = await sweepDeletions({ ...storage, cdn }, clock.now, options);
+    expect(order).toEqual([small?.user.id, other?.user.id, big?.user.id]);
+    expect(second).toMatchObject({ finished: 2, pending: 1, deferred: 0 });
+    expect(await storage.kv.get(`users/${small?.user.id ?? ''}`)).toBeNull();
+    expect(await storage.kv.get(`users/${other?.user.id ?? ''}`)).toBeNull();
+    // 15 of the large account's posts were left; one more batch of 10 went.
+    expect(await livePosts(storage.kv)).toHaveLength(5);
+  });
+
+  it('a job that fails is counted, keeps its place in the queue, and does not stop the others', async () => {
+    const context = setup();
+    const { storage, clock, cdn } = context;
+    const [broken, fine] = await pendingDeletions(context, [
+      ['broken', 2],
+      ['fine', 2],
+    ]);
+    const brokenPosts = (await storage.kv.list(`user-posts/${broken?.user.id ?? ''}/`)).map(
+      (key) => key.split('/').at(-1) ?? '',
+    );
+    let failing = true;
+    const remove = storage.blobs.delete.bind(storage.blobs);
+    vi.spyOn(storage.blobs, 'delete').mockImplementation(async (key) => {
+      if (failing && brokenPosts.some((id) => key === `content/${id}.json`)) {
+        throw new TypeError('bucket says no');
+      }
+      await remove(key);
+    });
+
+    const first = await sweepDeletions({ ...storage, cdn }, clock.now);
+    expect(first).toMatchObject({ finished: 1, pending: 0, failed: 1, failures: ['TypeError'] });
+    expect(first.oldestOpenSeconds).toBeGreaterThan(0);
+    expect(await storage.kv.get(`users/${fine?.user.id ?? ''}`)).toBeNull();
+    expect(
+      await storage.kv.get<DeletionRecord>(`deletions/${broken?.user.id ?? ''}`),
+    ).toMatchObject({ runs: 1, failedRuns: 1 });
+    // Nothing of the failed job was forgotten.
+    expect(await storage.kv.list(`user-posts/${broken?.user.id ?? ''}/`)).toHaveLength(2);
+
+    failing = false;
+    expect(await sweepDeletions({ ...storage, cdn }, clock.now)).toMatchObject({
+      finished: 1,
+      failed: 0,
+    });
+    expect(storage.blobs.keys()).toEqual([]);
+  });
+
+  it('the sweeper looks at a bounded window of jobs and moves the window on', async () => {
+    const context = setup();
+    const { storage, clock, cdn } = context;
+    const users = await pendingDeletions(
+      context,
+      ['a', 'b', 'c', 'd', 'e'].map((name) => [`user_${name}`, 0]),
+    );
+    // Each has a publish in flight, so its job stays open.
+    for (const { user } of users) {
+      const record = await storage.kv.get<UserRecord>(`users/${user.id}`);
+      await storage.kv.set(`users/${user.id}`, {
+        ...record,
+        publishing: { abc123xyz: new Date(clock.now()).toISOString() },
+      });
+    }
+    const runs = async () =>
+      Promise.all(
+        users.map(
+          async ({ user }) =>
+            (await storage.kv.get<DeletionRecord>(`deletions/${user.id}`))?.runs ?? -1,
+        ),
+      );
+    const listPage = vi.spyOn(storage.kv, 'listPage');
+    const sweep = () => sweepDeletions({ ...storage, cdn }, clock.now, { scanLimit: 2 });
+
+    expect(await sweep()).toMatchObject({ pending: 2 });
+    expect((await runs()).filter((count) => count === 1)).toHaveLength(2);
+    expect(await sweep()).toMatchObject({ pending: 2 });
+    expect(await sweep()).toMatchObject({ pending: 1 });
+    // After one pass over the window positions, every job ran exactly once.
+    expect(await runs()).toEqual([1, 1, 1, 1, 1]);
+    // No sweep ever asked for more than its window.
+    for (const [prefix, page] of listPage.mock.calls) {
+      if (prefix === 'deletions/') expect(page.limit).toBe(2);
+    }
+    // And the window starts over.
+    expect(await sweep()).toMatchObject({ pending: 2 });
+    expect((await runs()).reduce((sum, count) => sum + count, 0)).toBe(7);
+  });
+
+  it('a leftover deletion record never touches a later account with the same id', async () => {
+    const fetchMock = vi.fn<FetchLike>((url) => {
+      if (url === REQUEST_TOKEN_URL) {
+        return Promise.resolve(
+          new Response('oauth_token=req&oauth_token_secret=s&oauth_callback_confirmed=true'),
+        );
+      }
+      if (url === ACCESS_TOKEN_URL) {
+        return Promise.resolve(
+          new Response('oauth_token=u&oauth_token_secret=us&user_id=42&screen_name=someone'),
+        );
+      }
+      return Promise.resolve(Response.json({ id_str: '42', screen_name: 'someone' }));
+    });
+    const { call, publish, storage, clock, cdn } = setup(
+      { x: { consumerKey: 'ck', consumerSecret: 'cs' } },
+      { fetch: fetchMock },
+    );
+    const signInWithX = async () => {
+      const { state } = (await (await call('POST', '/api/auth/x/start', { body: {} })).json()) as {
+        state: string;
+      };
+      const response = await call('POST', '/api/auth/x/callback', {
+        body: { state, oauthToken: 'req', oauthVerifier: 'v' },
+      });
+      expect(response.status).toBe(200);
+      return (await response.json()) as SessionResponse;
+    };
+
+    const first = await signInWithX();
+    expect(first.user.id).toBe('x-42');
+    expect((await publish(first.token)).status).toBe(201);
+    expect((await call('DELETE', '/api/me', { token: first.token })).status).toBe(204);
+    const leftover: DeletionRecord = {
+      userId: 'x-42',
+      userCreatedAt: first.user.createdAt,
+      provider: 'x',
+      handle: 'someone',
+      startedAt: new Date(clock.now()).toISOString(),
+      touchedAt: new Date(clock.now()).toISOString(),
+      runs: 1,
+      failedRuns: 0,
+      postsRemoved: 1,
+    };
+
+    // The same person comes back: same user id, a new account.
+    clock.advance(60_000);
+    const second = await signInWithX();
+    expect(second.user.id).toBe('x-42');
+    expect(second.user.createdAt).not.toBe(first.user.createdAt);
+    const { id } = (await (await publish(second.token)).json()) as { id: string };
+
+    await storage.kv.set('deletions/x-42', leftover);
+    expect(await sweepDeletions({ ...storage, cdn }, clock.now)).toMatchObject({
+      finished: 1,
+      failed: 0,
+    });
+    expect(await storage.kv.list('deletions/')).toEqual([]);
+    expect(await storage.kv.get<UserRecord>('users/x-42')).not.toHaveProperty('status');
+    expect(await storage.blobs.get(`posts/${id}`)).not.toBeNull();
+    expect((await call('GET', '/api/me', { token: second.token })).status).toBe(200);
+    expect(await storage.kv.get('handles/x:someone')).toEqual({ userId: 'x-42' });
+
+    // And when the new account asks to be deleted, the leftover makes way.
+    await storage.kv.set('deletions/x-42', leftover);
+    expect((await call('DELETE', '/api/me', { token: second.token })).status).toBe(204);
+    expect(await storage.kv.get('users/x-42')).toBeNull();
+    expect(storage.blobs.keys()).toEqual([]);
+    expect(await storage.kv.list('deletions/')).toEqual([]);
   });
 
   it('never gives a new post a reserved id', async () => {
@@ -1166,29 +1648,25 @@ describe('export archives', () => {
       const response = await publish(token, { title: `Post ${i}` });
       ids.push(((await response.json()) as { id: string }).id);
     }
-    const first = (await (await call('GET', '/api/me/export', { token })).json()) as {
-      part: number;
-      parts: number;
-      fileName: string;
-    };
-    expect(first).toMatchObject({ part: 1, parts: 3 });
-    expect(first.fileName).toMatch(/^longtweet-rico-\d{4}-\d{2}-\d{2}-part-1-of-3\.zip$/);
-
-    const seen: string[] = [];
-    for (let part = 1; part <= 3; part++) {
-      const response = await call('GET', `/api/me/export?part=${part}`, { token });
-      const link = (await response.json()) as { fileName: string; part: number; parts: number };
-      expect(link).toMatchObject({ part, parts: 3 });
-      expect(link.fileName).toContain(`-part-${part}-of-3.zip`);
-      const files = await downloadExport(call, token, `?part=${part}`);
-      expect(Object.keys(files).length).toBe(part < 3 ? 2 : 1);
-      for (const name of Object.keys(files)) seen.push(name);
+    const parts = await downloadAllParts(call, token);
+    expect(parts.map((part) => part.files.length)).toEqual([2, 2, 1]);
+    expect(parts.map((part) => part.link.part)).toEqual([1, 2, 3]);
+    // Each cursor names the next part and the post id the last one ended at.
+    expect(parts[0]?.link.next).toMatch(/^2\.[A-Za-z0-9_-]{9}$/);
+    expect(parts[2]?.link.next).toBeNull();
+    for (const [index, part] of parts.entries()) {
+      expect(part.link.fileName).toMatch(
+        new RegExp(`^longtweet-rico-\\d{4}-\\d{2}-\\d{2}-part-${index + 1}\\.zip$`),
+      );
     }
+    const seen = parts.flatMap((part) => part.files);
     expect(new Set(seen).size).toBe(5);
     for (const id of ids) expect(seen.some((name) => name.endsWith(`-${id}.md`))).toBe(true);
 
-    for (const bad of ['0', '4', 'x', '1.5']) {
-      const response = await call('GET', `/api/me/export?part=${bad}`, { token });
+    for (const bad of ['x', '1.abc123xyz', '0.abc123xyz', '2.', '2.bad/id', '2.a.b', '2']) {
+      const response = await call('GET', `/api/me/export?after=${encodeURIComponent(bad)}`, {
+        token,
+      });
       expect(response.status, bad).toBe(400);
     }
   });
@@ -1201,21 +1679,168 @@ describe('export archives', () => {
     for (let i = 0; i < 3; i++) {
       await publish(token, { markdown: `# ${i}\n\n${'x'.repeat(200_000)}` });
     }
-    const link = (await (await call('GET', '/api/me/export', { token })).json()) as {
-      parts: number;
-    };
-    expect(link.parts).toBe(3);
+    const parts = await downloadAllParts(call, token);
+    expect(parts.map((part) => part.files.length)).toEqual([1, 1, 1]);
   });
 
-  it('answers busy instead of running past its time budget', async () => {
+  it('deleting posts between two parts neither drops nor repeats a post', async () => {
     const { signUp, publish, call } = setup({
-      limits: { ...DEFAULT_LIMITS, exportPartBudgetMs: -1 },
+      limits: { ...DEFAULT_LIMITS, exportPartMaxPosts: 2 },
     });
     const { token } = await signUp('rico');
-    await publish(token);
-    const response = await call('GET', '/api/me/export', { token });
-    expect(response.status).toBe(503);
-    expect(await response.json()).toEqual({ error: 'busy' });
+    const ids: string[] = [];
+    for (let i = 0; i < 7; i++) {
+      ids.push(((await (await publish(token)).json()) as { id: string }).id);
+    }
+    const first = (await (
+      await call('GET', '/api/me/export', { token })
+    ).json()) as ExportPartResponse;
+    const firstFiles = Object.keys(
+      unzipSync(new Uint8Array(await (await call('GET', first.url ?? '')).arrayBuffer())),
+    );
+    const exported = ids.filter((id) => firstFiles.some((name) => name.endsWith(`-${id}.md`)));
+    expect(exported).toHaveLength(2);
+    const cursorId = (first.next ?? '').split('.')[1] ?? '';
+    expect(exported).toContain(cursorId);
+
+    // Before the next part: both posts of the first part go (one of them is
+    // the cursor itself), and so does one post that has not been exported.
+    const remaining = ids.filter((id) => !exported.includes(id)).sort();
+    const doomed = remaining[1] ?? '';
+    for (const id of [...exported, doomed]) {
+      expect((await call('DELETE', `/api/posts/${id}`, { token })).status).toBe(204);
+    }
+
+    const rest: string[] = [];
+    let after = first.next;
+    while (after !== null) {
+      const response = await call('GET', `/api/me/export?after=${encodeURIComponent(after)}`, {
+        token,
+      });
+      const link = (await response.json()) as ExportPartResponse;
+      if (link.url !== null) {
+        const archive = await call('GET', link.url);
+        rest.push(...Object.keys(unzipSync(new Uint8Array(await archive.arrayBuffer()))));
+      }
+      after = link.next;
+    }
+    // Every post that still exists and was not in the first part, exactly once.
+    const expected = remaining.filter((id) => id !== doomed);
+    expect(rest).toHaveLength(expected.length);
+    for (const id of expected) {
+      expect(rest.filter((name) => name.endsWith(`-${id}.md`))).toHaveLength(1);
+    }
+  });
+
+  it('answers with only the way on when a stretch of the library is gone', async () => {
+    const { signUp, publish, call } = setup({
+      limits: { ...DEFAULT_LIMITS, exportPartMaxPosts: 2 },
+    });
+    const { token } = await signUp('rico');
+    const ids: string[] = [];
+    for (let i = 0; i < 4; i++) {
+      ids.push(((await (await publish(token)).json()) as { id: string }).id);
+    }
+    const first = (await (
+      await call('GET', '/api/me/export', { token })
+    ).json()) as ExportPartResponse;
+    const firstFiles = Object.keys(
+      unzipSync(new Uint8Array(await (await call('GET', first.url ?? '')).arrayBuffer())),
+    );
+    for (const id of ids.filter((id) => !firstFiles.some((name) => name.endsWith(`-${id}.md`)))) {
+      await call('DELETE', `/api/posts/${id}`, { token });
+    }
+    const second = await call('GET', `/api/me/export?after=${first.next ?? ''}`, { token });
+    expect(second.status).toBe(200);
+    expect(await second.json()).toEqual({
+      part: 2,
+      next: null,
+      url: null,
+      expiresAt: null,
+      fileName: null,
+    });
+  });
+
+  it('reads the index a page at a time within its time budget, however large the library', async () => {
+    let tick = 0;
+    const { signUp, call, storage, clock } = setup(
+      { limits: { ...DEFAULT_LIMITS, exportPartBudgetMs: 1000 } },
+      { monotonic: () => tick },
+    );
+    const { token, user } = await signUp('rico');
+    // A library of 150 posts, written straight to storage.
+    const ids: string[] = [];
+    for (let i = 0; i < 150; i++) {
+      const id = `post${String(i).padStart(5, '0')}`;
+      ids.push(id);
+      const post: PostRecord = {
+        id,
+        authorId: user.id,
+        authorHandle: 'rico',
+        provider: 'local',
+        title: `Post ${i}`,
+        lang: 'en',
+        uiLocale: 'en',
+        createdAt: new Date(clock.now()).toISOString(),
+        excerpt: '',
+      };
+      await publishPost(storage, { siteUrl: SITE, siteName: 'Long Tweet' }, post, {
+        markdown: `Body ${i}`,
+      });
+    }
+
+    // Every index key listed costs 20 ms and every record read 30 ms: reading
+    // the whole index alone (3 s), let alone every record, is far over the
+    // 1 s a part may take.
+    const listPage = storage.kv.listPage.bind(storage.kv);
+    const pages: Array<{ limit: number; keys: number }> = [];
+    vi.spyOn(storage.kv, 'listPage').mockImplementation(async (prefix, options) => {
+      const page = await listPage(prefix, options);
+      if (prefix.startsWith('user-posts/')) {
+        pages.push({ limit: options.limit, keys: page.keys.length });
+        tick += 20 * page.keys.length;
+      }
+      return page;
+    });
+    const get = storage.kv.get.bind(storage.kv);
+    let recordReads = 0;
+    vi.spyOn(storage.kv, 'get').mockImplementation((key) => {
+      if (key.startsWith('posts/')) {
+        recordReads += 1;
+        tick += 30;
+      }
+      return get(key);
+    });
+    const list = vi.spyOn(storage.kv, 'list');
+
+    const seen: string[] = [];
+    let requests = 0;
+    let after: string | null = null;
+    do {
+      const started = tick;
+      const readsBefore = recordReads;
+      pages.length = 0;
+      const query: string = after === null ? '' : `?after=${encodeURIComponent(after)}`;
+      const response = await call('GET', `/api/me/export${query}`, { token });
+      expect(response.status).toBe(200);
+      const link = (await response.json()) as ExportPartResponse;
+      const archive = await call('GET', link.url ?? '');
+      seen.push(...Object.keys(unzipSync(new Uint8Array(await archive.arrayBuffer()))));
+      // Bounded work per request: a page of the index at a time, and it
+      // stops within one page of its budget.
+      expect(pages.every((page) => page.limit <= 20)).toBe(true);
+      expect(recordReads - readsBefore).toBeLessThanOrEqual(40);
+      expect(tick - started).toBeLessThanOrEqual(1000 + 20 * (20 + 30));
+      after = link.next;
+      requests += 1;
+    } while (after !== null);
+
+    // The unbounded listing is never used, and nothing is lost or repeated.
+    expect(list).not.toHaveBeenCalled();
+    expect(requests).toBeGreaterThan(3);
+    expect(seen).toHaveLength(150);
+    expect(new Set(seen).size).toBe(150);
+    for (const id of ids) expect(seen.some((name) => name.endsWith(`-${id}.md`))).toBe(true);
   });
 
   it('expires export links after five minutes', async () => {

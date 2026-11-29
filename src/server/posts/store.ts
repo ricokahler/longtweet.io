@@ -6,10 +6,41 @@ import type { CdnInvalidator } from '../cdn';
 
 // Reading and writing posts. publishPost is the one way a post gets stored,
 // used by the API, the seed script and the migration of 2020 posts.
+//
+// Ownership. The record at posts/{id} says who a post belongs to. It is
+// written first (put-if-absent) and, when the post is deleted, replaced by a
+// tombstone instead of removed, so an id is never used twice: whatever is
+// stored under an id was put there by the one author who claimed it. That
+// makes "read the record, see my author id, then delete the page and body"
+// safe, and it is the only way anything here deletes a page or a body:
+//   - rollBackPublish: by the very call that claimed the id;
+//   - deletePost and account deletion: after reading the record at delete
+//     time and finding the expected author (readOwnedPost).
+// An id whose record is missing, a tombstone or someone else's is never
+// touched on an author's behalf.
+//
+// Order. The record is claimed before any object is written and retired only
+// after both objects are gone; the index entry user-posts/{author}/{id} is
+// written right after the claim and removed last. So while a page or body
+// may exist, the record names its author and the index entry is there for
+// the author (and for account deletion) to find it.
 
 export const postRecordKey = (postId: string) => `posts/${postId}`;
 export const userPostKey = (userId: string, postId: string) => `user-posts/${userId}/${postId}`;
 export const userPostsPrefix = (userId: string) => `user-posts/${userId}/`;
+
+/** What stays at posts/{id} after a post is deleted. Holds nothing about the post. */
+export interface PostTombstone {
+  deleted: true;
+}
+
+type StoredPost = PostRecord | PostTombstone;
+
+const TOMBSTONE: PostTombstone = { deleted: true };
+
+function isLive(stored: StoredPost | null | undefined): stored is PostRecord {
+  return stored !== null && stored !== undefined && !('deleted' in stored);
+}
 
 export interface PostStores {
   kv: KeyValueStore;
@@ -23,7 +54,7 @@ export interface SiteInfo {
 
 /**
  * Stores a post and its rendered page:
- *   1. posts/{id} record (fails if the id is taken)
+ *   1. posts/{id} record (fails if the id is taken, or was ever used)
  *   2. user-posts/{authorId}/{id} index entry
  *   3. content/{id}.json body (Markdown, or stored HTML for migrated posts)
  *   4. posts/{id} page, last, because writing it is what makes the post live
@@ -38,7 +69,7 @@ export async function publishPost(
   const html = renderPostPage({ post, content, siteUrl: site.siteUrl, siteName: site.siteName });
   const body = JSON.stringify(content);
   const record: PostRecord = { ...post, contentBytes: new TextEncoder().encode(body).length };
-  const created = await stores.kv.setIfAbsent<PostRecord>(postRecordKey(post.id), record);
+  const created = await stores.kv.setIfAbsent<StoredPost>(postRecordKey(post.id), record);
   if (!created) return { html, created: false };
   try {
     await stores.kv.set<UserPostRecord>(userPostKey(post.authorId, post.id), {
@@ -52,36 +83,82 @@ export async function publishPost(
       cacheControl: POST_CACHE_CONTROL,
     });
   } catch (error) {
-    await removePostData(stores, post).catch(() => undefined);
+    await rollBackPublish(stores, post).catch(() => undefined);
     throw error;
   }
   return { html, created: true };
 }
 
-async function removePostData(stores: PostStores, post: PostRecord): Promise<void> {
+/**
+ * Undoes a publish. Only for the call whose publishPost created the record:
+ * that claim is its proof that whatever is stored under the id is its own.
+ * If a step fails, the record or the index entry stays, so the post can
+ * still be found and deleted.
+ */
+export async function rollBackPublish(
+  stores: PostStores & { cdn?: CdnInvalidator },
+  post: Pick<PostRecord, 'id' | 'authorId'>,
+): Promise<void> {
   await stores.blobs.delete(pageKey(post.id));
+  await stores.cdn?.invalidatePosts([post.id]);
   await stores.blobs.delete(contentKey(post.id));
+  await stores.kv.set<StoredPost>(postRecordKey(post.id), TOMBSTONE);
   await stores.kv.delete(userPostKey(post.authorId, post.id));
-  await stores.kv.delete(postRecordKey(post.id));
+}
+
+/** A live post record together with the version it was read at. */
+export interface OwnedPost {
+  post: PostRecord;
+  version: string;
+}
+
+/**
+ * Proof of ownership, read now: the post's record, only if it is live and
+ * names this author. Null for a missing id, a deleted one, or anyone else's.
+ */
+export async function readOwnedPost(
+  kv: KeyValueStore,
+  postId: string,
+  authorId: string,
+): Promise<OwnedPost | null> {
+  const stored = await kv.getVersioned<StoredPost>(postRecordKey(postId));
+  if (!stored || !isLive(stored.value) || stored.value.authorId !== authorId) return null;
+  return { post: stored.value, version: stored.version };
+}
+
+/**
+ * The last steps of deleting a post, once its page and body are gone: the
+ * record becomes a tombstone (only if it is still the record that was read),
+ * then the index entry goes.
+ */
+export async function retirePost(kv: KeyValueStore, owned: OwnedPost): Promise<void> {
+  await kv.setIfVersion<StoredPost>(postRecordKey(owned.post.id), TOMBSTONE, owned.version);
+  await kv.delete(userPostKey(owned.post.authorId, owned.post.id));
 }
 
 /**
  * Deletes everything a post left behind: the page (so the link stops
- * working), the CDN copy, the body, the index entry and the record.
+ * working), the CDN copy, the body, the record and the index entry. The
+ * record is read again here and must name `authorId`; otherwise nothing is
+ * touched and the answer is false.
  */
 export async function deletePost(
   stores: PostStores & { cdn: CdnInvalidator },
-  post: PostRecord,
-): Promise<void> {
-  await stores.blobs.delete(pageKey(post.id));
-  await stores.cdn.invalidatePost(post.id);
-  await stores.blobs.delete(contentKey(post.id));
-  await stores.kv.delete(userPostKey(post.authorId, post.id));
-  await stores.kv.delete(postRecordKey(post.id));
+  ref: Pick<PostRecord, 'id' | 'authorId'>,
+): Promise<boolean> {
+  const owned = await readOwnedPost(stores.kv, ref.id, ref.authorId);
+  if (!owned) return false;
+  await stores.blobs.delete(pageKey(ref.id));
+  await stores.cdn.invalidatePosts([ref.id]);
+  await stores.blobs.delete(contentKey(ref.id));
+  await retirePost(stores.kv, owned);
+  return true;
 }
 
+/** The post, or null when the id was never used or the post was deleted. */
 export async function getPost(kv: KeyValueStore, postId: string): Promise<PostRecord | null> {
-  return kv.get<PostRecord>(postRecordKey(postId));
+  const stored = await kv.get<StoredPost>(postRecordKey(postId));
+  return isLive(stored) ? stored : null;
 }
 
 export async function getPostContent(
@@ -93,7 +170,7 @@ export async function getPostContent(
   return JSON.parse(new TextDecoder().decode(bytes)) as PostContent;
 }
 
-/** All of a user's posts, newest first. */
+/** All of a user's posts, newest first. Reads the whole index: not for large time-boxed work. */
 export async function listUserPosts(kv: KeyValueStore, userId: string): Promise<PostRecord[]> {
   const prefix = userPostsPrefix(userId);
   const keys = await kv.list(prefix);

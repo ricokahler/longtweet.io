@@ -2,6 +2,7 @@ import { strToU8, zipSync, type Zippable } from 'fflate';
 import type { PostContent, PostRecord } from '../../shared/types';
 import { DEFAULT_LOCALE, translate, type Locale } from '../../shared/i18n';
 import { postUrl } from '../../shared/render/post-page';
+import { getPost, getPostContent, mapLimit, userPostsPrefix, type PostStores } from './store';
 
 // "Download all": a zip of Markdown files with a small YAML front matter.
 
@@ -55,36 +56,78 @@ export function buildExportZip(
 /** Assumed body size for records written before contentBytes existed (a long post). */
 export const UNKNOWN_CONTENT_BYTES = 1024 * 1024;
 
+/** Index entries read at a time while collecting a part. */
+const INDEX_PAGE = 20;
+
 export interface ExportPartLimits {
   maxPosts: number;
   maxBytes: number;
+  /** Asked after each page of the index; true ends the part with what it has. */
+  expired: () => boolean;
+}
+
+export interface ExportPart {
+  entries: Array<{ post: PostRecord; content: PostContent }>;
+  /**
+   * The last post id this part looked at: the next part starts after it.
+   * Null when the index has been read to its end.
+   */
+  nextAfter: string | null;
 }
 
 /**
- * Splits posts into export parts, oldest first, so part n is the same every
- * time it is asked for. A part holds at most maxPosts posts and about
- * maxBytes of content (a single larger post still gets its own part).
+ * Collects one part of an export: the author's posts after the id `after`,
+ * in index order (by post id), until the part holds maxPosts posts or about
+ * maxBytes of content, the index ends, or time is up.
+ *
+ * The work is bounded: the index is read a page at a time, never as a whole,
+ * and the first page of a part is always finished, so every part moves on.
+ * Parts are stable: where one starts depends only on the id the previous
+ * one ended at, so deleting posts between two parts cannot shift a boundary
+ * and make a post fall between them. (A single post larger than maxBytes
+ * still gets a part of its own.)
  */
-export function planExportParts(posts: PostRecord[], limits: ExportPartLimits): PostRecord[][] {
-  const ordered = [...posts].sort((a, b) =>
-    a.createdAt === b.createdAt ? (a.id < b.id ? -1 : 1) : a.createdAt < b.createdAt ? -1 : 1,
-  );
-  const parts: PostRecord[][] = [];
-  let current: PostRecord[] = [];
+export async function collectExportPart(
+  stores: PostStores,
+  userId: string,
+  after: string | null,
+  limits: ExportPartLimits,
+): Promise<ExportPart> {
+  const prefix = userPostsPrefix(userId);
+  const entries: ExportPart['entries'] = [];
   let bytes = 0;
-  for (const post of ordered) {
-    const size = post.contentBytes ?? UNKNOWN_CONTENT_BYTES;
-    if (
-      current.length > 0 &&
-      (current.length >= limits.maxPosts || bytes + size > limits.maxBytes)
-    ) {
-      parts.push(current);
-      current = [];
-      bytes = 0;
+  let cursor = after;
+  for (;;) {
+    const page = await stores.kv.listPage(prefix, {
+      limit: Math.min(INDEX_PAGE, limits.maxPosts - entries.length),
+      after: cursor === null ? null : prefix + cursor,
+    });
+    const ids = page.keys.map((key) => key.slice(prefix.length));
+    const records = await mapLimit(ids, 8, (id) => getPost(stores.kv, id));
+    const chosen: PostRecord[] = [];
+    let full = false;
+    for (const [index, id] of ids.entries()) {
+      const post = records[index];
+      if (post && post.authorId === userId) {
+        const size = post.contentBytes ?? UNKNOWN_CONTENT_BYTES;
+        if (entries.length + chosen.length > 0 && bytes + size > limits.maxBytes) {
+          full = true;
+          break;
+        }
+        chosen.push(post);
+        bytes += size;
+      }
+      cursor = id;
     }
-    current.push(post);
-    bytes += size;
+    const contents = await mapLimit(chosen, 8, (post) => getPostContent(stores.blobs, post.id));
+    for (const [index, post] of chosen.entries()) {
+      // No body: a publish that has not finished, or a post deleted just now.
+      const content = contents[index];
+      if (content) entries.push({ post, content });
+    }
+    if (!full && page.next === null) return { entries, nextAfter: null };
+    if (full || entries.length >= limits.maxPosts || limits.expired()) {
+      return { entries, nextAfter: cursor };
+    }
   }
-  if (current.length > 0) parts.push(current);
-  return parts;
 }

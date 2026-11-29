@@ -103,12 +103,15 @@ describe('CloudFrontInvalidator', () => {
     await new CloudFrontInvalidator({
       client: new CloudFrontClient({ region: 'us-east-1' }),
       distributionId: 'E123',
-    }).invalidatePost('abc123XYZ');
-    const input = cloudfront.commandCalls(CreateInvalidationCommand)[0]?.args[0].input;
+    }).invalidatePosts(['abc123XYZ', 'def456UVW']);
+    const calls = cloudfront.commandCalls(CreateInvalidationCommand);
+    // One invalidation for the whole batch.
+    expect(calls).toHaveLength(1);
+    const input = calls[0]?.args[0].input;
     expect(input?.DistributionId).toBe('E123');
     expect(input?.InvalidationBatch?.Paths).toEqual({
-      Quantity: 2,
-      Items: ['/abc123XYZ', '/posts/abc123XYZ'],
+      Quantity: 4,
+      Items: ['/abc123XYZ', '/posts/abc123XYZ', '/def456UVW', '/posts/def456UVW'],
     });
     cloudfront.restore();
   });

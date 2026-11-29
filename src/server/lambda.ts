@@ -11,11 +11,11 @@ import { deriveSealingKey } from './auth/sealed';
 import type { XConsumer } from './auth/x';
 import { CloudFrontInvalidator, noopInvalidator } from './cdn';
 import { baseConfigFromEnv, normalizeSiteUrl, type AppConfig } from './config';
-import { sweepDeletions } from './accounts';
 import { S3ExportStore } from './exports';
 import { HEALTH_FIXTURE_KEY } from '../shared/routing';
 import { createJsonLogger } from './logger';
 import { DynamoRateLimiter } from './rate-limit';
+import { runDeletionSweep } from './sweeper';
 
 // AWS Lambda entry: the Hono app behind API Gateway (HTTP API, payload v2),
 // reached only through CloudFront's /api/* behavior.
@@ -140,15 +140,8 @@ async function buildHandler() {
     logger,
     requestInfo: lambdaRequestInfo,
   });
-  const sweep = async () => {
-    const started = Date.now();
-    const result = await sweepDeletions({ kv, blobs, cdn }, Date.now);
-    logger.log(result.failed > 0 ? 'error' : 'info', 'sweep', {
-      ...result,
-      durationMs: Date.now() - started,
-    });
-    return result;
-  };
+  // Throws when any deletion job failed, so the invocation counts as an error.
+  const sweep = () => runDeletionSweep({ kv, blobs, cdn }, logger, stage);
   return { http: handle(app), sweep };
 }
 

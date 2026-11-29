@@ -138,8 +138,8 @@ test('my posts lists, downloads and deletes my posts', async ({ page }) => {
   await page.getByRole('button', { name: 'Download all posts (.zip)' }).click();
   await expect.poll(() => downloads.length, { timeout: 20_000 }).toBe(2);
   expect(downloads.map((d) => d.suggestedFilename())).toEqual([
-    expect.stringMatching(/^longtweet-e2e_.*-part-1-of-2\.zip$/),
-    expect.stringMatching(/^longtweet-e2e_.*-part-2-of-2\.zip$/),
+    expect.stringMatching(/^longtweet-e2e_.*-part-1\.zip$/),
+    expect.stringMatching(/^longtweet-e2e_.*-part-2\.zip$/),
   ]);
   // Check what is inside, not just that files arrived.
   const files: Record<string, Uint8Array> = {};

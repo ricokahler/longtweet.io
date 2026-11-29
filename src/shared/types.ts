@@ -140,3 +140,15 @@ export function toPublicUser(user: UserRecord): PublicUser {
     createdAt: user.createdAt,
   };
 }
+
+/** GET /api/me/export: one part of the "download all" archive. */
+export interface ExportPartResponse {
+  /** 1 for the first part. */
+  part: number;
+  /** Cursor for the next part (?after=), or null when this was the last. */
+  next: string | null;
+  /** A short-lived link to this part's zip; null when the part held no posts. */
+  url: string | null;
+  expiresAt: string | null;
+  fileName: string | null;
+}

@@ -17,8 +17,15 @@ export interface AppConfig {
     exportPartMaxPosts: number;
     /** ...and at most about this many bytes of post content. */
     exportPartMaxBytes: number;
-    /** Building and uploading one part must finish within this time. */
+    /**
+     * Reading one part's posts stops after this time; the part then holds
+     * what was read so far. Leaves room to zip and upload within a request.
+     */
     exportPartBudgetMs: number;
+    /** DELETE /api/me removes at most this many posts (then sessions) per request... */
+    deletionSliceItems: number;
+    /** ...and reports back after about this time, to be called again. */
+    deletionBudgetMs: number;
   };
 }
 
@@ -28,7 +35,9 @@ export const DEFAULT_LIMITS: AppConfig['limits'] = {
   authWindowMs: 10 * 60 * 1000,
   exportPartMaxPosts: 200,
   exportPartMaxBytes: 20 * 1024 * 1024,
-  exportPartBudgetMs: 10_000,
+  exportPartBudgetMs: 6_000,
+  deletionSliceItems: 100,
+  deletionBudgetMs: 6_000,
 };
 
 export function normalizeSiteUrl(value: string | undefined | null): string | null {

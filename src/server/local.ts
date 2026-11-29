@@ -10,6 +10,7 @@ import { noopInvalidator } from './cdn';
 import { baseConfigFromEnv, type AppConfig } from './config';
 import { createJsonLogger } from './logger';
 import { MemoryRateLimiter } from './rate-limit';
+import { runDeletionSweep } from './sweeper';
 import { POST_CACHE_CONTROL, RESPONSE_SECURITY_HEADERS, ROBOTS_NOINDEX } from '../shared/constants';
 import { renderNotFoundPage } from '../shared/render/not-found-page';
 import { renderHealthFixture } from '../shared/render/health-fixture';
@@ -65,6 +66,8 @@ const config: AppConfig = {
       : null,
 };
 
+const SWEEP_INTERVAL_MS = Number(process.env.SWEEP_INTERVAL_MS) || 60_000;
+
 type NodeBindings = { incoming: IncomingMessage };
 
 function localRequestInfo(c: RequestLike): RequestInfo {
@@ -73,12 +76,13 @@ function localRequestInfo(c: RequestLike): RequestInfo {
 }
 
 const storage = createFsStorage(dataDir);
+const logger = createJsonLogger({ stage: 'local' });
 const app = createApp({
   ...storage,
   config,
   rateLimiter: new MemoryRateLimiter(),
   cdn: noopInvalidator,
-  logger: createJsonLogger({ stage: 'local' }),
+  logger,
   requestInfo: localRequestInfo,
   // Sign in with X state stays valid across restarts when a secret is set.
   ...(process.env.X_STATE_SECRET
@@ -142,12 +146,16 @@ type ViteServer = Awaited<ReturnType<typeof import('vite').createServer>>;
 
 async function main() {
   // What the deploy's custom resource does on AWS: write the uptime fixture
-  // to posts/healthchk, where /healthchk reads it like any post.
-  await storage.blobs.put(
-    HEALTH_FIXTURE_KEY,
-    renderHealthFixture(config.siteUrl ?? `http://${host}:${port}`, config.siteName),
-    { contentType: 'text/html; charset=utf-8', cacheControl: POST_CACHE_CONTROL },
-  );
+  // to posts/healthchk, where /healthchk reads it like any post. Only when
+  // it changed, so restarts do not pile up versions of the same page.
+  const fixture = renderHealthFixture(config.siteUrl ?? `http://${host}:${port}`, config.siteName);
+  const stored = await storage.blobs.get(HEALTH_FIXTURE_KEY);
+  if (!stored || new TextDecoder().decode(stored) !== fixture) {
+    await storage.blobs.put(HEALTH_FIXTURE_KEY, fixture, {
+      contentType: 'text/html; charset=utf-8',
+      cacheControl: POST_CACHE_CONTROL,
+    });
+  }
 
   let vite: ViteServer | undefined;
   if (dev) {
@@ -244,7 +252,15 @@ async function main() {
     console.log(`Data directory: ${dataDir}`);
   });
 
+  // Like the EventBridge schedule on AWS: finishes account deletions whose
+  // owner did not come back. Errors are already in the sweep's log line.
+  const sweeper = setInterval(() => {
+    runDeletionSweep({ ...storage, cdn: noopInvalidator }, logger, 'local').catch(() => undefined);
+  }, SWEEP_INTERVAL_MS);
+  sweeper.unref();
+
   const shutdown = () => {
+    clearInterval(sweeper);
     server.close();
     void vite?.close();
   };

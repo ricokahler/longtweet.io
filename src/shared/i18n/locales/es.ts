@@ -103,7 +103,7 @@ export const es: Catalog = {
   'posts.deleted': 'Publicación borrada.',
   'posts.download': 'Descargar todas las publicaciones (.zip)',
   'posts.downloading': 'Preparando la descarga…',
-  'posts.downloadingPart': 'Preparando la parte {part} de {parts}…',
+  'posts.downloadingPart': 'Preparando la parte {part}…',
   'posts.accountTitle': 'Tu cuenta',
   'posts.deleteAccount': 'Borrar mi cuenta',
   'posts.deleteAccountConfirm': {
@@ -197,6 +197,5 @@ export const es: Catalog = {
   'errors.internal': 'Algo falló por nuestra parte. Inténtalo de nuevo.',
   'errors.account_deleting': 'Esta cuenta se está borrando.',
   'errors.forbidden': 'Esta petición no está permitida.',
-  'errors.busy': 'Ha tardado demasiado. Inténtalo de nuevo en un momento.',
   'errors.network': 'No pudimos conectar con el servidor. Revisa tu conexión e inténtalo de nuevo.',
 };

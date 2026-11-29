@@ -1,24 +1,42 @@
 import type { BlobStore, KeyValueStore } from './adapters/types';
-import { revokeAllSessions } from './auth/sessions';
+import { revokeSessions } from './auth/sessions';
 import type { CdnInvalidator } from './cdn';
 import { ApiError } from './errors';
-import { deletePost, getPost, listUserPosts, postRecordKey, userPostKey } from './posts/store';
+import {
+  mapLimit,
+  readOwnedPost,
+  retirePost,
+  rollBackPublish,
+  userPostKey,
+  userPostsPrefix,
+  type OwnedPost,
+} from './posts/store';
 import { contentKey, pageKey } from '../shared/constants';
 import type { HandleRecord, PostRecord, UserRecord } from '../shared/types';
 
 // Account lifecycle under concurrency.
 //
 // Every change to a user record is a compare-and-set, so two requests never
-// overwrite each other's change. Account deletion first marks the user
-// "deleting" (durably); after that no publish or sign-in can start. A publish
-// registers itself on the user record before writing anything and checks
-// again when it finishes; if the account started deleting meanwhile, the
-// publish removes its own post. Deletion removes every listed post and every
-// post still registered as in flight, and only finishes once in-flight
-// publishes have ended or are older than PUBLISH_GRACE_MS (longer than the
-// Lambda timeout, so the publisher is certainly gone). Every step is
-// idempotent: if deletion fails halfway, the next call picks up where it
-// stopped.
+// overwrite each other's change. A publish registers itself on the user
+// record before writing anything and checks again when it finishes; if the
+// account started deleting meanwhile, the publish removes its own post.
+//
+// Account deletion is a job that anyone can continue: the owner's request,
+// or the scheduled sweeper once the owner is gone.
+//   - The intent comes first: a deletion record, written before anything
+//     else changes. Every run then marks the user "deleting" (no new publish
+//     or sign-in), so a crash between the two loses nothing.
+//   - Nothing is removed while a publish that started before the mark may
+//     still be writing (younger than PUBLISH_GRACE_MS, which is longer than
+//     the Lambda timeout).
+//   - A page or body is deleted only after reading the post's record and
+//     finding this account as its author (see posts/store.ts). An id with no
+//     such claim, for example one a publish registered and then lost to
+//     another author's post, is never deleted on this account's behalf.
+//   - A post's index entry is its place on the to-do list: it goes last,
+//     after both objects are confirmed gone and the record is retired.
+//   - Each run does a bounded slice and says whether more is left, so a
+//     large account cannot hold up a request or the other jobs.
 
 export const PUBLISH_GRACE_MS = 30_000;
 
@@ -86,17 +104,23 @@ export async function beginPublish(
   if (!user) throw new ApiError(401, 'unauthorized');
 }
 
-function withoutPublish(
+function withoutPublishes(
   publishing: Record<string, string> | undefined,
-  postId: string,
+  postIds: readonly string[],
 ): Record<string, string> {
-  return Object.fromEntries(Object.entries(publishing ?? {}).filter(([id]) => id !== postId));
+  return Object.fromEntries(
+    Object.entries(publishing ?? {}).filter(([id]) => !postIds.includes(id)),
+  );
 }
 
-async function forgetPublish(kv: KeyValueStore, userId: string, postId: string): Promise<void> {
+async function forgetPublishes(
+  kv: KeyValueStore,
+  userId: string,
+  postIds: readonly string[],
+): Promise<void> {
   await updateUser(kv, userId, (u) => {
-    if (!u.publishing?.[postId]) return undefined;
-    return { ...u, publishing: withoutPublish(u.publishing, postId) };
+    if (!postIds.some((id) => u.publishing?.[id])) return undefined;
+    return { ...u, publishing: withoutPublishes(u.publishing, postIds) };
   });
 }
 
@@ -106,7 +130,7 @@ export async function abortPublish(
   userId: string,
   postId: string,
 ): Promise<void> {
-  await forgetPublish(kv, userId, postId);
+  await forgetPublishes(kv, userId, [postId]);
 }
 
 /**
@@ -122,13 +146,14 @@ export async function finishPublish(
   for (let attempt = 0; attempt < CAS_ATTEMPTS; attempt++) {
     const current = await stores.kv.getVersioned<UserRecord>(userKey(userId));
     if (!current || current.value.status === 'deleting') {
-      await deletePost(stores, post);
-      await forgetPublish(stores.kv, userId, post.id);
+      // This call claimed the id, so what is stored under it is its own.
+      await rollBackPublish(stores, post);
+      await forgetPublishes(stores.kv, userId, [post.id]);
       return 'rolled-back';
     }
     const next = {
       ...current.value,
-      publishing: withoutPublish(current.value.publishing, post.id),
+      publishing: withoutPublishes(current.value.publishing, [post.id]),
     };
     if (await stores.kv.setIfVersion(userKey(userId), next, current.version)) return 'published';
   }
@@ -138,128 +163,374 @@ export async function finishPublish(
 export type DeletionResult = { done: true } | { done: false; retryAfterSeconds: number };
 
 /**
- * A deletion in progress. It is written before anything is removed and
- * deleted last, so the work can always be finished from it alone: by the
- * account owner retrying, or by the scheduled sweeper after the sessions are
- * gone.
+ * A deletion in progress. Written before anything is removed and deleted
+ * last, so the work can always be finished from it alone: by the account
+ * owner retrying, or by the scheduled sweeper after the sessions are gone.
+ * It also carries the job's progress.
  */
 export interface DeletionRecord {
   userId: string;
+  /**
+   * createdAt of the user record this is about. Someone who signs in with X
+   * again after deleting gets the same user id with a new createdAt; a
+   * leftover record must never touch that later account.
+   */
+  userCreatedAt: string;
   provider: UserRecord['provider'];
   handle: string;
   startedAt: string;
+  /** When a run last picked the job up. The sweeper takes the least recently touched first. */
+  touchedAt: string;
+  runs: number;
+  /** How many of the latest runs failed in a row. */
+  failedRuns: number;
+  postsRemoved: number;
 }
 
-/** One post that must be gone before the deletion can finish. */
-export interface PostCleanupRecord {
-  postId: string;
+/** How much one run may do before it reports back. */
+export interface DeletionBudget {
+  /** Most posts, and then sessions, to remove. */
+  maxItems: number;
+  /** Asked between small batches; true means stop and say more is left. */
+  expired: () => boolean;
 }
 
 export const deletionKey = (userId: string) => `deletions/${userId}`;
 export const DELETIONS_PREFIX = 'deletions/';
-const cleanupPrefix = (userId: string) => `deletion-posts/${userId}/`;
-const cleanupKey = (userId: string, postId: string) => `${cleanupPrefix(userId)}${postId}`;
+
+/** Posts (or sessions) handled together between two looks at the budget. */
+const BATCH = 10;
+const MORE: DeletionResult = { done: false, retryAfterSeconds: 1 };
 
 /**
- * Deletes an account and everything in it. Safe to call again (and from the
- * sweeper) until it reports done:
- *  1. the user is marked deleting (no new publish or sign-in) and a deletion
- *     record is written;
- *  2. every post the user has, or is still publishing, gets a cleanup record;
- *  3. nothing is removed while a publish that started before step 1 may still
- *     be writing (younger than PUBLISH_GRACE_MS, which is longer than the
- *     Lambda timeout);
- *  4. for each cleanup record: page and body are deleted, the CDN copy is
- *     invalidated, both objects are confirmed gone, then the index entry and
- *     the post record go, and only then the cleanup record;
- *  5. sessions, handle, user and finally the deletion record.
+ * Records that this user asked for their account to be deleted. This is the
+ * first write of a deletion: once it is there, the job gets finished, by
+ * this request or by the sweeper.
  */
-export async function deleteAccount(
+export async function requestDeletion(
+  kv: KeyValueStore,
+  user: Pick<UserRecord, 'id' | 'createdAt' | 'provider' | 'handle'>,
+  now: () => number,
+): Promise<void> {
+  const at = new Date(now()).toISOString();
+  const record: DeletionRecord = {
+    userId: user.id,
+    userCreatedAt: user.createdAt,
+    provider: user.provider,
+    handle: user.handle,
+    startedAt: at,
+    touchedAt: at,
+    runs: 0,
+    failedRuns: 0,
+    postsRemoved: 0,
+  };
+  for (let attempt = 0; attempt < CAS_ATTEMPTS; attempt++) {
+    if (await kv.setIfAbsent(deletionKey(user.id), record)) return;
+    const existing = await kv.get<DeletionRecord>(deletionKey(user.id));
+    if (existing?.userCreatedAt === user.createdAt) return;
+    // A leftover from an earlier account with this id: it makes way.
+    if (existing) await kv.deleteIfValue(deletionKey(user.id), existing);
+  }
+  throw new Error('Too much contention on a deletion record');
+}
+
+/** Marks the job as picked up now. Null when there is no such job. */
+async function touchDeletion(
+  kv: KeyValueStore,
+  userId: string,
+  now: () => number,
+): Promise<DeletionRecord | null> {
+  for (let attempt = 0; attempt < CAS_ATTEMPTS; attempt++) {
+    const existing = await kv.get<DeletionRecord>(deletionKey(userId));
+    if (!existing) return null;
+    const touched: DeletionRecord = {
+      ...existing,
+      touchedAt: new Date(now()).toISOString(),
+      runs: existing.runs + 1,
+    };
+    if (await kv.setIfValue(deletionKey(userId), existing, touched)) return touched;
+  }
+  throw new Error('Too much contention on a deletion record');
+}
+
+/**
+ * Does one bounded run of an account deletion and says whether it is done.
+ * Safe to call again, and from several places at once, until it is:
+ *  1. the user is marked deleting (no new publish or sign-in);
+ *  2. nothing is removed while a publish that started before the mark may
+ *     still be writing;
+ *  3. posts go a batch at a time: ids of publishes that never reported back,
+ *     then the index. For each, the record is read and must name this
+ *     account; then page and body are deleted, the CDN copies invalidated,
+ *     both objects confirmed gone, the record retired and the index entry
+ *     removed;
+ *  4. sessions, handle, user, and finally the deletion record.
+ * A run that fails leaves everything it had not finished in place and counts
+ * the failure on the record.
+ */
+export async function continueDeletion(
   stores: AccountStores,
   userId: string,
   now: () => number,
+  budget: DeletionBudget,
 ): Promise<DeletionResult> {
-  const marked = await updateUser(stores.kv, userId, (u) =>
-    u.status === 'deleting'
+  const job = await touchDeletion(stores.kv, userId, now);
+  if (!job) return { done: true };
+  let removed = 0;
+  const progress = (failedRuns: number): DeletionRecord => ({
+    ...job,
+    failedRuns,
+    postsRemoved: job.postsRemoved + removed,
+  });
+  try {
+    const result = await deletionRun(stores, job, now, budget, (count) => (removed += count));
+    // Only the record this run holds: never a newer request's.
+    if (result.done) await stores.kv.deleteIfValue(deletionKey(userId), job);
+    else await stores.kv.setIfValue(deletionKey(userId), job, progress(0));
+    return result;
+  } catch (error) {
+    await stores.kv
+      .setIfValue(deletionKey(userId), job, progress(job.failedRuns + 1))
+      .catch(() => undefined);
+    throw error;
+  }
+}
+
+async function deletionRun(
+  stores: AccountStores,
+  job: DeletionRecord,
+  now: () => number,
+  budget: DeletionBudget,
+  onRemoved: (count: number) => void,
+): Promise<DeletionResult> {
+  const { kv } = stores;
+  const userId = job.userId;
+  const isThisAccount = (u: UserRecord) => u.createdAt === job.userCreatedAt;
+
+  // 1. Mark the user. A later account with the same id is left alone.
+  const user = await updateUser(kv, userId, (u) =>
+    !isThisAccount(u) || u.status === 'deleting'
       ? undefined
-      : { ...u, status: 'deleting', deletingSince: new Date(now()).toISOString() },
+      : { ...u, status: 'deleting', deletingSince: job.startedAt },
   );
-  if (marked) {
-    await stores.kv.setIfAbsent<DeletionRecord>(deletionKey(userId), {
-      userId,
-      provider: marked.provider,
-      handle: marked.handle,
-      startedAt: marked.deletingSince ?? new Date(now()).toISOString(),
-    });
-  }
-  const record = await stores.kv.get<DeletionRecord>(deletionKey(userId));
-  if (!record) return { done: true };
+  // The user record goes last, so without it only this job's record is left.
+  if (!user || !isThisAccount(user)) return { done: true };
 
-  // 2. Everything that has to go, recorded before anything is removed.
-  const user = await stores.kv.get<UserRecord>(userKey(userId));
-  const postIds = new Set<string>(Object.keys(user?.publishing ?? {}));
-  for (const post of await listUserPosts(stores.kv, userId)) postIds.add(post.id);
-  for (const postId of postIds) {
-    await stores.kv.setIfAbsent<PostCleanupRecord>(cleanupKey(userId, postId), { postId });
-  }
-
-  // 3. Wait for writers that started before the account was marked.
+  // 2. Wait for writers that started before the mark.
   let wait = 0;
-  for (const startedAt of Object.values(user?.publishing ?? {})) {
+  for (const startedAt of Object.values(user.publishing ?? {})) {
     const age = now() - Date.parse(startedAt);
     if (age < PUBLISH_GRACE_MS) wait = Math.max(wait, PUBLISH_GRACE_MS - age);
   }
   if (wait > 0) return { done: false, retryAfterSeconds: Math.max(1, Math.ceil(wait / 1000)) };
 
-  // 4. Remove each post, confirming its objects are gone before forgetting it.
-  for (const key of await stores.kv.list(cleanupPrefix(userId))) {
-    const postId = key.slice(cleanupPrefix(userId).length);
-    await stores.blobs.delete(pageKey(postId));
-    await stores.blobs.delete(contentKey(postId));
-    await stores.cdn.invalidatePost(postId);
-    if ((await stores.blobs.get(pageKey(postId))) || (await stores.blobs.get(contentKey(postId)))) {
-      throw new Error('A post object is still there after deleting it');
-    }
-    await stores.kv.delete(userPostKey(userId, postId));
-    const post = await getPost(stores.kv, postId);
-    if (post?.authorId === userId) await stores.kv.delete(postRecordKey(postId));
-    await stores.kv.delete(key);
+  // 3. Posts. The first batch of a run always happens, so every run moves on.
+  let left = budget.maxItems;
+  let worked = false;
+  const mayContinue = () => left > 0 && !(worked && budget.expired());
+  let stalled = Object.keys(user.publishing ?? {});
+  while (stalled.length > 0) {
+    if (!mayContinue()) return MORE;
+    const ids = stalled.slice(0, Math.min(BATCH, left));
+    stalled = stalled.slice(ids.length);
+    onRemoved(await removePosts(stores, userId, ids));
+    await forgetPublishes(kv, userId, ids);
+    left -= ids.length;
+    worked = true;
+  }
+  const prefix = userPostsPrefix(userId);
+  for (;;) {
+    // Always from the start: entries leave the index as their posts go.
+    const page = await kv.listPage(prefix, { limit: Math.min(BATCH, Math.max(left, 1)) });
+    if (page.keys.length === 0) break;
+    if (!mayContinue()) return MORE;
+    onRemoved(
+      await removePosts(
+        stores,
+        userId,
+        page.keys.map((key) => key.slice(prefix.length)),
+      ),
+    );
+    left -= page.keys.length;
+    worked = true;
   }
 
-  // 5. The account itself, then the deletion record.
-  await revokeAllSessions(stores, userId);
-  const handle = handleKey(record.provider, record.handle);
-  const index = await stores.kv.get<HandleRecord>(handle);
-  if (index?.userId === userId) await stores.kv.delete(handle);
-  await stores.kv.delete(userKey(userId));
-  await stores.kv.delete(deletionKey(userId));
+  // 4. The account itself.
+  for (;;) {
+    if (!mayContinue()) return MORE;
+    const count = Math.min(BATCH, left);
+    if (await revokeSessions(stores, userId, count)) break;
+    left -= count;
+    worked = true;
+  }
+  for (const handle of new Set([job.handle, user.handle])) {
+    const key = handleKey(job.provider, handle);
+    const index = await kv.get<HandleRecord>(key);
+    if (index?.userId === userId) await kv.deleteIfValue(key, index);
+  }
+  const current = await kv.get<UserRecord>(userKey(userId));
+  if (current && isThisAccount(current)) await kv.deleteIfValue(userKey(userId), current);
   return { done: true };
 }
 
+/**
+ * Removes the posts among `ids` that belong to this account, and takes every
+ * id off the account's index. Returns how many posts were removed.
+ */
+async function removePosts(
+  stores: AccountStores,
+  userId: string,
+  ids: readonly string[],
+): Promise<number> {
+  const { kv, blobs, cdn } = stores;
+  // Proof of ownership, read now. Ids are never reused, so what is stored
+  // under an id this account claimed can only be this account's.
+  const claims = await mapLimit(ids, 5, (id) => readOwnedPost(kv, id, userId));
+  const owned = claims.filter((claim): claim is OwnedPost => claim !== null);
+  await mapLimit(owned, 5, async ({ post }) => {
+    await blobs.delete(pageKey(post.id));
+    await blobs.delete(contentKey(post.id));
+  });
+  if (owned.length > 0) await cdn.invalidatePosts(owned.map(({ post }) => post.id));
+  await mapLimit(owned, 5, async (claim) => {
+    const id = claim.post.id;
+    if ((await blobs.get(pageKey(id))) || (await blobs.get(contentKey(id)))) {
+      throw new Error('A post object is still there after deleting it');
+    }
+    await retirePost(kv, claim);
+  });
+  // No claim by this account (never stored, already deleted, or another
+  // author's post): its page and body are not ours to touch. Only this
+  // account's own index entry, if any, goes.
+  const unclaimed = ids.filter((_, index) => claims[index] === null);
+  await mapLimit(unclaimed, 5, (id) => kv.delete(userPostKey(userId, id)));
+  return owned.length;
+}
+
+// The scheduled sweeper ------------------------------------------------------
+
+export interface SweepOptions {
+  /** Jobs looked at per sweep; when there are more, the next sweep looks at the next ones. */
+  scanLimit?: number;
+  /** Most posts (and then sessions) removed per job per sweep. */
+  sliceItems?: number;
+  /** Time one job may take per sweep before it has to report back. */
+  sliceMs?: number;
+  /** Time for the whole sweep, well under the Lambda timeout. */
+  budgetMs?: number;
+  /** A monotonic clock in milliseconds. */
+  clock?: () => number;
+}
+
 export interface SweepResult {
+  /** Jobs that finished in this sweep. */
   finished: number;
+  /** Jobs that ran and have more to do (or are waiting for a publish to end). */
   pending: number;
+  /** Jobs whose run threw. They stay and are tried again. */
   failed: number;
+  /** Jobs this sweep had no time left for. */
+  deferred: number;
+  /** Age of the oldest job still open after this sweep, 0 when none is. */
+  oldestOpenSeconds: number;
+  /** Error class names of the failed runs (no messages: they could hold personal data). */
+  failures: string[];
+}
+
+export const SWEEP_DEFAULTS = {
+  scanLimit: 100,
+  sliceItems: 30,
+  sliceMs: 2_500,
+  budgetMs: 10_000,
+} as const;
+
+const SWEEP_CURSOR_KEY = 'sweeps/deletions';
+
+interface SweepCursor {
+  after: string;
 }
 
 /**
- * Finishes every deletion in progress. Runs on a schedule, so a deletion
- * completes even if its owner never comes back (their sessions may be gone).
+ * Moves every open deletion forward, fairly and within a fixed budget. Runs
+ * on a schedule, so a deletion completes even if its owner never comes back
+ * (their sessions may be gone).
+ *
+ * A sweep looks at a bounded window of jobs (the window moves on when there
+ * are more), takes them least recently touched first, and gives each one
+ * bounded slice. A job that fails or is not finished has been touched, so
+ * next time it queues behind the others: a large or broken account cannot
+ * starve the rest.
  */
 export async function sweepDeletions(
   stores: AccountStores,
   now: () => number,
+  options: SweepOptions = {},
 ): Promise<SweepResult> {
-  const result: SweepResult = { finished: 0, pending: 0, failed: 0 };
-  for (const key of await stores.kv.list(DELETIONS_PREFIX)) {
-    const userId = key.slice(DELETIONS_PREFIX.length);
-    try {
-      const outcome = await deleteAccount(stores, userId, now);
-      if (outcome.done) result.finished += 1;
-      else result.pending += 1;
-    } catch {
-      result.failed += 1;
+  const { kv } = stores;
+  const settings = { ...SWEEP_DEFAULTS, ...options };
+  const clock = options.clock ?? (() => performance.now());
+  const deadline = clock() + settings.budgetMs;
+
+  const cursor = await kv.get<SweepCursor>(SWEEP_CURSOR_KEY);
+  let page = await kv.listPage(DELETIONS_PREFIX, {
+    limit: settings.scanLimit,
+    after: cursor?.after ?? null,
+  });
+  if (page.keys.length === 0 && cursor) {
+    page = await kv.listPage(DELETIONS_PREFIX, { limit: settings.scanLimit });
+  }
+  if (page.next) await kv.set<SweepCursor>(SWEEP_CURSOR_KEY, { after: page.next });
+  else if (cursor) await kv.delete(SWEEP_CURSOR_KEY);
+
+  const records = await mapLimit(page.keys, 8, (key) => kv.get<DeletionRecord>(key));
+  const jobs = records
+    .filter((record): record is DeletionRecord => record !== null)
+    .sort((a, b) =>
+      a.touchedAt === b.touchedAt
+        ? a.userId < b.userId
+          ? -1
+          : 1
+        : a.touchedAt < b.touchedAt
+          ? -1
+          : 1,
+    );
+
+  const result: SweepResult = {
+    finished: 0,
+    pending: 0,
+    failed: 0,
+    deferred: 0,
+    oldestOpenSeconds: 0,
+    failures: [],
+  };
+  let oldestOpen = Number.POSITIVE_INFINITY;
+  for (const job of jobs) {
+    let open = true;
+    if (clock() >= deadline) {
+      result.deferred += 1;
+    } else {
+      const sliceEnd = Math.min(deadline, clock() + settings.sliceMs);
+      try {
+        const outcome = await continueDeletion(stores, job.userId, now, {
+          maxItems: settings.sliceItems,
+          expired: () => clock() >= sliceEnd,
+        });
+        if (outcome.done) {
+          result.finished += 1;
+          open = false;
+        } else {
+          result.pending += 1;
+        }
+      } catch (error) {
+        result.failed += 1;
+        const name = error instanceof Error ? error.name : 'unknown';
+        if (!result.failures.includes(name)) result.failures.push(name);
+      }
     }
+    if (open) oldestOpen = Math.min(oldestOpen, Date.parse(job.startedAt));
+  }
+  if (Number.isFinite(oldestOpen)) {
+    result.oldestOpenSeconds = Math.max(0, Math.round((now() - oldestOpen) / 1000));
   }
   return result;
 }

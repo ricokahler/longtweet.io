@@ -79,20 +79,24 @@ export function Posts() {
     try {
       // One part after another; each link answers with Content-Disposition:
       // attachment, so the browser saves it without leaving the page.
-      let parts = 1;
-      for (let part = 1; part <= parts; part++) {
-        if (parts > 1) setNotice({ kind: 'ok', text: t('posts.downloadingPart', { part, parts }) });
-        const link = await api.exportPart(locale, part);
-        parts = link.parts;
-        const anchor = document.createElement('a');
-        anchor.href = link.url;
-        anchor.download = link.fileName;
-        anchor.rel = 'noopener';
-        document.body.append(anchor);
-        anchor.click();
-        anchor.remove();
-        if (part < parts) await new Promise((resolve) => setTimeout(resolve, 800));
-      }
+      let after: string | null = null;
+      do {
+        const part = await api.exportPart(locale, after);
+        if (part.url !== null) {
+          const anchor = document.createElement('a');
+          anchor.href = part.url;
+          anchor.download = part.fileName ?? '';
+          anchor.rel = 'noopener';
+          document.body.append(anchor);
+          anchor.click();
+          anchor.remove();
+        }
+        after = part.next;
+        if (after !== null) {
+          setNotice({ kind: 'ok', text: t('posts.downloadingPart', { part: part.part + 1 }) });
+          await new Promise((resolve) => setTimeout(resolve, 800));
+        }
+      } while (after !== null);
       setNotice(null);
     } catch (caught) {
       showError(caught);
