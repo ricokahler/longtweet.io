@@ -146,6 +146,30 @@ export function kvContract(
       expect(results.filter(Boolean)).toHaveLength(1);
     });
 
+    it('never resurrects a value that a racing take or delete removed', async () => {
+      const { kv } = await setup();
+      for (let round = 0; round < 25; round++) {
+        const key = `users/race${round}`;
+        await kv.set(key, { n: 0 });
+        const v = await kv.getVersioned<{ n: number }>(key);
+        const [taken, swapped] = await Promise.all([
+          kv.take<{ n: number }>(key),
+          kv.setIfVersion(key, { n: 1 }, v?.version ?? ''),
+        ]);
+        // Either the take won (and the swap failed), or the swap won and the
+        // take removed the new value. Never: both "won" and the key is back.
+        if (swapped) expect(taken).toEqual({ n: 1 });
+        else expect(taken).toEqual({ n: 0 });
+        expect(await kv.get(key)).toBeNull();
+
+        await kv.set(key, { n: 0 });
+        await Promise.all([kv.delete(key), kv.setIfValue(key, { n: 0 }, { n: 2 })]);
+        // A swap that committed first was then deleted; one that came after
+        // the delete failed. Either way the key is gone.
+        expect(await kv.get(key)).toBeNull();
+      }
+    });
+
     it('take returns the value to exactly one of several racing callers', async () => {
       const { kv } = await setup();
       await kv.set('x-login/state', { secret: 's' });
@@ -322,6 +346,24 @@ export function blobContract(name: string, create: () => BlobStore | Promise<Blo
       expect(await blobs.write('posts/plain0000', 'p', {})).toBe(true);
     });
 
+    it('never resurrects an object that a racing conditional delete removed', async () => {
+      const blobs = await create();
+      for (let round = 0; round < 15; round++) {
+        const key = `posts/race${String(round).padStart(5, '0')}`;
+        await blobs.put(key, 'v0');
+        const v0 = await blobs.read(key);
+        const [deleted, written] = await Promise.all([
+          blobs.deleteIfMatch(key, v0?.etag ?? ''),
+          blobs.write(key, 'v1', { ifMatch: v0?.etag ?? '' }),
+        ]);
+        // Exactly one of the two conditional operations can win.
+        expect(Number(deleted) + Number(written)).toBe(1);
+        const after = await blobs.get(key);
+        if (deleted) expect(after).toBeNull();
+        else expect(new TextDecoder().decode(after ?? undefined)).toBe('v1');
+      }
+    });
+
     it('conditional delete: only at the expected ETag', async () => {
       const blobs = await create();
       await blobs.put('posts/abc123xyz', 'v1');
@@ -351,6 +393,157 @@ export function blobContract(name: string, create: () => BlobStore | Promise<Blo
       const blobs = await create();
       await expect(blobs.put('../escape', 'x')).rejects.toThrow();
       await expect(blobs.get('posts/../../etc')).rejects.toThrow();
+      await expect(blobs.writeVersion('../escape', 'x')).rejects.toThrow();
+      await expect(blobs.deleteVersion('posts/../../etc', 'v')).rejects.toThrow();
+    });
+
+    const text = (object: { body: Uint8Array } | null) =>
+      object ? new TextDecoder().decode(object.body) : null;
+
+    it('versions: every write has its own version id, even with the same bytes', async () => {
+      const blobs = await create();
+      const key = 'posts/abc123xyz';
+      const first = await blobs.writeVersion(key, 'same', { metadata: { 'lt-write-id': 'a' } });
+      expect(first?.versionId).toEqual(expect.any(String));
+      const afterFirst = await blobs.read(key);
+      expect(afterFirst?.versionId).toBe(first?.versionId);
+      expect(afterFirst?.metadata).toEqual({ 'lt-write-id': 'a' });
+      const second = await blobs.writeVersion(key, 'same');
+      expect(second?.versionId).not.toBe(first?.versionId);
+      const afterSecond = await blobs.read(key);
+      expect(afterSecond?.versionId).toBe(second?.versionId);
+      expect(afterSecond?.etag).toBe(afterFirst?.etag);
+      // Plain put makes versions too.
+      await blobs.put(key, 'plain');
+      const third = await blobs.read(key);
+      expect(third?.versionId).toEqual(expect.any(String));
+      expect([first?.versionId, second?.versionId]).not.toContain(third?.versionId);
+    });
+
+    it('versions: writeVersion has the same conditions as write', async () => {
+      const blobs = await create();
+      const key = 'posts/abc123xyz';
+      const created = await blobs.writeVersion(key, 'v1', {
+        ifNoneMatch: '*',
+        contentType: 'text/html; charset=utf-8',
+        cacheControl: 'public, max-age=60',
+        metadata: { 'lt-write-id': 'w1' },
+      });
+      expect(created).not.toBeNull();
+      expect(await blobs.writeVersion(key, 'v2', { ifNoneMatch: '*' })).toBeNull();
+      const v1 = await blobs.read(key);
+      expect(v1).toMatchObject({
+        versionId: created?.versionId,
+        contentType: 'text/html; charset=utf-8',
+        cacheControl: 'public, max-age=60',
+        metadata: { 'lt-write-id': 'w1' },
+      });
+      const replaced = await blobs.writeVersion(key, 'v2', { ifMatch: v1?.etag ?? '' });
+      expect(replaced).not.toBeNull();
+      expect(await blobs.writeVersion(key, 'v3', { ifMatch: v1?.etag ?? '' })).toBeNull();
+      expect(
+        await blobs.writeVersion('posts/missing00', 'x', { ifMatch: v1?.etag ?? '' }),
+      ).toBeNull();
+      expect(await blobs.read('posts/missing00')).toBeNull();
+      expect(text(await blobs.read(key))).toBe('v2');
+      // Of several racing conditional writes, exactly one wins.
+      const v2 = await blobs.read(key);
+      const racing = await Promise.all(
+        ['a', 'b', 'c'].map((body) => blobs.writeVersion(key, body, { ifMatch: v2?.etag ?? '' })),
+      );
+      expect(racing.filter(Boolean)).toHaveLength(1);
+    });
+
+    it('versions: deleting the current version brings back the one before it', async () => {
+      const blobs = await create();
+      const key = 'posts/abc123xyz';
+      const v1 = await blobs.writeVersion(key, 'one', {
+        contentType: 'text/plain',
+        metadata: { 'lt-write-id': 'one' },
+      });
+      const before = await blobs.read(key);
+      const v2 = await blobs.writeVersion(key, 'two', { metadata: { 'lt-write-id': 'two' } });
+      await blobs.deleteVersion(key, v2?.versionId ?? '');
+      const after = await blobs.read(key);
+      expect(text(after)).toBe('one');
+      expect(after).toEqual(before);
+      expect(after?.versionId).toBe(v1?.versionId);
+      expect(new TextDecoder().decode((await blobs.get(key)) ?? undefined)).toBe('one');
+      // Deleting the only version left removes the key.
+      await blobs.deleteVersion(key, v1?.versionId ?? '');
+      expect(await blobs.read(key)).toBeNull();
+      expect(await blobs.get(key)).toBeNull();
+      // And the key can be created again.
+      expect(await blobs.writeVersion(key, 'fresh', { ifNoneMatch: '*' })).not.toBeNull();
+    });
+
+    it('versions: deleting an older version leaves the current one alone', async () => {
+      const blobs = await create();
+      const key = 'posts/abc123xyz';
+      const v1 = await blobs.writeVersion(key, 'one');
+      const v2 = await blobs.writeVersion(key, 'two');
+      const v3 = await blobs.writeVersion(key, 'three');
+      const current = await blobs.read(key);
+      await blobs.deleteVersion(key, v2?.versionId ?? '');
+      expect(await blobs.read(key)).toEqual(current);
+      // With v2 gone for good, removing v3 falls back to v1.
+      await blobs.deleteVersion(key, v3?.versionId ?? '');
+      const fallback = await blobs.read(key);
+      expect(text(fallback)).toBe('one');
+      expect(fallback?.versionId).toBe(v1?.versionId);
+    });
+
+    it('versions: a concurrent write with the same bytes survives as its own version', async () => {
+      const blobs = await create();
+      const key = 'posts/abc123xyz';
+      await blobs.put(key, 'original');
+      // The migration writes its page; someone else then writes the very same bytes.
+      const mine = await blobs.writeVersion(key, '<p>same</p>');
+      const theirs = await blobs.writeVersion(key, '<p>same</p>');
+      // Rolling back exactly my version keeps theirs current.
+      await blobs.deleteVersion(key, mine?.versionId ?? '');
+      const after = await blobs.read(key);
+      expect(text(after)).toBe('<p>same</p>');
+      expect(after?.versionId).toBe(theirs?.versionId);
+    });
+
+    it('versions: a missing version or key is not an error', async () => {
+      const blobs = await create();
+      await expect(blobs.deleteVersion('posts/missing00', 'nope')).resolves.toBeUndefined();
+      await blobs.put('posts/abc123xyz', 'kept');
+      const before = await blobs.read('posts/abc123xyz');
+      const gone = await blobs.writeVersion('posts/other0000', 'x');
+      await blobs.deleteVersion('posts/other0000', gone?.versionId ?? '');
+      // Deleting it twice, or naming it under another key, changes nothing.
+      await expect(
+        blobs.deleteVersion('posts/other0000', gone?.versionId ?? ''),
+      ).resolves.toBeUndefined();
+      await blobs.deleteVersion('posts/abc123xyz', gone?.versionId ?? '');
+      expect(await blobs.read('posts/abc123xyz')).toEqual(before);
+    });
+
+    it('versions: after a plain delete the key stays gone, whatever versions are removed', async () => {
+      const blobs = await create();
+      const key = 'posts/abc123xyz';
+      const v1 = await blobs.writeVersion(key, 'one');
+      const v2 = await blobs.writeVersion(key, 'two');
+      await blobs.delete(key);
+      await blobs.deleteVersion(key, v2?.versionId ?? '');
+      expect(await blobs.read(key)).toBeNull();
+      await blobs.deleteVersion(key, v1?.versionId ?? '');
+      expect(await blobs.read(key)).toBeNull();
+      // A new write after the delete, rolled back, leaves the key gone too.
+      const v3 = await blobs.writeVersion(key, 'three', { ifNoneMatch: '*' });
+      expect(v3).not.toBeNull();
+      await blobs.deleteVersion(key, v3?.versionId ?? '');
+      expect(await blobs.read(key)).toBeNull();
+      // The same holds after a conditional delete.
+      const v4 = await blobs.writeVersion(key, 'four');
+      const v5 = await blobs.writeVersion(key, 'five');
+      expect(await blobs.deleteIfMatch(key, (await blobs.read(key))?.etag ?? '')).toBe(true);
+      await blobs.deleteVersion(key, v5?.versionId ?? '');
+      await blobs.deleteVersion(key, v4?.versionId ?? '');
+      expect(await blobs.read(key)).toBeNull();
     });
   });
 }

@@ -5,6 +5,7 @@ import {
   isDirectChild,
   isExpired,
   md5Etag,
+  newBlobVersionId,
   newVersion,
   toBytes,
   type BlobObject,
@@ -149,18 +150,48 @@ export class MemoryKeyValueStore implements KeyValueStore {
   }
 }
 
-export class MemoryBlobStore implements BlobStore {
-  readonly #items = new Map<string, BlobObject>();
+interface MemoryBlobVersion extends BlobObject {
+  versionId: string;
+}
 
-  #store(key: string, body: string | Uint8Array, options: BlobPutOptions = {}): void {
+/**
+ * Each key holds an ordered list of versions, oldest first; the last one is
+ * current. Every write adds a version; delete and deleteIfMatch drop the key
+ * with its history (S3 would keep a delete marker on top: the key is gone
+ * either way, and versions written before it cannot become current again).
+ */
+export class MemoryBlobStore implements BlobStore {
+  readonly #items = new Map<string, MemoryBlobVersion[]>();
+
+  #current(key: string): MemoryBlobVersion | undefined {
+    return this.#items.get(key)?.at(-1);
+  }
+
+  #store(key: string, body: string | Uint8Array, options: BlobPutOptions = {}): string {
     const bytes = toBytes(body).slice();
-    this.#items.set(key, {
+    const version: MemoryBlobVersion = {
       body: bytes,
       etag: md5Etag(bytes),
+      versionId: newBlobVersionId(),
       metadata: { ...options.metadata },
       ...(options.contentType ? { contentType: options.contentType } : {}),
       ...(options.cacheControl ? { cacheControl: options.cacheControl } : {}),
-    });
+    };
+    this.#items.set(key, [...(this.#items.get(key) ?? []), version]);
+    return version.versionId;
+  }
+
+  /** The new version's id, or null when the condition fails. */
+  #conditionalStore(
+    key: string,
+    body: string | Uint8Array,
+    options: BlobWriteOptions,
+  ): string | null {
+    assertValidKey(key);
+    const current = this.#current(key);
+    if (options.ifNoneMatch === '*' && current) return null;
+    if (options.ifMatch !== undefined && current?.etag !== options.ifMatch) return null;
+    return this.#store(key, body, options);
   }
 
   put(key: string, body: string | Uint8Array, options?: BlobPutOptions): Promise<void> {
@@ -173,7 +204,7 @@ export class MemoryBlobStore implements BlobStore {
   get(key: string): Promise<Uint8Array | null> {
     return attempt(() => {
       assertValidKey(key);
-      return this.#items.get(key)?.body.slice() ?? null;
+      return this.#current(key)?.body.slice() ?? null;
     });
   }
 
@@ -187,19 +218,34 @@ export class MemoryBlobStore implements BlobStore {
   read(key: string): Promise<BlobObject | null> {
     return attempt(() => {
       assertValidKey(key);
-      const item = this.#items.get(key);
+      const item = this.#current(key);
       return item ? { ...item, body: item.body.slice(), metadata: { ...item.metadata } } : null;
     });
   }
 
   write(key: string, body: string | Uint8Array, options: BlobWriteOptions): Promise<boolean> {
+    return attempt(() => this.#conditionalStore(key, body, options) !== null);
+  }
+
+  writeVersion(
+    key: string,
+    body: string | Uint8Array,
+    options: BlobWriteOptions = {},
+  ): Promise<{ versionId: string } | null> {
+    return attempt(() => {
+      const versionId = this.#conditionalStore(key, body, options);
+      return versionId === null ? null : { versionId };
+    });
+  }
+
+  deleteVersion(key: string, versionId: string): Promise<void> {
     return attempt(() => {
       assertValidKey(key);
-      const current = this.#items.get(key);
-      if (options.ifNoneMatch === '*' && current) return false;
-      if (options.ifMatch !== undefined && current?.etag !== options.ifMatch) return false;
-      this.#store(key, body, options);
-      return true;
+      const versions = this.#items.get(key);
+      if (!versions) return;
+      const remaining = versions.filter((v) => v.versionId !== versionId);
+      if (remaining.length > 0) this.#items.set(key, remaining);
+      else this.#items.delete(key);
     });
   }
 
@@ -210,7 +256,7 @@ export class MemoryBlobStore implements BlobStore {
   deleteIfMatch(key: string, etag: string): Promise<boolean> {
     return attempt(() => {
       assertValidKey(key);
-      if (this.#items.get(key)?.etag !== etag) return false;
+      if (this.#current(key)?.etag !== etag) return false;
       this.#items.delete(key);
       return true;
     });
@@ -220,9 +266,14 @@ export class MemoryBlobStore implements BlobStore {
     return [...this.#items.keys()].sort();
   }
 
+  /** Version ids of a key, oldest first (for tests). */
+  versionIds(key: string): string[] {
+    return (this.#items.get(key) ?? []).map((v) => v.versionId);
+  }
+
   /** Metadata a test can inspect (content type, cache control). */
   options(key: string): BlobPutOptions | undefined {
-    const item = this.#items.get(key);
+    const item = this.#current(key);
     return item
       ? { contentType: item.contentType, cacheControl: item.cacheControl, metadata: item.metadata }
       : undefined;

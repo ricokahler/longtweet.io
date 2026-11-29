@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 
 // Storage interfaces. Kept deliberately small so each backend is easy to
 // implement and to test against the same contract (tests/storage-contract.ts).
@@ -33,12 +33,37 @@ export interface BlobStore {
   putIfAbsent(key: string, body: string | Uint8Array, options?: BlobPutOptions): Promise<boolean>;
   /** Deletes only if the object still has this ETag (S3: DeleteObject If-Match). */
   deleteIfMatch(key: string, etag: string): Promise<boolean>;
+  /**
+   * Like write, but every successful write is a new version and its id is
+   * returned (S3: PutObject's VersionId on a versioned bucket). Null when the
+   * condition fails. Throws when the store cannot name the version (an S3
+   * bucket without versioning): such a write must be treated as ambiguous.
+   */
+  writeVersion(
+    key: string,
+    body: string | Uint8Array,
+    options?: BlobWriteOptions,
+  ): Promise<{ versionId: string } | null>;
+  /**
+   * Permanently removes exactly this version (S3: DeleteObject with
+   * VersionId). If it was current, the version before it becomes current, or
+   * the key disappears when there is none; any other version is untouched.
+   * A missing version (or key) is not an error. A write with the same bytes
+   * is still its own version, so it survives.
+   */
+  deleteVersion(key: string, versionId: string): Promise<void>;
 }
 
 export interface BlobObject {
   body: Uint8Array;
   /** Quoted, like S3: the MD5 of the body for single-part uploads. */
   etag: string;
+  /**
+   * The id of the current version: every write makes a new one, even with
+   * the same bytes. Always set by the memory and fs stores; on S3 it is
+   * GetObject's VersionId, absent when the bucket is not versioned.
+   */
+  versionId?: string;
   metadata: Record<string, string>;
   contentType?: string;
   cacheControl?: string;
@@ -146,6 +171,13 @@ export function isExpired(expiresAt: number | undefined, now: number): boolean {
 export function newVersion(): string {
   return globalThis.crypto.randomUUID();
 }
+
+/** An opaque blob version id: URL- and file-name-safe. */
+export function newBlobVersionId(): string {
+  return randomBytes(18).toString('base64url');
+}
+
+export const BLOB_VERSION_ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
 
 /**
  * JSON with object keys sorted at every level, so two equal values always

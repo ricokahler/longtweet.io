@@ -144,28 +144,61 @@ export function fakeDynamo(options: { pageSize?: number } = {}): FakeDynamo {
   };
 }
 
-export interface FakeS3 {
-  client: S3Client;
-  objects: Map<
-    string,
-    {
-      body: Uint8Array;
-      contentType?: string;
-      cacheControl?: string;
-      contentDisposition?: string;
-      metadata: Record<string, string>;
-      etag: string;
-    }
-  >;
+interface FakeS3Object {
+  body: Uint8Array;
+  contentType?: string;
+  cacheControl?: string;
+  contentDisposition?: string;
+  metadata: Record<string, string>;
+  etag: string;
 }
 
-export function fakeS3(bucket: string): FakeS3 {
+/** One entry in a key's version history: an object, or (without one) a delete marker. */
+export interface FakeS3Version {
+  versionId: string;
+  object?: FakeS3Object;
+}
+
+export interface FakeS3 {
+  client: S3Client;
+  /** The current object of every key that has one (no delete marker on top). */
+  objects: Map<string, FakeS3Object>;
+  /** Every key's versions, oldest first (versioned buckets only). */
+  versions: Map<string, FakeS3Version[]>;
+  calls: () => { command: string; input: unknown }[];
+}
+
+/**
+ * S3 semantics for the calls our adapter makes. Versioned by default, like
+ * the site bucket: every PutObject adds a version and returns its VersionId,
+ * DeleteObject without VersionId adds a delete marker, and with VersionId
+ * removes exactly that version (the one below becomes current). Unversioned,
+ * puts replace and no VersionId is returned.
+ */
+export function fakeS3(bucket: string, options: { versioned?: boolean } = {}): FakeS3 {
+  const versioned = options.versioned ?? true;
   const client = new S3Client({ region: 'us-east-1' });
   const mock = mockClient(client);
   const objects: FakeS3['objects'] = new Map();
+  const versions: FakeS3['versions'] = new Map();
+  let nextVersion = 1;
   const checkBucket = (name: string | undefined) => {
     if (name !== bucket) throw new Error(`Unexpected bucket ${name}`);
   };
+  /** Keeps `objects` in step with the top of each key's history. */
+  const refresh = (key: string) => {
+    const history = versions.get(key) ?? [];
+    const top = history.at(-1);
+    if (top?.object) objects.set(key, top.object);
+    else objects.delete(key);
+    if (history.length === 0) versions.delete(key);
+  };
+  const newVersionId = () => `v${String(nextVersion++).padStart(6, '0')}.fake`;
+  const noSuchKey = () =>
+    new NoSuchKey({
+      message: 'The specified key does not exist.',
+      $metadata: { httpStatusCode: 404 },
+    });
 
   const preconditionFailed = () =>
     Object.assign(new Error('At least one of the pre-conditions you specified did not hold'), {
@@ -180,63 +213,85 @@ export function fakeS3(bucket: string): FakeS3 {
     if (typeof body === 'string') bytes = new TextEncoder().encode(body);
     else if (body instanceof Uint8Array) bytes = body.slice();
     else throw new Error('Fake S3 only accepts string or Uint8Array bodies');
-    const existing = objects.get(input.Key ?? '');
+    const key = input.Key ?? '';
+    const existing = objects.get(key);
     if (input.IfNoneMatch === '*' && existing) throw preconditionFailed();
     if (input.IfMatch !== undefined) {
-      if (!existing) {
-        throw new NoSuchKey({
-          message: 'The specified key does not exist.',
-          $metadata: { httpStatusCode: 404 },
-        });
-      }
+      if (!existing) throw noSuchKey();
       if (existing.etag !== input.IfMatch) throw preconditionFailed();
     }
     // S3's ETag for a single-part upload: the quoted MD5 of the body.
     const etag = `"${createHash('md5').update(bytes).digest('hex')}"`;
-    objects.set(input.Key ?? '', {
+    const object: FakeS3Object = {
       body: bytes,
       contentType: input.ContentType,
       cacheControl: input.CacheControl,
       contentDisposition: input.ContentDisposition,
       metadata: { ...input.Metadata },
       etag,
-    });
-    return { ETag: etag };
+    };
+    if (!versioned) {
+      objects.set(key, object);
+      return { ETag: etag };
+    }
+    const versionId = newVersionId();
+    versions.set(key, [...(versions.get(key) ?? []), { versionId, object }]);
+    refresh(key);
+    return { ETag: etag, VersionId: versionId };
   });
 
   mock.on(GetObjectCommand).callsFake((input: GetObjectCommand['input']) => {
     checkBucket(input.Bucket);
-    const object = objects.get(input.Key ?? '');
-    if (!object) {
-      throw new NoSuchKey({
-        message: 'The specified key does not exist.',
-        $metadata: { httpStatusCode: 404 },
-      });
-    }
+    const key = input.Key ?? '';
+    const object = objects.get(key);
+    if (!object) throw noSuchKey();
+    const top = versions.get(key)?.at(-1);
     return {
       Body: sdkStreamMixin(Readable.from([Buffer.from(object.body)])),
       ContentType: object.contentType,
       CacheControl: object.cacheControl,
       Metadata: { ...object.metadata },
       ETag: object.etag,
+      ...(versioned && top ? { VersionId: top.versionId } : {}),
     };
   });
 
   mock.on(DeleteObjectCommand).callsFake((input: DeleteObjectCommand['input']) => {
     checkBucket(input.Bucket);
-    const existing = objects.get(input.Key ?? '');
+    const key = input.Key ?? '';
+    if (input.VersionId !== undefined) {
+      if (!versioned) throw new Error('Fake S3: VersionId on an unversioned bucket');
+      // Removes exactly that version; a missing one is not an error.
+      versions.set(
+        key,
+        (versions.get(key) ?? []).filter((v) => v.versionId !== input.VersionId),
+      );
+      refresh(key);
+      return { VersionId: input.VersionId };
+    }
+    const existing = objects.get(key);
     if (input.IfMatch !== undefined) {
-      if (!existing) {
-        throw new NoSuchKey({
-          message: 'The specified key does not exist.',
-          $metadata: { httpStatusCode: 404 },
-        });
-      }
+      if (!existing) throw noSuchKey();
       if (existing.etag !== input.IfMatch) throw preconditionFailed();
     }
-    objects.delete(input.Key ?? '');
-    return {};
+    if (!versioned) {
+      objects.delete(key);
+      return {};
+    }
+    const versionId = newVersionId();
+    versions.set(key, [...(versions.get(key) ?? []), { versionId }]);
+    refresh(key);
+    return { DeleteMarker: true, VersionId: versionId };
   });
 
-  return { client, objects };
+  return {
+    client,
+    objects,
+    versions,
+    calls: () =>
+      mock.calls().map((call) => {
+        const command = call.args[0] as { constructor: { name: string }; input: unknown };
+        return { command: command.constructor.name, input: command.input };
+      }),
+  };
 }

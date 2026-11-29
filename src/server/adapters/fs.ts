@@ -13,6 +13,8 @@ import {
   type BlobPutOptions,
   type BlobStore,
   type BlobWriteOptions,
+  BLOB_VERSION_ID_PATTERN,
+  newBlobVersionId,
   type KeyValueStore,
   type KvSetOptions,
   type Storage,
@@ -20,18 +22,26 @@ import {
 } from './types';
 
 // File layout under the data directory:
-//   kv/<key>.json        {"v": value, "ver": version, "e": expiresAt?}
-//   blobs/<key>.blob     raw bytes
-//   blobs/<key>.meta     {"contentType", "cacheControl", "metadata"} beside it
+//   kv/<key>.json            {"v": value, "ver": version, "e": expiresAt?}
+//   blobs/<key>.blob         the pointer: {"versions": [ids, oldest first]};
+//                            the last id is the current version
+//   blobs/<key>@<id>.v       one immutable version: a JSON line
+//                            {"etag", "contentType", "cacheControl",
+//                            "metadata"}, a newline, then the raw bytes
 // Each key segment is percent-encoded, and capital letters are written as
 // "^" plus the lowercase letter, so case-insensitive file systems (macOS,
-// Windows) never merge two post ids that differ only in case.
+// Windows) never merge two post ids that differ only in case. "@" is always
+// percent-encoded in a segment, so version files never collide with a key.
 //
-// Conditional writes: put-if-absent uses link(), which fails if the target
-// exists; take() uses rename(), which only one caller can win. Compare-and-set
-// and the conditional blob operations hold a per-key lock directory (mkdir
-// is atomic) while they compare and write. ETags are the quoted MD5 of the
-// body, like S3. This adapter is for local development and tests.
+// Every write to a key (set, delete, take and every conditional operation)
+// holds that key's lock directory (mkdir is atomic), so a compare-and-set can
+// never resurrect a value a concurrent delete or take just removed. Reads
+// need no lock: files are replaced by rename. A blob write first commits its
+// version file with one rename, then swaps the pointer with another, so a
+// crash in between leaves the previous version current (and an orphan file
+// that is never read). ETags are the quoted MD5 of the body, like S3. This
+// adapter is for local development and tests, in one process or several on
+// the same disk.
 
 export function encodeSegment(segment: string): string {
   return encodeURIComponent(segment)
@@ -141,29 +151,22 @@ export class FsKeyValueStore implements KeyValueStore {
 
   async set<T>(key: string, value: T, options?: KvSetOptions): Promise<void> {
     const file = this.#file(key);
+    await withLock(file, () => this.#replace(file, value, options));
+  }
+
+  /** Writes the file atomically. Call only while holding the key's lock. */
+  async #replace(file: string, value: unknown, options?: KvSetOptions): Promise<void> {
     const temp = await writeTemp(file, this.#serialize(value, options));
     await fs.rename(temp, file);
   }
 
   async setIfAbsent<T>(key: string, value: T, options?: KvSetOptions): Promise<boolean> {
     const file = this.#file(key);
-    const temp = await writeTemp(file, this.#serialize(value, options));
-    try {
-      try {
-        await fs.link(temp, file);
-        return true;
-      } catch (error) {
-        if (!isErrno(error, 'EEXIST')) throw error;
-      }
-      // Taken, unless the existing value has expired: then replace it under the lock.
-      return await withLock(file, async () => {
-        if (await this.#read(file)) return false;
-        await fs.rename(temp, file);
-        return true;
-      });
-    } finally {
-      await fs.rm(temp, { force: true });
-    }
+    return withLock(file, async () => {
+      if (await this.#read(file)) return false;
+      await this.#replace(file, value, options);
+      return true;
+    });
   }
 
   async getVersioned<T>(key: string): Promise<Versioned<T> | null> {
@@ -181,27 +184,18 @@ export class FsKeyValueStore implements KeyValueStore {
     return withLock(file, async () => {
       const current = await this.#read(file);
       if (!current || (current.ver ?? '') !== version) return false;
-      const temp = await writeTemp(file, this.#serialize(value, options));
-      await fs.rename(temp, file);
+      await this.#replace(file, value, options);
       return true;
     });
   }
 
   async take<T>(key: string): Promise<T | null> {
     const file = this.#file(key);
-    const claimed = `${file}.${randomBytes(6).toString('hex')}.taken`;
-    try {
-      await fs.rename(file, claimed);
-    } catch (error) {
-      if (isErrno(error, 'ENOENT')) return null;
-      throw error;
-    }
-    try {
-      const stored = await this.#read(claimed);
+    return withLock(file, async () => {
+      const stored = await this.#read(file);
+      await fs.rm(file, { force: true });
       return stored ? (stored.v as T) : null;
-    } finally {
-      await fs.rm(claimed, { force: true });
-    }
+    });
   }
 
   async setIfValue<T>(
@@ -214,8 +208,7 @@ export class FsKeyValueStore implements KeyValueStore {
     return withLock(file, async () => {
       const current = await this.#read(file);
       if (!current || canonicalJson(current.v) !== canonicalJson(expected)) return false;
-      const temp = await writeTemp(file, this.#serialize(value, options));
-      await fs.rename(temp, file);
+      await this.#replace(file, value, options);
       return true;
     });
   }
@@ -231,7 +224,8 @@ export class FsKeyValueStore implements KeyValueStore {
   }
 
   async delete(key: string): Promise<void> {
-    await fs.rm(this.#file(key), { force: true });
+    const file = this.#file(key);
+    await withLock(file, () => fs.rm(file, { force: true }));
   }
 
   async list(prefix: string): Promise<string[]> {
@@ -255,11 +249,18 @@ export class FsKeyValueStore implements KeyValueStore {
   }
 }
 
-interface BlobMeta {
+interface BlobVersionHeader {
+  etag: string;
   contentType?: string;
   cacheControl?: string;
   metadata?: Record<string, string>;
 }
+
+interface BlobPointer {
+  versions: string[];
+}
+
+const NEWLINE = 0x0a;
 
 export class FsBlobStore implements BlobStore {
   readonly #root: string;
@@ -268,72 +269,182 @@ export class FsBlobStore implements BlobStore {
     this.#root = root;
   }
 
-  #file(key: string): string {
+  /** The pointer file of a key. */
+  #pointer(key: string): string {
     return keyToPath(this.#root, key, '.blob');
   }
 
-  async #store(
-    file: string,
+  /** The file holding one version of a key. */
+  #versionFile(key: string, versionId: string): string {
+    return keyToPath(this.#root, key, `@${versionId}.v`);
+  }
+
+  async #readPointer(key: string): Promise<string[]> {
+    const raw = await readOrNull(this.#pointer(key));
+    if (!raw) return [];
+    // Anything but a version list is not ours: most likely a blob written
+    // by an older layout of this adapter (raw bytes in the .blob file).
+    let versions: unknown;
+    try {
+      versions = (JSON.parse(raw.toString('utf8')) as Partial<BlobPointer> | null)?.versions;
+    } catch {
+      versions = undefined;
+    }
+    if (
+      !Array.isArray(versions) ||
+      !versions.every((id) => typeof id === 'string' && BLOB_VERSION_ID_PATTERN.test(id))
+    ) {
+      throw new Error(
+        `Unreadable blob pointer for ${key}: is this data directory from an older version? Delete it and start again.`,
+      );
+    }
+    return versions as string[];
+  }
+
+  /** Swaps the pointer in one rename; an empty list removes the key. */
+  async #writePointer(key: string, versions: string[]): Promise<void> {
+    const pointer = this.#pointer(key);
+    if (versions.length === 0) {
+      await fs.rm(pointer, { force: true });
+      return;
+    }
+    const temp = await writeTemp(pointer, JSON.stringify({ versions } satisfies BlobPointer));
+    await fs.rename(temp, pointer);
+  }
+
+  async #readVersion(key: string, versionId: string): Promise<BlobObject | null> {
+    const raw = await readOrNull(this.#versionFile(key, versionId));
+    if (!raw) return null;
+    const split = raw.indexOf(NEWLINE);
+    const header = JSON.parse(raw.subarray(0, split).toString('utf8')) as BlobVersionHeader;
+    return {
+      body: new Uint8Array(raw.subarray(split + 1)),
+      etag: header.etag,
+      versionId,
+      metadata: header.metadata ?? {},
+      ...(header.contentType ? { contentType: header.contentType } : {}),
+      ...(header.cacheControl ? { cacheControl: header.cacheControl } : {}),
+    };
+  }
+
+  /** Writes a new version and makes it current. Call only while holding the key's lock. */
+  async #commit(
+    key: string,
+    versions: string[],
     body: string | Uint8Array,
     options: BlobPutOptions = {},
-  ): Promise<void> {
-    const meta: BlobMeta = {
+  ): Promise<string> {
+    const bytes = toBytes(body);
+    const versionId = newBlobVersionId();
+    const header: BlobVersionHeader = {
+      etag: md5Etag(bytes),
       contentType: options.contentType,
       cacheControl: options.cacheControl,
       metadata: options.metadata ?? {},
     };
-    const metaTemp = await writeTemp(`${file}.meta`, JSON.stringify(meta));
-    await fs.rename(metaTemp, `${file}.meta`);
-    const temp = await writeTemp(file, toBytes(body));
+    const file = this.#versionFile(key, versionId);
+    const temp = await writeTemp(
+      file,
+      Buffer.concat([Buffer.from(`${JSON.stringify(header)}\n`, 'utf8'), bytes]),
+    );
     await fs.rename(temp, file);
+    await this.#writePointer(key, [...versions, versionId]);
+    return versionId;
   }
 
-  async #remove(file: string): Promise<void> {
-    await fs.rm(file, { force: true });
-    await fs.rm(`${file}.meta`, { force: true });
+  /**
+   * Removes the key and every file of it, including what an interrupted
+   * write left behind (an unreferenced version file, a temp file).
+   */
+  async #removeAll(key: string, versions: string[]): Promise<void> {
+    await this.#writePointer(key, []);
+    for (const id of versions) await fs.rm(this.#versionFile(key, id), { force: true });
+    const pointer = this.#pointer(key);
+    const base = path.basename(pointer, '.blob').replace(/[.^$*+?()[\]{}|\\]/g, '\\$&');
+    // Only this key's files can match: "@" never appears in an encoded
+    // segment, and every key's own files end in .blob, .v or .lock.
+    const leftovers = new RegExp(`^${base}(@[A-Za-z0-9_-]+\\.v|\\.blob)(\\.[0-9a-f]{12}\\.tmp)?$`);
+    const dir = path.dirname(pointer);
+    const names = await fs.readdir(dir).catch(() => [] as string[]);
+    for (const name of names) {
+      if (leftovers.test(name) && name !== path.basename(pointer)) {
+        await fs.rm(path.join(dir, name), { force: true });
+      }
+    }
+  }
+
+  async #conditionalCommit(
+    key: string,
+    body: string | Uint8Array,
+    options: BlobWriteOptions,
+  ): Promise<string | null> {
+    return withLock(this.#pointer(key), async () => {
+      const versions = await this.#readPointer(key);
+      const currentId = versions.at(-1);
+      const current = currentId ? await this.#readVersion(key, currentId) : null;
+      if (options.ifNoneMatch === '*' && current) return null;
+      if (options.ifMatch !== undefined && current?.etag !== options.ifMatch) return null;
+      return this.#commit(key, versions, body, options);
+    });
   }
 
   async put(key: string, body: string | Uint8Array, options?: BlobPutOptions): Promise<void> {
-    const file = this.#file(key);
-    await withLock(file, () => this.#store(file, body, options));
+    await withLock(this.#pointer(key), async () => {
+      await this.#commit(key, await this.#readPointer(key), body, options);
+    });
   }
 
   async get(key: string): Promise<Uint8Array | null> {
-    const raw = await readOrNull(this.#file(key));
-    return raw ? new Uint8Array(raw) : null;
+    return (await this.read(key))?.body ?? null;
   }
 
   async delete(key: string): Promise<void> {
-    const file = this.#file(key);
-    await withLock(file, () => this.#remove(file));
+    await withLock(this.#pointer(key), async () => {
+      await this.#removeAll(key, await this.#readPointer(key));
+    });
   }
 
   async read(key: string): Promise<BlobObject | null> {
-    const file = this.#file(key);
-    const raw = await readOrNull(file);
-    if (!raw) return null;
-    const body = new Uint8Array(raw);
-    const metaRaw = await readOrNull(`${file}.meta`);
-    const meta = metaRaw ? (JSON.parse(metaRaw.toString('utf8')) as BlobMeta) : {};
-    return {
-      body,
-      etag: md5Etag(body),
-      metadata: meta.metadata ?? {},
-      ...(meta.contentType ? { contentType: meta.contentType } : {}),
-      ...(meta.cacheControl ? { cacheControl: meta.cacheControl } : {}),
-    };
+    // No lock: if a writer removes the version between our two reads, the
+    // pointer has already moved on, so read it again.
+    for (let attempt = 0; attempt < 5; attempt++) {
+      const currentId = (await this.#readPointer(key)).at(-1);
+      if (!currentId) return null;
+      const object = await this.#readVersion(key, currentId);
+      if (object) return object;
+    }
+    throw new Error(`Could not read a stable version of ${key}`);
   }
 
   async write(key: string, body: string | Uint8Array, options: BlobWriteOptions): Promise<boolean> {
-    const file = this.#file(key);
-    return withLock(file, async () => {
-      const current = await readOrNull(file);
-      if (options.ifNoneMatch === '*' && current) return false;
-      if (options.ifMatch !== undefined) {
-        if (!current || md5Etag(new Uint8Array(current)) !== options.ifMatch) return false;
+    return (await this.#conditionalCommit(key, body, options)) !== null;
+  }
+
+  async writeVersion(
+    key: string,
+    body: string | Uint8Array,
+    options: BlobWriteOptions = {},
+  ): Promise<{ versionId: string } | null> {
+    const versionId = await this.#conditionalCommit(key, body, options);
+    return versionId === null ? null : { versionId };
+  }
+
+  async deleteVersion(key: string, versionId: string): Promise<void> {
+    assertValidKey(key);
+    // An id this store could never have made names no version: nothing to do.
+    if (!BLOB_VERSION_ID_PATTERN.test(versionId)) return;
+    await withLock(this.#pointer(key), async () => {
+      const versions = await this.#readPointer(key);
+      // Re-point first (to the previous version, or to nothing), then drop
+      // the file, so a reader never follows the pointer to a missing file
+      // for long.
+      if (versions.includes(versionId)) {
+        await this.#writePointer(
+          key,
+          versions.filter((id) => id !== versionId),
+        );
       }
-      await this.#store(file, body, options);
-      return true;
+      await fs.rm(this.#versionFile(key, versionId), { force: true });
     });
   }
 
@@ -342,11 +453,12 @@ export class FsBlobStore implements BlobStore {
   }
 
   async deleteIfMatch(key: string, etag: string): Promise<boolean> {
-    const file = this.#file(key);
-    return withLock(file, async () => {
-      const current = await readOrNull(file);
-      if (!current || md5Etag(new Uint8Array(current)) !== etag) return false;
-      await this.#remove(file);
+    return withLock(this.#pointer(key), async () => {
+      const versions = await this.#readPointer(key);
+      const currentId = versions.at(-1);
+      const current = currentId ? await this.#readVersion(key, currentId) : null;
+      if (!current || current.etag !== etag) return false;
+      await this.#removeAll(key, versions);
       return true;
     });
   }

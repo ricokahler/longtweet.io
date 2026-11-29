@@ -2,6 +2,7 @@ import {
   DeleteObjectCommand,
   GetObjectCommand,
   PutObjectCommand,
+  type PutObjectCommandOutput,
   type S3Client,
 } from '@aws-sdk/client-s3';
 import {
@@ -18,7 +19,10 @@ import {
 //   content/{id}.json   post body, private (CloudFront is denied this prefix)
 //   exports/{id}.zip    "download all" archives (see exports.ts)
 // Conditional writes use S3's If-None-Match / If-Match on PutObject and
-// If-Match on DeleteObject; ETags are S3's own.
+// If-Match on DeleteObject; ETags are S3's own. The bucket is versioned:
+// writeVersion returns PutObject's VersionId, and deleteVersion removes
+// exactly one version (DeleteObject with VersionId, which needs
+// s3:DeleteObjectVersion; the API's own role does not have it).
 
 export interface S3BlobStoreOptions {
   client: S3Client;
@@ -42,7 +46,12 @@ function isConditionFailure(error: unknown): boolean {
 
 function isMissing(error: unknown): boolean {
   if (!(error instanceof Error)) return false;
-  return error.name === 'NoSuchKey' || error.name === 'NotFound' || status(error) === 404;
+  return (
+    error.name === 'NoSuchKey' ||
+    error.name === 'NoSuchVersion' ||
+    error.name === 'NotFound' ||
+    status(error) === 404
+  );
 }
 
 export class S3BlobStore implements BlobStore {
@@ -76,15 +85,50 @@ export class S3BlobStore implements BlobStore {
     await this.#client.send(this.#putCommand(key, body, options));
   }
 
-  async write(key: string, body: string | Uint8Array, options: BlobWriteOptions): Promise<boolean> {
+  /** The PutObject result, or null when the condition failed. */
+  async #conditionalPut(
+    key: string,
+    body: string | Uint8Array,
+    options: BlobWriteOptions,
+  ): Promise<PutObjectCommandOutput | null> {
     try {
-      await this.#client.send(this.#putCommand(key, body, options));
-      return true;
+      return await this.#client.send(this.#putCommand(key, body, options));
     } catch (error) {
       // If-Match on a missing object answers 404: also "not your version".
       if (isConditionFailure(error) || (options.ifMatch !== undefined && isMissing(error))) {
-        return false;
+        return null;
       }
+      throw error;
+    }
+  }
+
+  async write(key: string, body: string | Uint8Array, options: BlobWriteOptions): Promise<boolean> {
+    return (await this.#conditionalPut(key, body, options)) !== null;
+  }
+
+  async writeVersion(
+    key: string,
+    body: string | Uint8Array,
+    options: BlobWriteOptions = {},
+  ): Promise<{ versionId: string } | null> {
+    const result = await this.#conditionalPut(key, body, options);
+    if (!result) return null;
+    if (!result.VersionId) {
+      // The object was written, but which version is unknown: the caller
+      // cannot undo exactly this write, so it must not treat it as clean.
+      throw new Error(`S3 returned no VersionId for ${key}: is versioning on for the bucket?`);
+    }
+    return { versionId: result.VersionId };
+  }
+
+  async deleteVersion(key: string, versionId: string): Promise<void> {
+    assertValidKey(key);
+    try {
+      await this.#client.send(
+        new DeleteObjectCommand({ Bucket: this.#bucket, Key: key, VersionId: versionId }),
+      );
+    } catch (error) {
+      if (isMissing(error)) return;
       throw error;
     }
   }
@@ -103,6 +147,7 @@ export class S3BlobStore implements BlobStore {
       return {
         body,
         etag: result.ETag ?? '',
+        ...(result.VersionId ? { versionId: result.VersionId } : {}),
         metadata: { ...result.Metadata },
         ...(result.ContentType ? { contentType: result.ContentType } : {}),
         ...(result.CacheControl ? { cacheControl: result.CacheControl } : {}),
