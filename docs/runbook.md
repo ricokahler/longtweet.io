@@ -324,55 +324,59 @@ Route 53 could not get `"deep":"ok"` from `/api/health?deep=1` through CloudFron
 
 ### deletion-sweep-failures
 
-The deletion sweep failed in 2 of the last 3 fifteen-minute periods. The sweep is a scheduled run of the API function that finishes account deletions people asked for; a failing sweep means those deletions are not completing.
+The deletion sweep failed in 2 of the last 3 fifteen-minute periods. The sweep is a scheduled run of the API function that finishes account deletions people asked for and withdraws publishes that never finished; a failing sweep means one of those is not completing.
 
 1. Find the failing runs (the line has counts and the error class names, never an account):
 
    ```
    filter msg = "sweep"
-   | fields @timestamp, level, finished, pending, failed, deferred, oldestOpenSeconds, failures, errorName
+   | fields @timestamp, level, finished, pending, failed, deferred, oldestOpenSeconds, stalePublishesWithdrawn, stalePublishesFailed, skipped, failures, errorName
    | sort @timestamp desc
    | limit 20
    ```
 
 2. `errorName` with no counts: the sweep could not run at all. Check DynamoDB (dynamodb-throttles, dynamodb-system-errors) and the AWS Health Dashboard.
 3. `failed` above 0 with `failures` naming S3 or CloudFront errors: the sweep cannot delete pages or clear the CDN copy. Check the function role's permissions from the last deploy; roll back if a deploy caused it.
-4. The sweep retries on its own every 15 minutes; the alarm clears when the jobs finish. Nothing has to be re-queued by hand.
+4. `stalePublishesFailed` above 0: the sweep could not withdraw a publish that never finished (a page or body left in the bucket without a live post). The same S3, CloudFront and permission checks as step 3 apply.
+5. The sweep retries on its own every 15 minutes; the alarm clears when runs stop failing. Nothing has to be re-queued by hand.
 
 ### deletion-sweep-stuck
 
-A sweep reported a deletion open for over an hour. A healthy one closes within a sweep or two. One report is enough, and the alarm stays on until a sweep reports that deletion closed (a period with no report keeps it on; no reports at all is deletion-sweep-no-report).
+A sweep reported a deletion open for over an hour. A healthy one closes within a sweep or two. One report is enough to fire it, and a period with no report keeps its state (no reports at all is deletion-sweep-no-report). An OK does not mean the deletion closed; step 5 checks that.
 
 1. Run the query above. A growing `oldestOpenSeconds` with `pending` or `deferred` above 0 but no failures: one deletion is stuck without erroring. The dashboard's "Deletion sweep" widget shows since when.
 2. Look for a very large account (many posts take several sweeps; that is fine as long as `finished` keeps moving) or a job the sweep keeps deferring.
 3. `failed` above 0: follow deletion-sweep-failures.
 4. If a deploy caused it, roll back; the open jobs are kept in the table and the next sweep picks them up.
-5. Before closing the incident, check the table itself. An OK from this alarm only means the latest sweep report saw no job open over an hour. A sweep looks at up to 100 jobs at a time, so that report may have come from a different set of jobs while the original deletion is still open. Count the open deletion jobs (each is one item in the `deletions` partition, removed when the deletion finishes):
+5. Before closing the incident, check the table itself. An OK from this alarm only means the latest sweep report saw no job open over an hour. A sweep looks at up to 100 jobs at a time, so that report may have come from a different set of jobs while the original deletion is still open. Each open deletion job is one item in the `deletions` partition, removed when the deletion finishes. This counts them and lists when each started, oldest first (only the start times are printed, never the account). It runs in a subshell, so `exit` does not close your terminal:
 
    ```sh
-   aws dynamodb query --table-name "$TABLE" --consistent-read \
-     --key-condition-expression "pk = :pk" \
-     --expression-attribute-values '{":pk":{"S":"deletions"}}' \
-     --select COUNT --query Count
+   (
+     set -euo pipefail
+     if ! jobs="$(aws dynamodb query --table-name "$TABLE" --consistent-read \
+       --key-condition-expression "pk = :pk" \
+       --expression-attribute-values '{":pk":{"S":"deletions"}}' \
+       --projection-expression "#v" --expression-attribute-names '{"#v":"v"}' \
+       --output json)"; then
+       echo "The query failed: the incident stays open." >&2
+       exit 1
+     fi
+     if ! count="$(jq -e '.Items | arrays | length' <<<"$jobs")"; then
+       echo "Unexpected query output: the incident stays open." >&2
+       exit 1
+     fi
+     echo "Open deletion jobs: $count"
+     jq -r '.Items[].v.S | fromjson | .startedAt' <<<"$jobs" | sort
+   )
    ```
 
-   `0` means no deletion is open, and the incident is closed. Anything else: list when each open job started, oldest first (only the start times are printed, never the account):
-
-   ```sh
-   aws dynamodb query --table-name "$TABLE" --consistent-read \
-     --key-condition-expression "pk = :pk" \
-     --expression-attribute-values '{":pk":{"S":"deletions"}}' \
-     --projection-expression "#v" --expression-attribute-names '{"#v":"v"}' \
-     --output json | jq -r '.Items[].v.S | fromjson | .startedAt' | sort
-   ```
-
-   The incident is closed when no start time is more than an hour old.
+   `Open deletion jobs: 0` means no deletion is open, and the incident is closed. Otherwise it is closed only when no start time listed is more than an hour old. An error, or no `Open deletion jobs` line, means the check did not run, and the incident stays open.
 
 ### deletion-sweep-no-report
 
 No sweep has reported in four fifteen-minute periods in a row (an hour). Missing data counts as failing. This alarm also fires once right after a stage is first created, and clears when the first sweep reports.
 
-1. Run the query above. No lines in the last hour: the schedule is not invoking the function, or the function fails before it logs.
+1. Run the query above. No lines in the last hour: the schedule is not invoking the function, or the function fails before it logs. Lines with `skipped` set to `migration`: the sweep is standing down for a data migration's lock, which expires on its own 10 minutes after a migration run dies; deletions resume when the migration ends.
 2. EventBridge, Rules: the `LongTweet-<stage>-DeletionSweeper...` rule must be enabled, and its metrics show invocations.
 3. Then follow lambda-errors and lambda-throttles, and check DynamoDB (dynamodb-throttles, dynamodb-system-errors).
 4. If a deploy caused it, roll back; the open jobs are kept in the table and the next sweep picks them up.

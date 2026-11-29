@@ -69,8 +69,10 @@ export const DEFAULT_PUBLISH_FILTER_PATTERN: logs.IFilterPattern = logs.FilterPa
  * The deletion sweep: a scheduled run of the API function every 15 minutes
  * that finishes account deletions people asked for. It writes one line per
  * run, {"msg":"sweep","finished":n,"pending":n,"failed":n,"deferred":n,
- * "oldestOpenSeconds":n,...}, at level "error" when a job failed. When the
- * sweep could not run at all, the line is level "error" with no counts.
+ * "oldestOpenSeconds":n,"stalePublishesWithdrawn":n,"stalePublishesFailed":n,
+ * ...}, at level "error" when a deletion job or a stale publish cleanup
+ * failed. When the sweep could not run at all, the line is level "error"
+ * with no counts.
  * Two log metric filters turn that line into metrics; nothing about an
  * account is recorded.
  */
@@ -907,7 +909,7 @@ export function sweepAlarmSpecs(
       evaluationPeriods: 3,
       datapointsToAlarm: 2,
       reason:
-        'The sweep runs every 15 minutes and logs at level "error" when a deletion job failed or when it could not run at all. One failed run can be a blip the next run fixes; failing in two periods out of three means account deletions are not completing.',
+        'The sweep runs every 15 minutes and logs at level "error" when a deletion job or a stale publish cleanup failed, or when it could not run at all. One failed run can be a blip the next run fixes; failing in two periods out of three means account deletions, or the cleanup of publishes that never finished, are not completing.',
     },
     {
       id: 'deletion-sweep-stuck',
@@ -918,12 +920,13 @@ export function sweepAlarmSpecs(
       // One report is enough: the deletion may close before the next one.
       evaluationPeriods: 1,
       datapointsToAlarm: 1,
-      // A period without a report keeps the current state, so a stuck
-      // deletion stays in alarm until a sweep reports it closed. No reports
-      // at all is deletion-sweep-no-report's job.
+      // A period without a report keeps the current state instead of
+      // clearing it. No reports at all is deletion-sweep-no-report's job.
+      // An OK only means the latest report saw no job open over the hour (a
+      // sweep sees up to 100 jobs), so the runbook checks the table.
       treatMissingData: cloudwatch.TreatMissingData.IGNORE,
       reason:
-        'A healthy deletion closes within a sweep or two, so one still open after an hour is stuck even if no run failed. A single sweep report over the hour fires it, and it stays on until a sweep reports the deletion closed.',
+        'A healthy deletion closes within a sweep or two, so one still open after an hour is stuck even if no run failed. A single sweep report over the hour fires it. An OK only means the latest report saw no job open over an hour, not that this deletion closed: check the table before closing (runbook).',
     },
     {
       id: 'deletion-sweep-no-report',
