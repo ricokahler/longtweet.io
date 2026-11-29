@@ -1,0 +1,144 @@
+# Every push to master is built, tested and deployed to the staging stack,
+# then the live eval runs the real publish and delete journey against it.
+#
+# This workflow never touches production. Production only changes through
+# promote-production.yml, by hand, after a reviewer approves.
+#
+# AWS access is GitHub OIDC (no stored AWS keys): the job assumes the role in
+# AWS_STAGING_ROLE_ARN, which only trusts jobs from this repository running in
+# the "staging" GitHub environment. If that variable or secret is not set, the
+# deploy job is skipped with a notice. See docs/runbook.md, "One-time setup".
+name: Deploy staging
+
+on:
+  push:
+    branches: [master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# One staging deploy at a time, and never cancel one halfway through a
+# CloudFormation update.
+concurrency:
+  group: deploy-staging
+  cancel-in-progress: false
+
+env:
+  STACK: LongTweet-staging
+  STAGE: staging
+  AWS_REGION: us-east-1
+  NODE_VERSION: '24'
+
+jobs:
+  preflight:
+    name: Check staging deploy access
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      configured: ${{ steps.check.outputs.configured }}
+    steps:
+      - name: Look for AWS_STAGING_ROLE_ARN
+        id: check
+        env:
+          ROLE_FROM_VARIABLE: ${{ vars.AWS_STAGING_ROLE_ARN }}
+          ROLE_FROM_SECRET: ${{ secrets.AWS_STAGING_ROLE_ARN }}
+        run: |
+          if [ -n "$ROLE_FROM_VARIABLE" ] || [ -n "$ROLE_FROM_SECRET" ]; then
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+            echo "Staging deploy role is configured."
+          else
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+            message="AWS_STAGING_ROLE_ARN is not set as a repository variable or secret, so nothing was deployed. The deploy job is skipped, not passed. Setup: docs/runbook.md#one-time-setup"
+            echo "::notice title=Staging deploy skipped::${message}"
+            {
+              echo "### Staging deploy skipped"
+              echo ""
+              echo "${message}"
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+  test:
+    name: Build and test
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+      - run: npm ci
+      - run: npm run lint
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run build
+      - name: Synthesize the staging stack (no AWS credentials needed)
+        run: npx cdk synth "$STACK" -c stage="$STAGE" --quiet
+
+  deploy:
+    name: Deploy to staging and run the live eval
+    needs: [preflight, test]
+    # Skipped (not green) when the role is not configured. Only master deploys.
+    if: needs.preflight.outputs.configured == 'true' && github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    environment:
+      name: staging
+      url: ${{ steps.outputs.outputs.site_url }}
+    permissions:
+      contents: read
+      id-token: write # to request the GitHub OIDC token for AWS
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+      - run: npm ci
+      - run: npm run build
+
+      - name: Get short-lived AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@45666896f5d8e0f10ae255413f3a4cdd03bdc8f5 # v6.3.1
+        with:
+          role-to-assume: ${{ vars.AWS_STAGING_ROLE_ARN || secrets.AWS_STAGING_ROLE_ARN }}
+          role-session-name: longtweet-staging-${{ github.run_id }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Deploy ${{ env.STACK }}
+        run: |
+          npx cdk deploy "$STACK" -c stage="$STAGE" \
+            --require-approval never \
+            --outputs-file cdk-outputs.json
+
+      - name: Read the site URL from the stack outputs
+        id: outputs
+        run: |
+          site_url="$(jq -r --arg stack "$STACK" '.[$stack].SiteUrl // empty' cdk-outputs.json)"
+          if [[ ! "$site_url" =~ ^https:// ]]; then
+            echo "::error::No https SiteUrl output in cdk-outputs.json for $STACK"
+            exit 1
+          fi
+          echo "site_url=${site_url%/}" >> "$GITHUB_OUTPUT"
+          echo "Staging is at ${site_url}" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Install the browser for the eval
+        run: npx playwright install --with-deps chromium
+
+      - name: Live eval against staging
+        env:
+          LONGTWEET_EVAL_URL: ${{ steps.outputs.outputs.site_url }}
+        run: npm run eval:staging
+
+      - name: Upload the eval trace
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: eval-staging-${{ github.sha }}
+          path: eval-results/
+          if-no-files-found: warn
+          retention-days: 30
