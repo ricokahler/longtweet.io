@@ -7,6 +7,7 @@ export default defineConfig({
       'tests/**/*.test.ts',
       'infra/**/*.test.ts',
       'scripts/**/*.test.ts',
+      'load/**/*.test.ts',
     ],
     environment: 'node',
     testTimeout: 30_000,

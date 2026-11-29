@@ -1,6 +1,8 @@
 import { App } from 'aws-cdk-lib';
 import { DEPLOY_REGION, PRODUCTION_STAGE, stackName, stageConfig } from '../config';
+import { GitHubOidcStack } from '../lib/github-oidc-stack';
 import { LongTweetStack } from '../lib/longtweet-stack';
+import { monitorStack } from '../lib/monitoring';
 
 // One stack per stage, all from the same code. Pick the stage with
 //   npm run deploy -- --stage staging
@@ -34,4 +36,23 @@ new LongTweetStack(app, stackName(stage), {
   // them (CI) the stack synthesizes account-agnostic.
   env: { account: process.env.CDK_DEFAULT_ACCOUNT, region: DEPLOY_REGION },
   tags: { project: 'longtweet', stage },
+  monitoring: monitorStack,
 });
+
+// GitHub Actions deploy roles (OIDC, no stored AWS keys). Deployed by hand,
+// once per AWS account, and only defined when asked for:
+//   npx cdk deploy LongTweet-GitHubOidc -c githubEnvironments=staging
+// See docs/runbook.md, "One-time setup".
+const githubEnvironments = app.node.tryGetContext('githubEnvironments') as string | undefined;
+if (githubEnvironments) {
+  new GitHubOidcStack(app, 'LongTweet-GitHubOidc', {
+    env: { account: process.env.CDK_DEFAULT_ACCOUNT, region: DEPLOY_REGION },
+    environments: githubEnvironments
+      .split(',')
+      .map((name) => name.trim())
+      .filter(Boolean),
+    existingProviderArn: app.node.tryGetContext('githubOidcProviderArn') as string | undefined,
+    sharedAccount: String(app.node.tryGetContext('githubOidcSharedAccount') ?? '') === 'true',
+    tags: { project: 'longtweet' },
+  });
+}

@@ -28,6 +28,11 @@ export interface StageConfig {
   /** Monthly AWS budget in USD (used by the monitoring construct). */
   readonly monthlyBudgetUsd?: number;
   /**
+   * CloudFront additional metrics (cache hit rate, origin latency, error rate
+   * per status code). Billed as CloudWatch custom metrics, so off by default.
+   */
+  readonly cloudFrontAdditionalMetrics?: boolean;
+  /**
    * What happens to the bucket and table when the stack is deleted. Retain
    * by default; a throwaway stage can opt into destroy with
    * `-c destroyOnRemoval=true` (refused for production).
