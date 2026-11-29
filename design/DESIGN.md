@@ -351,7 +351,35 @@ footer   share links, one sentence, About and Privacy
 
 #### The post page budget
 
-One request. Under 10 kB of HTML with the CSS inlined. No web fonts, no images of ours, no script that readers need.
+One request, with the CSS inlined. No web fonts, no images of ours, no script that readers need.
+
+**The contract.** The tests in `src/shared/render/render.test.ts` render whole pages and hold them to these two rules.
+
+1. **Fixed overhead is at most 4,096 bytes.** Fixed overhead is what Long Tweet adds to a post: the bytes of the whole page, minus the bytes of the article's HTML, minus the bytes of the title for each place the whole title has to appear. The whole title appears twice, in the `<title>` and in the `h1`. Everything else is overhead: the stylesheet, the markup, the metadata, the description (capped at 160 bytes) and the preview title (`og:title`, capped at 70 characters and 120 bytes). The limit holds for a plain post in every supported language and at every title length. A post whose formatting needs the conditional styles (see below) may reach 5,120 bytes.
+2. **An English post of 2,000 characters with a title of up to 100 characters is at most 10,240 bytes in all.**
+
+There is no cap on the whole page for every language and every title, because it could not hold. A title of 500 Japanese characters is 1,500 bytes on its own, and the page needs it in both the `<title>` and the `h1`. The budget is about what Long Tweet adds, not about what the author wrote.
+
+Measured on 2,000-character posts of plain paragraphs, in bytes, by the length of the title in characters:
+
+| Fixed overhead | No title | 65 | 91 | 200 | 500 |
+| --- | --- | --- | --- | --- | --- |
+| English | 3,637 | 3,671 | 3,672 | 3,672 | 3,672 |
+| Español | 3,684 | 3,706 | 3,710 | 3,710 | 3,710 |
+| Français | 3,680 | 3,700 | 3,701 | 3,701 | 3,701 |
+| Português | 3,695 | 3,717 | 3,723 | 3,723 | 3,723 |
+| Japanese | 3,672 | 3,761 | 3,761 | 3,761 | 3,761 |
+| Arabic | 3,699 | 3,783 | 3,783 | 3,783 | 3,783 |
+
+| Whole page | No title | 65 | 91 | 200 | 500 |
+| --- | --- | --- | --- | --- | --- |
+| English | 6,269 | 6,433 | 6,486 | 6,704 | 7,304 |
+| Japanese (three bytes a character) | 9,730 | 10,209 | 10,365 | 11,019 | 12,819 |
+| Arabic (two bytes a character) | 7,572 | 7,898 | 7,990 | 8,390 | 9,482 |
+
+An English post with a 100-character title is 6,504 bytes. A 2,000-character English post that uses every kind of formatting has 4,625 bytes of fixed overhead and is 8,742 bytes in all. With a Japanese or Arabic title of any length, its fixed overhead stays under 4,800 bytes.
+
+The static mockups in this folder are smaller, because they carry no security, robots or preview tags. `node design/tools/build.mjs` measures them:
 
 | | Raw | Gzipped |
 | --- | --- | --- |
@@ -360,17 +388,17 @@ One request. Under 10 kB of HTML with the CSS inlined. No web fonts, no images o
 | `post.html`: Rico's whole post, about 5,000 characters | 9,816 bytes | 4,217 bytes |
 | `post-elements.html`: every kind of formatting | 6,610 bytes | 2,962 bytes |
 
-A post of 2,000 characters makes a page of roughly 6.5 kB raw and 3 kB over the wire. `node design/tools/build.mjs` prints these numbers every time.
-
 How the page stays this small:
 
-- **The template budget is 4,096 bytes raw.** Treat it as a hard limit. It is nearly full today, so anything added to `post.css` or the post markup has to replace something.
-- The stylesheet carries only the eight colors and two font stacks it uses, with the same token names as `tokens.css`.
+- **Fixed overhead is a hard limit.** Anything added to the stylesheet or the post markup has to fit under it or replace something.
+- **A page carries only the styles its post uses.** The rules for headings, lists, quotes, code, images, tables and section breaks are added only when the post has them. All of them together are about 1 kB. A post of plain paragraphs carries none.
+- The stylesheet carries only the colors and the two short font stacks it uses. The colors have the same token names as `tokens.css`.
 - Selectors are bare element names. The page structure is fixed, so nothing needs a class except the nameplate (`.w`), the small button (`.b`), the byline (`.by`) and the share row (`.s`).
-- Optional tags (`head`, `body`, the closing `html`) are left out. That is valid HTML.
-- The favicon is one cached file, `/favicon.svg`. It is the only image.
-- **Author controls are not in the page.** The post ends with a 72-byte script that checks for a local session and only then loads `/author.js`, which brings the controls and their styles. Readers never download any of it and never make a second request.
-- A very long post is bigger than 10 kB simply because of its words. That is fine. The budget is about what Long Tweet adds, not about what the author wrote.
+- Optional tags (`head`, `body`, the closing `html`) are left out, and attribute values that are fixed words of the template are written without quotes. That is valid HTML.
+- The favicon is inlined as a `data:` URI, so a reader's first visit is one request. It is the only image.
+- Link previews get one title, one description and the card type. X reads the `og:` tags, so nothing is repeated in `twitter:` tags. The preview title and the description are capped in bytes as well as characters, so a preview costs the same in any script.
+- **Author controls are not in the page.** The post ends with a script of about 180 bytes that looks for the author's own session, checks that it has not expired, and only then loads `/author.js`, which brings the controls and their styles. Readers, and authors whose session has run out, never download any of it and never make a second request.
+- A very long post is bigger than 10 kB simply because of its words. That is fine.
 
 ### Author controls
 
