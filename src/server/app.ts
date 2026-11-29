@@ -6,6 +6,7 @@ import {
   abortPublish,
   beginPublish,
   continueDeletion,
+  deletionInProgress,
   finishPublish,
   handleKey,
   recordSignIn,
@@ -45,7 +46,14 @@ import {
 } from './ids';
 import { silentLogger, type Logger } from './logger';
 import { buildExportZip, collectExportPart } from './posts/export';
-import { deletePost, getPost, listUserPosts, publishPost, toSummary } from './posts/store';
+import {
+  deletePost,
+  getPost,
+  listUserPosts,
+  publishPost,
+  PublishWithdrawnError,
+  toSummary,
+} from './posts/store';
 import type { RateLimiter } from './rate-limit';
 import { isLocale, DEFAULT_LOCALE, matchLocale, parseAcceptLanguage } from '../shared/i18n';
 import { renderMarkdown } from '../shared/render/markdown';
@@ -380,7 +388,14 @@ export function createApp(deps: AppDeps): Hono<AppEnv> {
     const claimed = await kv.setIfAbsent<HandleRecord>(handleKey('local', handle), {
       userId: user.id,
     });
-    if (!claimed) throw new ApiError(409, 'handle_taken');
+    if (!claimed) {
+      // Still held by an account that is being deleted: free again shortly.
+      const holder = await kv.get<HandleRecord>(handleKey('local', handle));
+      if (holder && (await deletionInProgress(kv, holder.userId))) {
+        throw new ApiError(409, 'account_deleting');
+      }
+      throw new ApiError(409, 'handle_taken');
+    }
     try {
       await kv.set<UserRecord>(userKey(user.id), user);
     } catch (error) {
@@ -433,6 +448,10 @@ export function createApp(deps: AppDeps): Hono<AppEnv> {
 
   async function upsertXUser(identity: XIdentity): Promise<UserRecord> {
     const id = `x-${identity.userId}`;
+    // The same X account always gets the same user id. While a deletion of
+    // that id is still under way, no account may be created or used under
+    // it: answer "try again shortly" until the deletion job is gone.
+    if (await deletionInProgress(kv, id)) throw new ApiError(409, 'account_deleting');
     const fresh: UserRecord = {
       id,
       provider: 'x',
@@ -610,6 +629,7 @@ export function createApp(deps: AppDeps): Hono<AppEnv> {
         uiLocale,
         createdAt: nowIso(),
         excerpt,
+        authorCreatedAt: user.createdAt,
       };
       // Registered on the user first (fails if the account is being deleted).
       await beginPublish(kv, user.id, post.id, post.createdAt);
@@ -620,9 +640,17 @@ export function createApp(deps: AppDeps): Hono<AppEnv> {
           { siteUrl, siteName: config.siteName },
           post,
           { markdown },
+          { now },
         ));
       } catch (error) {
         await abortPublish(kv, user.id, post.id);
+        if (error instanceof PublishWithdrawnError) {
+          // Withdrawn by account deletion while it was being written.
+          const current = await kv.get<UserRecord>(userKey(user.id));
+          if (!current || current.status === 'deleting') {
+            throw new ApiError(409, 'account_deleting');
+          }
+        }
         throw error;
       }
       if (!created) {

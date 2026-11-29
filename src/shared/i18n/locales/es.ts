@@ -195,7 +195,7 @@ export const es: Catalog = {
   'errors.x_failed': 'No pudimos terminar el inicio de sesión con X. Inténtalo de nuevo.',
   'errors.payload_too_large': 'La publicación es demasiado grande para enviarla.',
   'errors.internal': 'Algo falló por nuestra parte. Inténtalo de nuevo.',
-  'errors.account_deleting': 'Esta cuenta se está borrando.',
+  'errors.account_deleting': 'Esta cuenta se está borrando. Inténtalo de nuevo en un momento.',
   'errors.forbidden': 'Esta petición no está permitida.',
   'errors.network': 'No pudimos conectar con el servidor. Revisa tu conexión e inténtalo de nuevo.',
 };

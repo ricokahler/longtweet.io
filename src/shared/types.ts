@@ -74,6 +74,18 @@ export interface PostRecord {
   source?: PostSource;
   /** Size of the stored body (content/{id}.json) in bytes; plans export parts. */
   contentBytes?: number;
+  /**
+   * "publishing" from the claim until the body and page are written, then
+   * "live". A publishing post is not listed, exported or deletable by its
+   * author. Absent on records written before states existed: those are live.
+   */
+  state?: 'publishing' | 'live';
+  /**
+   * createdAt of the author's user record when the post was written. Ties
+   * the post to that account, so a later account with the same user id
+   * (signing in with X again after deleting) is never mistaken for it.
+   */
+  authorCreatedAt?: string;
 }
 
 export interface PostContent {

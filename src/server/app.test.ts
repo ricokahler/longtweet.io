@@ -1598,6 +1598,295 @@ describe('account deletion under concurrency and failure', () => {
   });
 });
 
+describe('account deletion: one worker at a time, and no new account until it is done', () => {
+  function xAccount() {
+    const fetchMock = vi.fn<FetchLike>((url) => {
+      if (url === REQUEST_TOKEN_URL) {
+        return Promise.resolve(
+          new Response('oauth_token=req&oauth_token_secret=s&oauth_callback_confirmed=true'),
+        );
+      }
+      if (url === ACCESS_TOKEN_URL) {
+        return Promise.resolve(
+          new Response('oauth_token=u&oauth_token_secret=us&user_id=42&screen_name=someone'),
+        );
+      }
+      return Promise.resolve(Response.json({ id_str: '42', screen_name: 'someone' }));
+    });
+    const context = setup({ x: { consumerKey: 'ck', consumerSecret: 'cs' } }, { fetch: fetchMock });
+    const signInWithX = async () => {
+      const { state } = (await (
+        await context.call('POST', '/api/auth/x/start', { body: {} })
+      ).json()) as { state: string };
+      return context.call('POST', '/api/auth/x/callback', {
+        body: { state, oauthToken: 'req', oauthVerifier: 'v' },
+      });
+    };
+    const signedInWithX = async () => {
+      const response = await signInWithX();
+      expect(response.status).toBe(200);
+      return (await response.json()) as SessionResponse;
+    };
+    return { ...context, signInWithX, signedInWithX };
+  }
+
+  /** Pauses the first listing of a user's post index until released. */
+  function pauseFirstIndexListing(kv: KeyValueStore, userId: string) {
+    let reached: () => void = () => undefined;
+    let release: () => void = () => undefined;
+    const atPause = new Promise<void>((resolve) => (reached = resolve));
+    const resume = new Promise<void>((resolve) => (release = resolve));
+    let armed = true;
+    const listPage = kv.listPage.bind(kv);
+    vi.spyOn(kv, 'listPage').mockImplementation(async (prefix, options) => {
+      if (armed && prefix === `user-posts/${userId}/`) {
+        armed = false;
+        reached();
+        await resume;
+      }
+      return listPage(prefix, options);
+    });
+    return { atPause, release: () => release() };
+  }
+
+  it('a worker that wakes up after its lease expired stops, even if the same X user signed up again', async () => {
+    const { call, publish, storage, clock, cdn, invalidated, signedInWithX } = xAccount();
+    const first = await signedInWithX();
+    for (let i = 0; i < 2; i++) expect((await publish(first.token)).status).toBe(201);
+
+    // Worker B (the owner's request) takes the job, marks the account,
+    // passes every check, and pauses just before reading the post index.
+    const pause = pauseFirstIndexListing(storage.kv, 'x-42');
+    const workerB = call('DELETE', '/api/me', { token: first.token });
+    await pause.atPause;
+    const held = await storage.kv.get<DeletionRecord>('deletions/x-42');
+    expect(typeof held?.lease?.owner).toBe('string');
+
+    // B sleeps past its lease. Worker A (the sweeper) takes over and finishes.
+    clock.advance(61_000);
+    expect(await sweepDeletions({ ...storage, cdn }, clock.now)).toMatchObject({ finished: 1 });
+    expect(await storage.kv.get('users/x-42')).toBeNull();
+    expect(await storage.kv.list('deletions/')).toEqual([]);
+
+    // The same person signs in with X again: a new account under the same id.
+    clock.advance(1000);
+    const second = await signedInWithX();
+    expect(second.user.id).toBe('x-42');
+    const { id } = (await (await publish(second.token, { title: 'New life' })).json()) as {
+      id: string;
+    };
+    const page = await storage.blobs.get(`posts/${id}`);
+    invalidated.length = 0;
+
+    // B wakes up. Its next step finds the lease gone and it stops.
+    pause.release();
+    expect((await workerB).status).toBe(204);
+
+    expect(await storage.blobs.get(`posts/${id}`)).toEqual(page);
+    expect(await storage.blobs.get(`content/${id}.json`)).not.toBeNull();
+    expect(await storage.kv.get<PostRecord>(`posts/${id}`)).toMatchObject({
+      authorId: 'x-42',
+      title: 'New life',
+      state: 'live',
+    });
+    expect(await storage.kv.list('user-posts/x-42/')).toEqual([`user-posts/x-42/${id}`]);
+    expect(invalidated).toEqual([]);
+    // The new account, its session and its handle are untouched.
+    expect(await storage.kv.get<UserRecord>('users/x-42')).toMatchObject({
+      createdAt: second.user.createdAt,
+    });
+    expect(await storage.kv.get<UserRecord>('users/x-42')).not.toHaveProperty('status');
+    expect((await call('GET', '/api/me', { token: second.token })).status).toBe(200);
+    expect(await storage.kv.get('handles/x:someone')).toEqual({ userId: 'x-42' });
+    expect(await storage.kv.list('deletions/')).toEqual([]);
+  });
+
+  it('a second worker finds the job taken and leaves it alone until the lease ends', async () => {
+    const { call, signUp, publish, storage, clock, cdn } = setup();
+    const { token, user } = await signUp('rico');
+    for (let i = 0; i < 3; i++) expect((await publish(token)).status).toBe(201);
+    const pause = pauseFirstIndexListing(storage.kv, user.id);
+    const workerB = call('DELETE', '/api/me', { token });
+    await pause.atPause;
+
+    // While B holds the job, nobody else does anything to it.
+    const touched = vi.spyOn(storage.blobs, 'delete');
+    expect(await sweepDeletions({ ...storage, cdn }, clock.now)).toMatchObject({
+      finished: 0,
+      pending: 1,
+      failed: 0,
+    });
+    const again = await call('DELETE', '/api/me', { token });
+    expect(again.status).toBe(202);
+    expect(Number(again.headers.get('Retry-After'))).toBeGreaterThan(0);
+    expect(touched).not.toHaveBeenCalled();
+    expect(await livePosts(storage.kv)).toHaveLength(3);
+
+    pause.release();
+    expect((await workerB).status).toBe(204);
+    expect(await livePosts(storage.kv)).toEqual([]);
+    expect(await storage.kv.list('deletions/')).toEqual([]);
+  });
+
+  it('refuses to sign in with X while a deletion of that X account is still under way', async () => {
+    const { call, storage, signInWithX, signedInWithX } = xAccount();
+    const first = await signedInWithX();
+    expect((await call('DELETE', '/api/me', { token: first.token })).status).toBe(204);
+    // As in the moment between the user record going and the job record going.
+    await requestDeletion(storage.kv, first.user, () => Date.parse(first.user.createdAt));
+    expect(await storage.kv.get('users/x-42')).toBeNull();
+
+    const refused = await signInWithX();
+    expect(refused.status).toBe(409);
+    expect(await refused.json()).toEqual({ error: 'account_deleting' });
+    expect(await storage.kv.get('users/x-42')).toBeNull();
+
+    await storage.kv.delete('deletions/x-42');
+    expect((await signInWithX()).status).toBe(200);
+  });
+
+  it('keeps a local handle for an account being deleted: "try again shortly", not "taken"', async () => {
+    const pageWrite: { release: () => void } = { release: () => undefined };
+    const open = new Promise<void>((resolve) => (pageWrite.release = resolve));
+    let reached: () => void = () => undefined;
+    const atPage = new Promise<void>((resolve) => (reached = resolve));
+    const { call, signUp, publish, clock } = setup(
+      {},
+      {},
+      {
+        beforePut: async (key) => {
+          if (key.startsWith('posts/')) {
+            reached();
+            await open;
+          }
+        },
+      },
+    );
+    const { token } = await signUp('rico');
+    const inFlight = publish(token);
+    await atPage;
+    expect((await call('DELETE', '/api/me', { token })).status).toBe(202);
+
+    const again = await call('POST', '/api/auth/local/sign-up', {
+      body: { handle: 'rico', password: 'another password' },
+    });
+    expect(again.status).toBe(409);
+    expect(await again.json()).toEqual({ error: 'account_deleting' });
+    // Someone else's live account still gives "taken".
+    await signUp('someone');
+    const taken = await call('POST', '/api/auth/local/sign-up', {
+      body: { handle: 'someone', password: 'another password' },
+    });
+    expect(await taken.json()).toEqual({ error: 'handle_taken' });
+
+    pageWrite.release();
+    expect((await inFlight).status).toBe(409);
+    clock.advance(31_000);
+    expect((await call('DELETE', '/api/me', { token })).status).toBe(204);
+    await signUp('rico');
+  });
+});
+
+describe('publishing state', () => {
+  it('a post being published is not listed, exported or deletable from another session', async () => {
+    const pageWrite: { release: () => void } = { release: () => undefined };
+    const open = new Promise<void>((resolve) => (pageWrite.release = resolve));
+    let reached: () => void = () => undefined;
+    const atPage = new Promise<void>((resolve) => (reached = resolve));
+    const { call, signUp, publish, storage } = setup(
+      {},
+      {},
+      {
+        beforePut: async (key) => {
+          if (key.startsWith('posts/')) {
+            reached();
+            await open;
+          }
+        },
+      },
+    );
+    const me = await signUp('rico');
+    const otherTab = (await (
+      await call('POST', '/api/auth/local/sign-in', {
+        body: { handle: 'rico', password: 'a good password' },
+      })
+    ).json()) as SessionResponse;
+
+    const inFlight = publish(me.token, { title: 'Half written' });
+    await atPage;
+    const [entry] = await storage.kv.list(`user-posts/${me.user.id}/`);
+    const id = entry?.split('/').at(-1) ?? '';
+    expect(await storage.kv.get<PostRecord>(`posts/${id}`)).toMatchObject({ state: 'publishing' });
+
+    // The second tab sees nothing yet and cannot delete it.
+    const listed = (await (await call('GET', '/api/posts', { token: otherTab.token })).json()) as {
+      posts: PostSummary[];
+    };
+    expect(listed.posts).toEqual([]);
+    expect((await call('DELETE', `/api/posts/${id}`, { token: otherTab.token })).status).toBe(404);
+    const exported = await downloadExport(call, otherTab.token);
+    expect(Object.keys(exported)).toEqual(['README.md']);
+    expect(await storage.kv.get<PostRecord>(`posts/${id}`)).toMatchObject({ state: 'publishing' });
+
+    // The publish finishes: live, listed, and now deletable.
+    pageWrite.release();
+    expect((await inFlight).status).toBe(201);
+    expect(await storage.kv.get<PostRecord>(`posts/${id}`)).toMatchObject({ state: 'live' });
+    expect(await storage.kv.list('publishing/')).toEqual([]);
+    const after = (await (await call('GET', '/api/posts', { token: otherTab.token })).json()) as {
+      posts: PostSummary[];
+    };
+    expect(after.posts.map((post) => post.id)).toEqual([id]);
+    expect(await storage.blobs.get(`posts/${id}`)).not.toBeNull();
+    expect((await call('DELETE', `/api/posts/${id}`, { token: otherTab.token })).status).toBe(204);
+    // (The export above left its own zip under exports/.)
+    expect(storage.blobs.keys().filter((key) => !key.startsWith('exports/'))).toEqual([]);
+    expect(await storage.kv.get(`posts/${id}`)).toEqual({ deleted: true });
+  });
+
+  it('a publisher whose post was withdrawn meanwhile removes what it wrote', async () => {
+    const pageWrite: { release: () => void } = { release: () => undefined };
+    const open = new Promise<void>((resolve) => (pageWrite.release = resolve));
+    let reached: () => void = () => undefined;
+    const atPage = new Promise<void>((resolve) => (reached = resolve));
+    const { call, signUp, publish, storage, clock } = setup(
+      {},
+      {},
+      {
+        beforePut: async (key) => {
+          if (key.startsWith('posts/')) {
+            reached();
+            await open;
+          }
+        },
+      },
+    );
+    const { token, user } = await signUp('rico');
+    const inFlight = publish(token);
+    await atPage;
+    const [entry] = await storage.kv.list(`user-posts/${user.id}/`);
+    const id = entry?.split('/').at(-1) ?? '';
+
+    // Account deletion outlasts the grace period and withdraws the post
+    // while its page is still being written.
+    expect((await call('DELETE', '/api/me', { token })).status).toBe(202);
+    clock.advance(31_000);
+    expect((await call('DELETE', '/api/me', { token })).status).toBe(204);
+    expect(await storage.kv.get(`posts/${id}`)).toEqual({ deleted: true });
+
+    // The publisher then writes its page, finds the post withdrawn, and
+    // takes the page and body down again.
+    const put = vi.spyOn(storage.blobs, 'put');
+    pageWrite.release();
+    const response = await inFlight;
+    expect(response.status).toBe(409);
+    expect(put.mock.calls.map(([key]) => key)).toEqual([`posts/${id}`]);
+    expect(storage.blobs.keys()).toEqual([]);
+    expect(await storage.kv.get(`posts/${id}`)).toEqual({ deleted: true });
+    expect(await storage.kv.list('publishing/')).toEqual([]);
+  });
+});
+
 describe('export archives', () => {
   it('serves a large archive through a link, with every post intact', async () => {
     const { signUp, publish, call } = setup();

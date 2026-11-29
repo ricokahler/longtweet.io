@@ -198,7 +198,7 @@ export const ptBR: Catalog = {
   'errors.x_failed': 'Não conseguimos concluir a entrada com o X. Tente de novo.',
   'errors.payload_too_large': 'A publicação é grande demais para enviar.',
   'errors.internal': 'Algo deu errado do nosso lado. Tente de novo.',
-  'errors.account_deleting': 'Esta conta está sendo apagada.',
+  'errors.account_deleting': 'Esta conta está sendo apagada. Tente de novo daqui a pouco.',
   'errors.forbidden': 'Esta requisição não é permitida.',
   'errors.network': 'Não conseguimos falar com o servidor. Confira sua conexão e tente de novo.',
 };

@@ -194,7 +194,7 @@ export const en = {
   'errors.x_failed': 'We could not finish signing in with X. Please try again.',
   'errors.payload_too_large': 'The post is too large to send.',
   'errors.internal': 'Something went wrong on our side. Please try again.',
-  'errors.account_deleting': 'This account is being deleted.',
+  'errors.account_deleting': 'This account is being deleted. Try again in a moment.',
   'errors.forbidden': 'This request is not allowed.',
   'errors.network': 'We could not reach the server. Check your connection and try again.',
 } satisfies Record<string, Message>;

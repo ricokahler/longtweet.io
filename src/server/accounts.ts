@@ -2,13 +2,16 @@ import type { BlobStore, KeyValueStore } from './adapters/types';
 import { revokeSessions } from './auth/sessions';
 import type { CdnInvalidator } from './cdn';
 import { ApiError } from './errors';
+import { randomUUID } from 'node:crypto';
 import {
   mapLimit,
+  publishingKey,
   readOwnedPost,
   retirePost,
   rollBackPublish,
   userPostKey,
   userPostsPrefix,
+  withdrawPost,
   type OwnedPost,
 } from './posts/store';
 import { contentKey, pageKey } from '../shared/constants';
@@ -37,6 +40,15 @@ import type { HandleRecord, PostRecord, UserRecord } from '../shared/types';
 //     after both objects are confirmed gone and the record is retired.
 //   - Each run does a bounded slice and says whether more is left, so a
 //     large account cannot hold up a request or the other jobs.
+//   - One worker at a time: a run takes a lease on the job record (owner
+//     token and expiry, compare-and-set), checks before every step that
+//     deletes something that the lease is still its own and not about to
+//     expire, and stops otherwise. Only the lease holder removes the record,
+//     after the last step.
+//   - Signing up or in again as an identity whose deletion job still exists
+//     is refused ("try again shortly"), and posts carry the createdAt of
+//     their author's user record, so even a worker that slept through all
+//     of that cannot mistake a new account's posts for the old one's.
 
 export const PUBLISH_GRACE_MS = 30_000;
 
@@ -185,6 +197,32 @@ export interface DeletionRecord {
   /** How many of the latest runs failed in a row. */
   failedRuns: number;
   postsRemoved: number;
+  /** Held by the run working on the job; absent between runs. */
+  lease?: DeletionLease;
+}
+
+export interface DeletionLease {
+  owner: string;
+  /** Epoch ms. After this, another run may take the job over. */
+  expiresAt: number;
+}
+
+/** How long a run may hold a job. Well over a run's budget and the Lambda timeout. */
+export const DELETION_LEASE_MS = 60_000;
+/** A run stops when its lease has less than this left: no step may outlast it. */
+const LEASE_MARGIN_MS = 20_000;
+
+/** The run's lease on its job was lost (expired, taken over, or the job is gone). */
+export class DeletionLeaseLostError extends Error {
+  constructor() {
+    super('This run no longer holds the deletion job');
+    this.name = 'DeletionLeaseLostError';
+  }
+}
+
+/** Whether an account deletion for this user id is still under way (or not finished). */
+export async function deletionInProgress(kv: KeyValueStore, userId: string): Promise<boolean> {
+  return (await kv.get<DeletionRecord>(deletionKey(userId))) !== null;
 }
 
 /** How much one run may do before it reports back. */
@@ -234,21 +272,31 @@ export async function requestDeletion(
   throw new Error('Too much contention on a deletion record');
 }
 
-/** Marks the job as picked up now. Null when there is no such job. */
-async function touchDeletion(
+type Acquired =
+  | { kind: 'leased'; job: DeletionRecord & { lease: DeletionLease } }
+  | { kind: 'busy'; retryAfterSeconds: number }
+  | { kind: 'none' };
+
+/** Takes the job's lease (and marks it as picked up now), unless another run holds it. */
+async function acquireLease(
   kv: KeyValueStore,
   userId: string,
   now: () => number,
-): Promise<DeletionRecord | null> {
+): Promise<Acquired> {
   for (let attempt = 0; attempt < CAS_ATTEMPTS; attempt++) {
     const existing = await kv.get<DeletionRecord>(deletionKey(userId));
-    if (!existing) return null;
-    const touched: DeletionRecord = {
+    if (!existing) return { kind: 'none' };
+    if (existing.lease && existing.lease.expiresAt > now()) {
+      const seconds = Math.ceil((existing.lease.expiresAt - now()) / 1000);
+      return { kind: 'busy', retryAfterSeconds: Math.min(Math.max(seconds, 1), 60) };
+    }
+    const job = {
       ...existing,
       touchedAt: new Date(now()).toISOString(),
       runs: existing.runs + 1,
+      lease: { owner: randomUUID(), expiresAt: now() + DELETION_LEASE_MS },
     };
-    if (await kv.setIfValue(deletionKey(userId), existing, touched)) return touched;
+    if (await kv.setIfValue(deletionKey(userId), existing, job)) return { kind: 'leased', job };
   }
   throw new Error('Too much contention on a deletion record');
 }
@@ -265,8 +313,10 @@ async function touchDeletion(
  *     both objects confirmed gone, the record retired and the index entry
  *     removed;
  *  4. sessions, handle, user, and finally the deletion record.
- * A run that fails leaves everything it had not finished in place and counts
- * the failure on the record.
+ * Runs hold a lease on the job (see the top of this file); a run that finds
+ * the job held by another answers "not done yet". A run that fails leaves
+ * everything it had not finished in place and counts the failure on the
+ * record.
  */
 export async function continueDeletion(
   stores: AccountStores,
@@ -274,23 +324,46 @@ export async function continueDeletion(
   now: () => number,
   budget: DeletionBudget,
 ): Promise<DeletionResult> {
-  const job = await touchDeletion(stores.kv, userId, now);
-  if (!job) return { done: true };
+  const { kv } = stores;
+  const acquired = await acquireLease(kv, userId, now);
+  if (acquired.kind === 'none') return { done: true };
+  if (acquired.kind === 'busy')
+    return { done: false, retryAfterSeconds: acquired.retryAfterSeconds };
+  const job = acquired.job;
   let removed = 0;
-  const progress = (failedRuns: number): DeletionRecord => ({
-    ...job,
-    failedRuns,
-    postsRemoved: job.postsRemoved + removed,
-  });
+  /** The job as it is left for the next run: progress kept, lease released. */
+  const released = (failedRuns: number): DeletionRecord => {
+    const rest: DeletionRecord = { ...job, failedRuns, postsRemoved: job.postsRemoved + removed };
+    delete rest.lease;
+    return rest;
+  };
+  /** Before every step that deletes something: is the job still ours, with time to spare? */
+  const holdLease = async () => {
+    const current = await kv.get<DeletionRecord>(deletionKey(userId));
+    if (
+      current?.lease?.owner !== job.lease.owner ||
+      current.lease.expiresAt - now() < LEASE_MARGIN_MS
+    ) {
+      throw new DeletionLeaseLostError();
+    }
+  };
   try {
-    const result = await deletionRun(stores, job, now, budget, (count) => (removed += count));
-    // Only the record this run holds: never a newer request's.
-    if (result.done) await stores.kv.deleteIfValue(deletionKey(userId), job);
-    else await stores.kv.setIfValue(deletionKey(userId), job, progress(0));
+    const result = await deletionRun(stores, job, now, budget, holdLease, (count) => {
+      removed += count;
+    });
+    // Only the lease holder, and only the record exactly as it holds it.
+    if (result.done) await kv.deleteIfValue(deletionKey(userId), job);
+    else await kv.setIfValue(deletionKey(userId), job, released(0));
     return result;
   } catch (error) {
-    await stores.kv
-      .setIfValue(deletionKey(userId), job, progress(job.failedRuns + 1))
+    if (error instanceof DeletionLeaseLostError) {
+      // Another run has the job (or finished it): stop here, change nothing more.
+      return (await deletionInProgress(kv, userId))
+        ? { done: false, retryAfterSeconds: 1 }
+        : { done: true };
+    }
+    await kv
+      .setIfValue(deletionKey(userId), job, released(job.failedRuns + 1))
       .catch(() => undefined);
     throw error;
   }
@@ -301,6 +374,7 @@ async function deletionRun(
   job: DeletionRecord,
   now: () => number,
   budget: DeletionBudget,
+  holdLease: () => Promise<void>,
   onRemoved: (count: number) => void,
 ): Promise<DeletionResult> {
   const { kv } = stores;
@@ -308,6 +382,7 @@ async function deletionRun(
   const isThisAccount = (u: UserRecord) => u.createdAt === job.userCreatedAt;
 
   // 1. Mark the user. A later account with the same id is left alone.
+  await holdLease();
   const user = await updateUser(kv, userId, (u) =>
     !isThisAccount(u) || u.status === 'deleting'
       ? undefined
@@ -328,46 +403,52 @@ async function deletionRun(
   let left = budget.maxItems;
   let worked = false;
   const mayContinue = () => left > 0 && !(worked && budget.expired());
+  const remove = (ids: readonly string[]) =>
+    removePosts(stores, job, ids, holdLease).then(onRemoved);
   let stalled = Object.keys(user.publishing ?? {});
   while (stalled.length > 0) {
     if (!mayContinue()) return MORE;
     const ids = stalled.slice(0, Math.min(BATCH, left));
     stalled = stalled.slice(ids.length);
-    onRemoved(await removePosts(stores, userId, ids));
+    await remove(ids);
+    await holdLease();
     await forgetPublishes(kv, userId, ids);
     left -= ids.length;
     worked = true;
   }
   const prefix = userPostsPrefix(userId);
+  // Walks the index with a cursor: entries leave it as their posts go, and
+  // an entry that must stay (another account's post under the same user id)
+  // is passed over instead of being read again and again. Each run starts
+  // from the beginning.
+  let after: string | null = null;
   for (;;) {
-    // Always from the start: entries leave the index as their posts go.
-    const page = await kv.listPage(prefix, { limit: Math.min(BATCH, Math.max(left, 1)) });
+    const page = await kv.listPage(prefix, { limit: Math.min(BATCH, Math.max(left, 1)), after });
     if (page.keys.length === 0) break;
     if (!mayContinue()) return MORE;
-    onRemoved(
-      await removePosts(
-        stores,
-        userId,
-        page.keys.map((key) => key.slice(prefix.length)),
-      ),
-    );
+    await remove(page.keys.map((key) => key.slice(prefix.length)));
     left -= page.keys.length;
     worked = true;
+    if (page.next === null) break;
+    after = page.next;
   }
 
   // 4. The account itself.
   for (;;) {
     if (!mayContinue()) return MORE;
     const count = Math.min(BATCH, left);
+    await holdLease();
     if (await revokeSessions(stores, userId, count)) break;
     left -= count;
     worked = true;
   }
+  await holdLease();
   for (const handle of new Set([job.handle, user.handle])) {
     const key = handleKey(job.provider, handle);
     const index = await kv.get<HandleRecord>(key);
     if (index?.userId === userId) await kv.deleteIfValue(key, index);
   }
+  await holdLease();
   const current = await kv.get<UserRecord>(userKey(userId));
   if (current && isThisAccount(current)) await kv.deleteIfValue(userKey(userId), current);
   return { done: true };
@@ -379,32 +460,61 @@ async function deletionRun(
  */
 async function removePosts(
   stores: AccountStores,
-  userId: string,
+  job: DeletionRecord,
   ids: readonly string[],
+  holdLease: () => Promise<void>,
 ): Promise<number> {
   const { kv, blobs, cdn } = stores;
-  // Proof of ownership, read now. Ids are never reused, so what is stored
-  // under an id this account claimed can only be this account's.
-  const claims = await mapLimit(ids, 5, (id) => readOwnedPost(kv, id, userId));
+  const userId = job.userId;
+  // Proof of ownership, read now: this account's author id, and this
+  // account's user record (not a later one with the same id). Ids are never
+  // reused, so what is stored under an id this account claimed is its own.
+  const claims = await mapLimit(ids, 5, (id) =>
+    readOwnedPost(kv, id, userId, {
+      includePublishing: true,
+      authorCreatedAt: job.userCreatedAt,
+    }),
+  );
   const owned = claims.filter((claim): claim is OwnedPost => claim !== null);
-  await mapLimit(owned, 5, async ({ post }) => {
+  await holdLease();
+  // A publish that never finished is withdrawn first, so a publisher still
+  // at work sees its switch to live fail and removes what it writes. Its
+  // marker stays until the end: if this run stops midway, the sweep
+  // finishes removing that post.
+  const publishing = owned.filter((claim) => claim.post.state === 'publishing');
+  const withdrawn = await mapLimit(publishing, 5, (claim) => withdrawPost(kv, claim));
+  const gone = new Set(publishing.filter((_, i) => !withdrawn[i]).map((c) => c.post.id));
+  const removable = owned.filter((claim) => !gone.has(claim.post.id));
+  await mapLimit(removable, 5, async ({ post }) => {
     await blobs.delete(pageKey(post.id));
     await blobs.delete(contentKey(post.id));
   });
-  if (owned.length > 0) await cdn.invalidatePosts(owned.map(({ post }) => post.id));
-  await mapLimit(owned, 5, async (claim) => {
+  if (removable.length > 0) await cdn.invalidatePosts(removable.map(({ post }) => post.id));
+  await mapLimit(removable, 5, async (claim) => {
     const id = claim.post.id;
     if ((await blobs.get(pageKey(id))) || (await blobs.get(contentKey(id)))) {
       throw new Error('A post object is still there after deleting it');
     }
-    await retirePost(kv, claim);
+  });
+  await holdLease();
+  await mapLimit(removable, 5, async (claim) => {
+    if (claim.post.state === 'publishing') {
+      await kv.delete(userPostKey(userId, claim.post.id));
+      await kv.delete(publishingKey(claim.post.id));
+    } else {
+      await retirePost(kv, claim);
+    }
   });
   // No claim by this account (never stored, already deleted, or another
-  // author's post): its page and body are not ours to touch. Only this
-  // account's own index entry, if any, goes.
+  // account's post): its page and body are not ours to touch, and its index
+  // entry goes only if no account under this user id still has that post (a
+  // later account with the same id keeps its own entries).
   const unclaimed = ids.filter((_, index) => claims[index] === null);
-  await mapLimit(unclaimed, 5, (id) => kv.delete(userPostKey(userId, id)));
-  return owned.length;
+  await mapLimit(unclaimed, 5, async (id) => {
+    if (await readOwnedPost(kv, id, userId, { includePublishing: true })) return;
+    await kv.delete(userPostKey(userId, id));
+  });
+  return removable.length;
 }
 
 // The scheduled sweeper ------------------------------------------------------

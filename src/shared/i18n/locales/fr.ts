@@ -199,7 +199,7 @@ export const fr: Catalog = {
   'errors.x_failed': "Nous n'avons pas pu terminer la connexion avec X. Veuillez réessayer.",
   'errors.payload_too_large': 'La publication est trop volumineuse pour être envoyée.',
   'errors.internal': 'Un problème est survenu de notre côté. Veuillez réessayer.',
-  'errors.account_deleting': 'Ce compte est en cours de suppression.',
+  'errors.account_deleting': 'Ce compte est en cours de suppression. Réessayez dans un instant.',
   'errors.forbidden': "Cette requête n'est pas autorisée.",
   'errors.network': 'Impossible de joindre le serveur. Vérifiez votre connexion et réessayez.',
 };
