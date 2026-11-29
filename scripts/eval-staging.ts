@@ -281,16 +281,16 @@ export async function runEval(base: URL, stage: string, outDir = 'eval-results')
     await step('sign up a throwaway local account', 'sign-up', async (r) => {
       r.url = at('/sign-in');
       await page.goto(r.url);
-      await page.getByRole('button', { name: 'Create account' }).first().click();
-      await page.getByLabel('Handle').fill(handle);
-      await page.getByLabel('Password').fill(password);
+      await page.getByRole('link', { name: 'Create a local account' }).click();
+      await page.getByLabel('Username').fill(handle);
+      await page.getByLabel('Choose a password').fill(password);
       // Capture the sign-up response itself, so cleanup has the token even if
       // the page never navigates.
       const signUp = page.waitForResponse(
         (response) => new URL(response.url()).pathname === '/api/auth/local/sign-up',
       );
       account.attempted = true;
-      await page.locator('form').getByRole('button', { name: 'Create account' }).click();
+      await page.getByRole('button', { name: 'Create account' }).click();
       const response = await signUp;
       r.status = response.status();
       if (response.ok()) {
@@ -305,15 +305,18 @@ export async function runEval(base: URL, stage: string, outDir = 'eval-results')
     });
 
     await step('compose, preview and publish', 'publish', async (r) => {
-      await page.getByLabel('Title').fill(title);
+      await page.getByLabel('Title (optional)').fill(title);
       await page
-        .getByLabel('Your post')
+        .getByLabel('Post', { exact: true })
         .fill(`## Heading ${marker}\n\nThis post checks the live publish path. **${marker}**`);
       await page.getByRole('tab', { name: 'Preview' }).click();
       const headings = await page.getByRole('heading', { name: `Heading ${marker}` }).count();
       validate('preview renders the heading', headings === 1, 1, headings);
-      page.once('dialog', (dialog) => void dialog.accept());
       await page.getByRole('button', { name: 'Publish' }).click();
+      await page
+        .getByRole('dialog', { name: 'Publish this post?' })
+        .getByRole('button', { name: 'Publish' })
+        .click();
       await page.waitForURL(/\/[A-Za-z0-9_-]{9}$/, { timeout: 30_000 });
       post.id = new URL(page.url()).pathname.slice(1);
       r.url = page.url();
@@ -352,7 +355,7 @@ export async function runEval(base: URL, stage: string, outDir = 'eval-results')
     });
 
     await step('see the author controls on the post page', 'content', async () => {
-      const controls = page.locator('#lt-author');
+      const controls = page.getByRole('complementary', { name: 'This is your post' });
       await controls.waitFor({ state: 'visible', timeout: 10_000 });
       const visible = await controls.isVisible();
       validate('author controls visible', visible, true, visible);
@@ -367,10 +370,18 @@ export async function runEval(base: URL, stage: string, outDir = 'eval-results')
       validate('post listed', count === 1, 1, count);
     });
 
-    await step('delete the post', 'delete', async () => {
-      page.once('dialog', (dialog) => void dialog.accept());
-      await page.getByRole('button', { name: 'Delete', exact: true }).first().click();
-      await page.getByText('Post deleted.').waitFor({ timeout: 15_000 });
+    await step('delete the post from its page', 'delete', async (r) => {
+      r.url = at(`/${post.id ?? ''}`);
+      await page.goto(r.url);
+      await page
+        .getByRole('complementary', { name: 'This is your post' })
+        .getByRole('button', { name: 'Delete' })
+        .click();
+      await page
+        .getByRole('dialog', { name: 'Delete this post?' })
+        .getByRole('button', { name: 'Delete post' })
+        .click();
+      await page.getByText('Your post is deleted').waitFor({ timeout: 15_000 });
     });
 
     await step('poll until the post URL answers 404', 'invalidation', async (r) => {

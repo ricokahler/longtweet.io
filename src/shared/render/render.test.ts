@@ -1,9 +1,19 @@
 import { createHash } from 'node:crypto';
+import { runInNewContext } from 'node:vm';
 import { describe, expect, it } from 'vitest';
 import type { PostContent, PostRecord } from '../types';
 import { renderMarkdown } from './markdown';
 import { NOT_FOUND_CSP, renderNotFoundPage } from './not-found-page';
-import { POST_CSP, POST_SCRIPT, POST_SCRIPT_HASH, renderPostPage } from './post-page';
+import { POST_CSS, scopedProseCss } from './post-css';
+import {
+  AUTHOR_SCRIPT_PATH,
+  formatPostDate,
+  POST_CSP,
+  POST_SCRIPT,
+  POST_SCRIPT_HASH,
+  postChromeLocale,
+  renderPostPage,
+} from './post-page';
 import { sanitizeBodyHtml } from './sanitize';
 import { excerptFromHtml, htmlToText, textDirection, truncate } from './text';
 
@@ -28,8 +38,9 @@ function page(post: Partial<PostRecord> = {}, content: PostContent = { markdown:
   });
 }
 
+/** Everything after the head: the visible page. */
 function bodyOf(html: string): string {
-  return html.slice(html.indexOf('<body>'));
+  return html.slice(html.indexOf('<header'));
 }
 
 describe('renderMarkdown', () => {
@@ -58,7 +69,9 @@ describe('renderMarkdown', () => {
         '| 1 | 2 |',
       ].join('\n'),
     );
-    expect(html).toContain('<h1>Title</h1>');
+    // The post title is the page's only h1, so a body "#" becomes an h2.
+    expect(html).toContain('<h2>Title</h2>');
+    expect(html).not.toContain('<h1>');
     expect(html).toContain('<strong>bold</strong>');
     expect(html).toContain('<em>italic</em>');
     expect(html).toContain('<code>code</code>');
@@ -133,16 +146,36 @@ describe('renderMarkdown', () => {
 describe('renderPostPage', () => {
   it('is a complete document in the post language, with the title, byline and date', () => {
     const html = page({ lang: 'es', title: 'Hola' }, { markdown: 'Texto.' });
-    expect(html.startsWith('<!doctype html><html lang="es" dir="ltr">')).toBe(true);
+    expect(html.startsWith('<!doctype html><html lang="es" dir="ltr"><meta charset="utf-8">')).toBe(
+      true,
+    );
     expect(html).toContain('<title>Hola</title>');
     expect(html).toContain('<h1>Hola</h1>');
-    expect(html).toContain('<span>@rico</span>');
-    expect(html).toContain('<time datetime="2026-11-29T16:49:00.000Z">2026-11-29</time>');
-    expect(html).toContain('<p>Texto.</p>');
+    expect(html).toContain(
+      '<p class="by">Por rico · <time datetime="2026-11-29T16:49:00.000Z">29 de noviembre de 2026</time></p>',
+    );
+    expect(html).toContain('<article><p>Texto.</p>\n</article>');
   });
 
-  it('sets right-to-left direction for RTL languages', () => {
-    expect(page({ lang: 'ar' })).toContain('<html lang="ar" dir="rtl">');
+  it('has the design structure: nameplate and Write, then main, then the footer', () => {
+    const html = page();
+    expect(html).toContain(
+      '<header><a class="w" href="/" aria-label="Long Tweet"><b>¶</b> Long Tweet</a><a class="b" href="/compose">Write</a></header>',
+    );
+    expect(html).toContain('<main data-author="l-author000000001"><h1>Hello world</h1>');
+    expect(html).toContain('<link rel="icon" href="/favicon.svg">');
+    expect(html).toContain(
+      '<p>Published with Long Tweet. Free, with no ads, no cookies and no trackers.</p>',
+    );
+    expect(html).toContain('<p><a href="/about">About</a><a href="/privacy">Privacy</a></p>');
+    // No language switcher, no list of other posts, no report link: a post stands alone.
+    expect(html).not.toMatch(/report|hreflang/i);
+  });
+
+  it('sets right-to-left direction for RTL languages, and keeps English words left to right', () => {
+    const html = page({ lang: 'ar' });
+    expect(html).toContain('<html lang="ar" dir="rtl">');
+    expect(html).toContain('<header lang="en" dir="ltr">');
     expect(textDirection('he')).toBe('rtl');
     expect(textDirection('ckb')).toBe('rtl');
     expect(textDirection('ha')).toBe('ltr');
@@ -153,7 +186,7 @@ describe('renderPostPage', () => {
     const html = page();
     expect(html).toContain(`<meta http-equiv="Content-Security-Policy" content="${POST_CSP}">`);
     expect(POST_CSP).toBe(
-      `default-src 'none'; style-src 'unsafe-inline'; script-src '${POST_SCRIPT_HASH}'; img-src 'self' data:; base-uri 'none'; form-action 'none'`,
+      `default-src 'none'; style-src 'unsafe-inline'; script-src '${POST_SCRIPT_HASH}' 'self'; connect-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'`,
     );
     expect(html).toContain('<meta name="robots" content="noindex, nofollow">');
     expect(html).toContain('<meta name="referrer" content="no-referrer">');
@@ -168,6 +201,33 @@ describe('renderPostPage', () => {
     expect(scripts).toEqual([POST_SCRIPT]);
   });
 
+  describe('the inline script', () => {
+    function run(session: unknown, author = 'l-author000000001') {
+      const imports: string[] = [];
+      const storage: Record<string, string> = {};
+      if (session !== undefined) storage['longtweet.session'] = JSON.stringify(session);
+      const document = { querySelector: () => ({ dataset: { author } }) };
+      // Run it the way a browser would, in a fresh context, with import() stubbed.
+      runInNewContext(POST_SCRIPT.replace('import(', '__import('), {
+        localStorage: storage,
+        document,
+        __import: (path: string) => imports.push(path),
+      });
+      return imports;
+    }
+    const future = new Date(Date.now() + 60_000).toISOString();
+    const past = new Date(Date.now() - 60_000).toISOString();
+
+    it('loads the author controls only for the signed-in author', () => {
+      const user = { id: 'l-author000000001' };
+      expect(run({ token: 't', expiresAt: future, user })).toEqual([AUTHOR_SCRIPT_PATH]);
+      expect(run({ token: 't', expiresAt: future, user: { id: 'someone-else' } })).toEqual([]);
+      expect(run({ token: 't', expiresAt: past, user })).toEqual([]);
+      expect(run(undefined)).toEqual([]);
+      expect(run('not an object')).toEqual([]);
+    });
+  });
+
   it('makes no third-party requests and has no external resources', () => {
     const html = page({}, { markdown: '![x](https://evil.example/x.png)' });
     expect(html).not.toMatch(/<(img|script|link)[^>]+(src|href)="https?:/i);
@@ -176,52 +236,72 @@ describe('renderPostPage', () => {
     expect(html).not.toMatch(/font-face|fonts\.googleapis/);
   });
 
-  it('has Open Graph and Twitter card tags', () => {
+  it('has Open Graph and card tags', () => {
     const html = page({ title: 'My title', excerpt: 'About things.' });
     expect(html).toContain('<meta property="og:title" content="My title">');
-    expect(html).toContain('<meta property="og:description" content="About things.">');
+    expect(html).toContain(
+      '<meta name="description" property="og:description" content="About things.">',
+    );
     expect(html).toContain(
       '<meta property="og:url" content="https://longtweet.example/abc123XYZ">',
     );
     expect(html).toContain('<meta property="og:type" content="article">');
     expect(html).toContain('<meta name="twitter:card" content="summary">');
-    expect(html).toContain('<meta name="twitter:title" content="My title">');
   });
 
-  it('has hidden author controls tied to the author id, with share links', () => {
+  it('shares only the link: X and Bluesky build the card from the page', () => {
     const html = page({ title: 'Share me' });
+    const link = 'https%3A%2F%2Flongtweet.example%2FabcXYZ'.replace('abc', 'abc123');
     expect(html).toContain(
-      '<aside class="author" id="lt-author" data-author="l-author000000001" hidden>',
-    );
-    expect(html).toContain('href="/posts?delete=abc123XYZ"');
-    expect(html).toContain(
-      'href="https://x.com/intent/post?text=Share%20me&amp;url=https%3A%2F%2Flongtweet.example%2Fabc123XYZ"',
+      `<a class="b" href="https://x.com/intent/post?url=${link}">Share on X</a>`,
     );
     expect(html).toContain(
-      'href="https://bsky.app/intent/compose?text=Share%20me%20https%3A%2F%2Flongtweet.example%2Fabc123XYZ"',
+      `<a class="b" href="https://bsky.app/intent/compose?text=${link}">Share on Bluesky</a>`,
     );
-    expect(html).toContain('Written on Long Tweet');
-    expect(html).not.toMatch(/report/i);
   });
 
-  it('uses the author interface language for the page chrome', () => {
-    const html = page({ lang: 'en', uiLocale: 'fr' });
-    expect(html).toContain('Partager sur X');
-    expect(html).toContain('Écrit sur Long Tweet');
-    expect(html).toContain('<footer lang="fr">');
+  it('writes the fixed words in the post language, or in English for other languages', () => {
+    const french = page({ lang: 'fr', uiLocale: 'en' });
+    expect(french).toContain('<a class="b" href="/compose">Écrire</a>');
+    expect(french).toContain('Partager sur X');
+    expect(french).toContain(
+      'Par rico · <time datetime="2026-11-29T16:49:00.000Z">29 novembre 2026</time>',
+    );
+    expect(french).not.toContain(' lang="en"');
+
+    const brazil = page({ lang: 'pt-BR' });
+    expect(brazil).toContain('Compartilhar no Bluesky');
+
+    const german = page({ lang: 'de', uiLocale: 'fr' });
+    expect(german).toContain('<footer lang="en">');
+    expect(german).toContain(
+      '<p class="by" lang="en">By rico · <time datetime="2026-11-29T16:49:00.000Z" lang="de">29. November 2026</time></p>',
+    );
+    // A language without date data never falls back to the host's locale.
+    expect(formatPostDate('tlh', 'en', '2026-11-29T16:49:00.000Z')).toBe('November 29, 2026');
+    expect(formatPostDate('de', 'en', '2026-11-29T23:59:00.000Z')).toBe('29. November 2026');
+    expect(postChromeLocale('es-MX')).toBe('es');
+    expect(postChromeLocale('pt-PT')).toBe('pt-BR');
+    expect(postChromeLocale('ja')).toBe('en');
   });
 
-  it('links X bylines to the X profile and leaves local bylines plain', () => {
+  it('links X bylines to the X profile and leaves local bylines plain, without an @', () => {
     expect(page({ provider: 'x', authorHandle: 'rico_kahler' })).toContain(
-      '<a href="https://x.com/rico_kahler" rel="noopener nofollow ugc">@rico_kahler</a>',
+      '<p class="by">By <a href="https://x.com/rico_kahler" rel="nofollow ugc">@rico_kahler</a> on X · <time',
     );
-    expect(page({ provider: 'local' })).not.toContain('https://x.com/rico"');
+    const local = page({ provider: 'local' });
+    const byline = /<p class="by">.*?<\/p>/.exec(local)?.[0] ?? '';
+    expect(byline).toMatch(/^<p class="by">By rico · <time/);
+    expect(byline).not.toContain('on X');
+    expect(byline).not.toContain('<a');
+    expect(local).not.toContain('@rico');
   });
 
-  it('falls back to "Post by @handle" without a title', () => {
+  it('falls back to "Post by ..." without a title, with an @ only for X', () => {
     const html = page({ title: '' });
-    expect(html).toContain('<title>Post by @rico</title>');
+    expect(html).toContain('<title>Post by rico</title>');
     expect(bodyOf(html)).not.toContain('<h1>');
+    expect(page({ title: '', provider: 'x' })).toContain('<title>Post by @rico</title>');
   });
 
   it('uses stored HTML for migrated posts instead of Markdown', () => {
@@ -255,10 +335,12 @@ describe('renderPostPage', () => {
     });
 
     it('in the handle and author id', () => {
-      const html = page({ authorHandle: attack, authorId: attack, provider: 'x' });
-      expect(html).not.toContain('<script>alert');
-      expect(html).not.toContain('<img src=x');
-      expect(html).toContain('data-author="&quot;&gt;&lt;script&gt;');
+      for (const provider of ['x', 'local'] as const) {
+        const html = page({ authorHandle: attack, authorId: attack, provider, title: '' });
+        expect(html).not.toContain('<script>alert');
+        expect(html).not.toContain('<img src=x');
+        expect(html).toContain('data-author="&quot;&gt;&lt;script&gt;');
+      }
     });
 
     it('in the excerpt, language and site name', () => {
@@ -273,25 +355,56 @@ describe('renderPostPage', () => {
     });
   });
 
-  it('stays under 10 kB for a 2,000-character post, including inline CSS', () => {
-    const paragraph =
-      'Long Tweet renders each post once into a small static page. Readers get it from the CDN, with [a link](https://example.com/some/path) or two. ';
-    let markdown = '## A section\n\n';
-    while (markdown.length < 2000) markdown += `${paragraph}\n\n`;
-    markdown = markdown.slice(0, 2000);
-    const html = page(
-      {
-        title: 'A reasonably long title for a post about static pages and small budgets',
-        excerpt: excerptFromHtml(renderMarkdown(markdown)),
-        provider: 'x',
-        authorHandle: 'rico_kahler',
-        authorId: 'x-987520772',
-      },
-      { markdown },
+  describe('the page budget (design/DESIGN.md, "The post page budget")', () => {
+    it('stays under 8 kB for a 2,000-character post, including inline CSS', () => {
+      const paragraph =
+        'Long Tweet renders each post once into a small static page. Readers get it from the CDN, with [a link](https://example.com/some/path) or two. ';
+      let markdown = '## A section\n\n';
+      while (markdown.length < 2000) markdown += `${paragraph}\n\n`;
+      markdown = markdown.slice(0, 2000);
+      const html = page(
+        {
+          title: 'A reasonably long title for a post about static pages and small budgets',
+          excerpt: excerptFromHtml(renderMarkdown(markdown)),
+          provider: 'x',
+          authorHandle: 'rico_kahler',
+          authorId: 'x-987520772',
+        },
+        { markdown },
+      );
+      const bytes = new TextEncoder().encode(html).length;
+      expect(markdown.length).toBe(2000);
+      expect(bytes).toBeLessThan(8 * 1024);
+    });
+
+    // The design's 4,096-byte template budget did not count the CSP, noindex,
+    // referrer and Open Graph tags a real post carries (about 700 bytes).
+    it('keeps the template (everything but the post itself) under 4,800 bytes', () => {
+      const html = page(
+        { title: '', excerpt: '', provider: 'x', authorId: 'x-987520772' },
+        { markdown: '' },
+      );
+      expect(new TextEncoder().encode(html).length).toBeLessThan(4800);
+    });
+  });
+});
+
+describe('POST_CSS', () => {
+  it('is the design stylesheet, minified, with nothing that loads a file', () => {
+    expect(POST_CSS).toContain('--rubric:#b4271b');
+    expect(POST_CSS).toContain("hr::before{content:'* * *';content:'* * *' / ''}");
+    expect(POST_CSS).not.toMatch(/url\(|@import|@font-face/);
+    expect(POST_CSS.length).toBeLessThan(3000);
+  });
+
+  it('gives the compose preview the same prose rules, scoped', () => {
+    const scoped = scopedProseCss('.prose');
+    expect(scoped).toContain('.prose>:first-child{margin-block-start:0}');
+    expect(scoped).toContain(
+      '.prose p,.prose ul,.prose ol,.prose pre,.prose table,.prose blockquote{',
     );
-    const bytes = new TextEncoder().encode(html).length;
-    expect(markdown.length).toBe(2000);
-    expect(bytes).toBeLessThan(10 * 1024);
+    expect(scoped).toContain('.prose hr::before{');
+    expect(scoped).not.toMatch(/(^|[},])(p|h2|a|header|footer|body)[,{]/);
   });
 });
 
@@ -311,10 +424,11 @@ describe('renderNotFoundPage', () => {
     const html = renderNotFoundPage('Long Tweet');
     expect(html).toContain(`content="${NOT_FOUND_CSP}"`);
     expect(html).not.toContain('<script');
-    expect(html).toContain('Page not found');
-    expect(html).toContain('Página no encontrada');
-    expect(html).toContain('Page introuvable');
-    expect(html).toContain('Página não encontrada');
+    expect(html).toContain('<h1>We could not find that page</h1>');
+    expect(html).toContain('<h2>No encontramos esa página</h2>');
+    expect(html).toContain('<section lang="fr">');
+    expect(html).toContain('<section lang="pt-BR">');
+    expect(html).toContain('<a class="b" href="/">Go to the home page</a>');
     expect(html).toContain('<meta name="robots" content="noindex, nofollow">');
   });
 });
@@ -370,6 +484,10 @@ describe('sanitizeBodyHtml (stored HTML from migrated posts)', () => {
     const html = sanitizeBodyHtml(`<a href="${href}">x</a>`);
     expect(html).not.toContain('href=');
     expect(html).toContain('>x</a>');
+  });
+
+  it('turns a first-level heading into a second-level one: the title is the only h1', () => {
+    expect(sanitizeBodyHtml('<h1>Section</h1><p>a</p>')).toBe('<h2>Section</h2><p>a</p>');
   });
 
   it('adds rel to links and keeps safe ones', () => {

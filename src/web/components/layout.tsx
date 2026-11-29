@@ -1,109 +1,147 @@
 import type { ComponentChildren } from 'preact';
+import { useEffect } from 'preact/hooks';
 import { useLocation } from 'preact-iso';
-import { LOCALES, LOCALE_NAMES, isLocale } from '../../shared/i18n';
-import { api } from '../lib/api';
-import { useApp } from '../lib/context';
+import { LOCALES, LOCALE_NAMES, type Locale } from '../../shared/i18n';
+import { localeFromQuery, useApp } from '../lib/context';
+import { displayHandle } from '../lib/hooks';
+import { Rich } from './rich';
+import { ToastRegion } from './toast';
 
-const SOURCE_URL = 'https://github.com/ricokahler/longtweet.io';
+export const SOURCE_URL = 'https://github.com/ricokahler/longtweet.io';
+const AUTHOR_URL = 'https://x.com/ricokahler';
+
+// The page frame (design/DESIGN.md, "Masthead" and "Footer"): one column with
+// the nameplate and a rule on top, the four languages, the site links and
+// the colophon at the bottom.
 
 export function Layout({ children }: { children: ComponentChildren }) {
-  const { t, config, session, clearSession, locale, setLocale } = useApp();
-  const { route, path } = useLocation();
-  const siteName = config?.siteName ?? 'Long Tweet';
+  const { t, locale, setLocale } = useApp();
+  const { path, query } = useLocation();
 
-  const signOut = async () => {
-    try {
-      await api.signOut();
-    } catch {
-      // The session is dropped locally either way.
-    }
-    clearSession();
-    route('/');
-  };
-
-  const current = (href: string) => (path === href ? 'page' : undefined);
+  // A language link (?lang=es) switches the interface and is remembered.
+  const fromQuery = localeFromQuery(query.lang);
+  useEffect(() => {
+    if (fromQuery && fromQuery !== locale) setLocale(fromQuery);
+  }, [fromQuery, locale, setLocale]);
 
   return (
-    <div class="shell">
+    <>
       <a class="skip-link" href="#main">
         {t('nav.skip')}
       </a>
-      <header class="site-header">
-        <div class="container header-row">
-          <a class="brand" href="/">
-            {siteName}
+      <div class="page">
+        <Masthead path={path} />
+        <main id="main" class={path === '/compose' ? 'main main--compose' : 'main'} tabIndex={-1}>
+          {children}
+        </main>
+        <Footer path={path} query={query} />
+      </div>
+      <ToastRegion />
+    </>
+  );
+}
+
+function Masthead({ path }: { path: string }) {
+  const { t, siteName, session } = useApp();
+  const signingIn = path === '/sign-in' || path === '/callback';
+
+  let nav: ComponentChildren = null;
+  if (session) {
+    nav = (
+      <>
+        <a class="nav__link" href="/posts" aria-current={path === '/posts' ? 'page' : undefined}>
+          <span class="visually-hidden">{t('nav.myPosts')} </span>
+          <span class="nav__handle">{displayHandle(session.user)}</span>
+        </a>
+        {path !== '/compose' && (
+          <a class="btn btn--secondary" href="/compose">
+            {t('nav.write')}
           </a>
-          <nav aria-label={t('nav.main')}>
-            <ul class="nav-list">
-              <li>
-                <a class="button button-primary" href="/compose" aria-current={current('/compose')}>
-                  {t('nav.compose')}
-                </a>
-              </li>
-              {session ? (
-                <>
-                  <li>
-                    <a href="/posts" aria-current={current('/posts')}>
-                      {t('nav.posts')}
-                    </a>
-                  </li>
-                  <li>
-                    <button type="button" class="link-button" onClick={() => void signOut()}>
-                      {t('nav.signOut')}
-                    </button>
-                  </li>
-                </>
-              ) : (
-                <li>
-                  <a href="/sign-in" aria-current={current('/sign-in')}>
-                    {t('nav.signIn')}
-                  </a>
-                </li>
-              )}
-            </ul>
-          </nav>
-        </div>
-      </header>
-      <main id="main" class="container main" tabIndex={-1}>
-        {children}
-      </main>
-      <footer class="site-footer">
-        <div class="container footer-row">
-          <ul class="footer-links">
-            <li>
-              <a href="/about">{t('footer.about')}</a>
-            </li>
-            <li>
-              <a href="/privacy">{t('footer.privacy')}</a>
-            </li>
-            <li>
-              <a href="/terms">{t('footer.terms')}</a>
-            </li>
-            <li>
-              <a href={SOURCE_URL} rel="noopener">
-                {t('footer.source')}
-              </a>
-            </li>
-          </ul>
-          <label class="language-switcher">
-            <span>{t('footer.language')}</span>
-            <select
-              value={locale}
-              onChange={(event) => {
-                const value = event.currentTarget.value;
-                if (isLocale(value)) setLocale(value);
-              }}
-            >
-              {LOCALES.map((code) => (
-                <option key={code} value={code} lang={code}>
+        )}
+      </>
+    );
+  } else if (!signingIn) {
+    nav = (
+      <a class="nav__link" href="/sign-in">
+        {t('nav.signIn')}
+      </a>
+    );
+  }
+
+  return (
+    <header class="masthead">
+      <a class="wordmark" href="/" aria-label={siteName}>
+        <span class="wordmark__mark" aria-hidden="true">
+          ¶
+        </span>
+        <span>{siteName}</span>
+      </a>
+      {nav && (
+        <nav class="nav" aria-label={t('nav.account')}>
+          {nav}
+        </nav>
+      )}
+    </header>
+  );
+}
+
+function languageHref(path: string, query: Record<string, string>, code: Locale): string {
+  const params = new URLSearchParams(query);
+  params.set('lang', code);
+  return `${path}?${params.toString()}`;
+}
+
+function Footer({ path, query }: { path: string; query: Record<string, string> }) {
+  const { t, locale, siteName } = useApp();
+  return (
+    <footer class="footer">
+      <nav aria-label={t('nav.language')}>
+        <ul class="langs">
+          {LOCALES.map((code) => (
+            <li key={code}>
+              {code === locale ? (
+                <span lang={code} aria-current="true">
                   {LOCALE_NAMES[code]}
-                </option>
-              ))}
-            </select>
-          </label>
-          <p class="tagline">{t('footer.tagline')}</p>
-        </div>
-      </footer>
-    </div>
+                </span>
+              ) : (
+                <a href={languageHref(path, query, code)} lang={code} hreflang={code}>
+                  {LOCALE_NAMES[code]}
+                </a>
+              )}
+            </li>
+          ))}
+        </ul>
+      </nav>
+      <nav aria-label={t('nav.site')}>
+        <ul class="footer__links">
+          <li>
+            <a href="/about">{t('footer.about')}</a>
+          </li>
+          <li>
+            <a href="/terms">{t('footer.terms')}</a>
+          </li>
+          <li>
+            <a href="/privacy">{t('footer.privacy')}</a>
+          </li>
+          <li>
+            <a href={SOURCE_URL} rel="noopener">
+              {t('footer.source')}
+            </a>
+          </li>
+        </ul>
+      </nav>
+      <p class="footer__colophon">
+        <Rich
+          text={t('footer.colophon', { siteName })}
+          parts={{
+            author: (
+              <a href={AUTHOR_URL} rel="noopener">
+                @ricokahler
+              </a>
+            ),
+          }}
+        />
+      </p>
+    </footer>
   );
 }

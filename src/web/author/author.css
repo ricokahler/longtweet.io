@@ -1,0 +1,27 @@
+/* The styles /author.js brings to a post page: the tokens (without the app's
+   base layer, so the post page keeps its own) and the shared controls. */
+@import '../styles/tokens.css';
+@import '../styles/controls.css';
+
+/* The post page does not reset box-sizing, so the author's parts do. */
+.panel,
+.panel *,
+.dialog,
+.dialog *,
+.toast,
+.toast * {
+  box-sizing: border-box;
+}
+
+/* Between the masthead and the title, 40px from each. */
+.lt-author {
+  margin-block-end: 2.5rem;
+}
+
+.lt-author .actions {
+  margin-block-start: var(--space-4);
+}
+
+.dialog {
+  font-family: var(--font-sans);
+}

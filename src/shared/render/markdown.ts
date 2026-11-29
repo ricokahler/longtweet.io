@@ -12,6 +12,10 @@ import { escapeHtml } from './text';
 // starting with "/") are shown inline; images from other sites are shown as
 // links labelled with their alt text, so a post page never makes a request
 // to another site (the page CSP only allows same-site images).
+//
+// The post title is the page's only first-level heading, so a "# Heading"
+// in the body is rendered as a second-level heading. Deeper levels stay as
+// written.
 
 /** True for a same-site path such as /load-test-result.png (not //host/...). */
 export function isSameSitePath(src: string): boolean {
@@ -29,6 +33,14 @@ const md = new MarkdownIt('default', {
 
 const defaultValidateLink = md.validateLink.bind(md);
 md.validateLink = (url: string): boolean => defaultValidateLink(url) && !/^\s*data:/i.test(url);
+
+md.core.ruler.push('demote_h1', (state) => {
+  for (const token of state.tokens) {
+    if ((token.type === 'heading_open' || token.type === 'heading_close') && token.tag === 'h1') {
+      token.tag = 'h2';
+    }
+  }
+});
 
 md.renderer.rules.link_open = (tokens, idx, options, _env, self) => {
   const token = tokens[idx];

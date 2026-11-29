@@ -52,7 +52,8 @@ const KNOWN_ERRORS = new Set([
 ]);
 
 type TokenGetter = () => string | null;
-type UnauthorizedHandler = () => void;
+/** Called with the token the server refused, so only that session is dropped. */
+type UnauthorizedHandler = (token: string) => void;
 
 let getToken: TokenGetter = () => null;
 let onUnauthorized: UnauthorizedHandler = () => undefined;
@@ -91,10 +92,10 @@ async function request(method: string, path: string, body?: unknown): Promise<Re
     }
     if (response.status === 401) {
       code = path.startsWith('/api/auth/local/sign-in') ? code : 'unauthorized';
-      if (token) onUnauthorized();
+      if (token) onUnauthorized(token);
     }
     if (response.status === 429) code = 'rate_limited';
-    if (code === 'account_deleting' && token) onUnauthorized();
+    if (code === 'account_deleting' && token) onUnauthorized(token);
     throw new ApiError(response.status, code);
   }
   return response;

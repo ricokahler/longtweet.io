@@ -45,7 +45,7 @@ flowchart LR
 
 Reads never touch Lambda or DynamoDB. A post that goes viral is one object in S3 served from CloudFront's cache, so the read path scales with the CDN and costs about what serving a small static file costs. Writes are rare in comparison and go through one small Lambda. All of it is pay per request, so an idle stage costs close to nothing.
 
-Security and privacy, briefly: post pages carry a strict Content-Security-Policy in a meta tag (`default-src 'none'`, the one inline script allowed by hash), `noindex`, and `no-referrer`; imported HTML is cleaned with a strict allowlist. Sessions are bearer tokens kept in `localStorage` (there are no cookies anywhere) and stored server-side only as SHA-256 hashes; each belongs to one generation of an account (the user record's creation time), is created only while that record is unchanged and not being deleted, and stops working for a later account under the same X user id. Local account passwords are hashed with scrypt and a per-user salt. Sign in with X reads the X user id and handle once and never stores an X token; the temporary OAuth request token and its secret travel only in the browser, sealed with AES-256-GCM under a key from Secrets Manager, valid for 10 minutes, and only a one-time nonce is stored to consume it atomically. Publishing claims the post's record as "publishing" first and switches it to "live" only after the body and page are written, so a half-written post is never listed or deletable; a publish that dies midway is withdrawn by the sweep after a few minutes. Deleting an account writes a durable deletion record before anything else, waits out any publish in flight, and then works in bounded slices, one worker at a time (a lease on the record, checked before every step that deletes something): a post's page and body are deleted only after its record is read and names that account, and the post's index entry (its cleanup entry) stays until both objects are confirmed gone, even when the record has already become a tombstone; the deletion finishes only when none are left. Signing up or in again as that identity is refused until the job is gone. If the owner never comes back, the scheduled sweeper finishes the job, and it fails loudly (a failed invocation, an error log line and CloudWatch metrics) when a job cannot be finished. A deleted post's id is never given out again: an empty marker stays in its place, so its address can never show someone else's post and a re-run of the migration cannot bring it back. Deleting a post removes it from CloudFront within a few minutes (browsers revalidate post pages every time); backups keep deleted data for up to 35 days.
+Security and privacy, briefly: post pages carry a strict Content-Security-Policy in a meta tag (`default-src 'none'`, the one inline script allowed by hash, and same-site scripts and requests only for the author controls), `noindex`, and `no-referrer`; imported HTML is cleaned with a strict allowlist. Readers run nothing: the inline script only loads `/author.js` (Copy link, Share, Delete) when the session in that browser belongs to the post's author. Sessions are bearer tokens kept in `localStorage` (there are no cookies anywhere) and stored server-side only as SHA-256 hashes; each belongs to one generation of an account (the user record's creation time), is created only while that record is unchanged and not being deleted, and stops working for a later account under the same X user id. Local account passwords are hashed with scrypt and a per-user salt. Sign in with X reads the X user id and handle once and never stores an X token; the temporary OAuth request token and its secret travel only in the browser, sealed with AES-256-GCM under a key from Secrets Manager, valid for 10 minutes, and only a one-time nonce is stored to consume it atomically. Publishing claims the post's record as "publishing" first and switches it to "live" only after the body and page are written, so a half-written post is never listed or deletable; a publish that dies midway is withdrawn by the sweep after a few minutes. Deleting an account writes a durable deletion record before anything else, waits out any publish in flight, and then works in bounded slices, one worker at a time (a lease on the record, checked before every step that deletes something): a post's page and body are deleted only after its record is read and names that account, and the post's index entry (its cleanup entry) stays until both objects are confirmed gone, even when the record has already become a tombstone; the deletion finishes only when none are left. Signing up or in again as that identity is refused until the job is gone. If the owner never comes back, the scheduled sweeper finishes the job, and it fails loudly (a failed invocation, an error log line and CloudWatch metrics) when a job cannot be finished. A deleted post's id is never given out again: an empty marker stays in its place, so its address can never show someone else's post and a re-run of the migration cannot bring it back. Deleting a post removes it from CloudFront within a few minutes (browsers revalidate post pages every time); backups keep deleted data for up to 35 days.
 
 ## Run your own on AWS in one command
 
@@ -103,16 +103,16 @@ npm run seed       # optional, with the server stopped: a "demo" account with sa
 
 The local server plays the part of CloudFront, S3, API Gateway and Lambda on one port. It runs the same Hono app the Lambda runs, stores data as files under `./data` (a data directory from an earlier version of this code keeps working: old files are converted as they are used; while the server runs it holds `.server.pid` there, an exclusive lock: one process per data directory, so the seed script and the migration wait for the server to stop. The lock is released only after in-flight work has finished. The file-system storage is for local development and tests, never production), and routes every other path with the same routing module as the CloudFront Function. Copy [`.env.example`](.env.example) to `.env` to change the port, site name, sign-up policy or X keys.
 
-| Command                          | What it does                                                                     |
-| -------------------------------- | -------------------------------------------------------------------------------- |
-| `npm run dev`                    | Local server with Vite hot reload                                                |
-| `npm run build` then `npm start` | Local server with the production build                                           |
-| `npm run lint`                   | ESLint, Prettier and the house-style text check                                  |
-| `npm run typecheck`              | TypeScript (strict)                                                              |
-| `npm test`                       | Unit, integration and CDK assertion tests (Vitest)                               |
-| `npm run test:e2e`               | Playwright end-to-end tests against the local server (run `npm run build` first) |
-| `npm run screenshots`            | Saves home, compose, post and my-posts screenshots to `screenshots/`             |
-| `npm run eval:staging`           | The live journey against a deployed stage; see below                             |
+| Command                          | What it does                                                                                             |
+| -------------------------------- | -------------------------------------------------------------------------------------------------------- |
+| `npm run dev`                    | Local server with Vite hot reload                                                                        |
+| `npm run build` then `npm start` | Local server with the production build                                                                   |
+| `npm run lint`                   | ESLint, Prettier and the house-style text check                                                          |
+| `npm run typecheck`              | TypeScript (strict)                                                                                      |
+| `npm test`                       | Unit, integration and CDK assertion tests (Vitest)                                                       |
+| `npm run test:e2e`               | Playwright end-to-end and accessibility (axe) tests against the local server (run `npm run build` first) |
+| `npm run screenshots`            | Saves the main screens to `screenshots/`, named like [`design/screens`](design/DESIGN.md#10-screenshots) |
+| `npm run eval:staging`           | The live journey against a deployed stage; see below                                                     |
 
 **Live eval.** `LONGTWEET_EVAL_URL=https://<your staging stage> npm run eval:staging` first checks that `/api/config` reports stage `staging` (so it cannot write to production, even through a cloudfront.net address), then signs up a throwaway account in a real browser that may not leave the site's origin, publishes, reads the page back through CloudFront (content, CSP, `noindex`, size under 10 kB), finds it in My posts, deletes it, waits until the URL answers 404, deletes the account (signing in again if needed), and writes a JSON trace to `eval-results/` with no password or token in it. It refuses longtweet.io outright.
 
@@ -131,11 +131,17 @@ src/server/
   lambda.ts           AWS Lambda entry
   local.ts            local development server
 src/web/              the Preact web app (styles in src/web/styles, as CSS custom properties)
+  author/             /author.js, the author controls a post page loads for its author
+design/               the visual design: DESIGN.md, tokens, reference CSS and mockups
 infra/                the AWS CDK app: config.ts, lib/longtweet-stack.ts, bin/longtweet.ts
 scripts/              deploy wrapper, seed, staging eval
 e2e/                  Playwright tests
 legacy/               the 2020 code that longtweet.io runs today
 ```
+
+## Design
+
+The look is a letter on good paper: warm paper, near-black ink, one red accent, a book serif for posts and a small system sans for the interface, one column, and no web fonts. [`design/DESIGN.md`](design/DESIGN.md) is the spec, with the tokens, the reference CSS and static mockups next to it. The app copies the tokens into [`src/web/styles/tokens.css`](src/web/styles/tokens.css) and a test keeps the two, and the post page stylesheet, in step. The design's own screenshots are not kept in the repository. `npm run screenshots` saves the app's screens with the names DESIGN.md uses (`home.phone.dark.png` and so on), and CI keeps them as an artifact of every run.
 
 ## Translations
 
@@ -147,7 +153,7 @@ To add a language:
 2. Add it to `LOCALES`, `LOCALE_NAMES` and `CATALOGS` in [`src/shared/i18n/index.ts`](src/shared/i18n/index.ts).
 3. Run `npm test`. The catalog tests check that every key exists, placeholders match, nothing is empty, and plural messages cover every plural form of the language.
 
-Post pages keep the interface language the author used when publishing, and the post's own language for `<html lang>`.
+Post pages use the post's own language for `<html lang>`, and for their few fixed words (By, Share on X, the footer) when it is one of the interface languages; otherwise those words are in English. The interface language lives in the URL (`?lang=es`), so a language link is shareable, and the last choice is remembered on the device. There are no cookies.
 
 ## Moving longtweet.io to this code
 

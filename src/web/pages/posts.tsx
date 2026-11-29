@@ -1,81 +1,80 @@
-import { useCallback, useEffect, useRef, useState } from 'preact/hooks';
+import { useCallback, useEffect, useState } from 'preact/hooks';
 import { useLocation } from 'preact-iso';
-import { formatDate } from '../../shared/i18n';
+import { formatDate, type Locale, type MessageKey } from '../../shared/i18n';
+import { autonym } from '../../shared/languages';
+import { textDirection, truncate } from '../../shared/render/text';
 import type { PostSummary } from '../../shared/types';
+import { ConfirmDialog } from '../components/dialog';
 import { api, ApiError } from '../lib/api';
 import { useApp } from '../lib/context';
 import { useDocumentTitle, useRequireSession } from '../lib/hooks';
+import { readDraft, remove, STORAGE_KEYS, type Draft } from '../lib/storage';
 
-// "My posts": only the signed-in owner ever sees this list. Post pages link
-// here with ?delete=<id> for their Delete button, because post pages
-// themselves are static and make no API calls.
+// "My posts" (design/DESIGN.md, "My posts"): the only list of posts
+// anywhere, and only its author sees it. No counts. After a post is deleted
+// from its page, the author lands on /posts?deleted.
 
 export function Posts() {
+  const { query } = useLocation();
+  return query.deleted === undefined ? <MyPosts /> : <PostDeleted />;
+}
+
+const errorKey = (caught: unknown): MessageKey =>
+  caught instanceof ApiError ? caught.messageKey : 'errors.internal';
+
+/** "2 hours ago", "yesterday"; null for the last minute. */
+export function savedWhen(locale: Locale, savedAt: string | undefined, now = Date.now()) {
+  const seconds = (Date.parse(savedAt ?? '') - now) / 1000;
+  if (!Number.isFinite(seconds) || Math.abs(seconds) < 60) return null;
+  const format = new Intl.RelativeTimeFormat(locale, { numeric: 'auto' });
+  const abs = Math.abs(seconds);
+  if (abs < 3600) return format.format(Math.round(seconds / 60), 'minute');
+  if (abs < 86_400) return format.format(Math.round(seconds / 3600), 'hour');
+  return format.format(Math.round(seconds / 86_400), 'day');
+}
+
+function shortLink(url: string): string {
+  return url.replace(/^https?:\/\//, '');
+}
+
+function MyPosts() {
   const signedIn = useRequireSession();
-  const { t, locale, clearSession } = useApp();
-  const { query, route } = useLocation();
+  const { t, locale, session, clearSession, showToast } = useApp();
+  const { route } = useLocation();
   const [posts, setPosts] = useState<PostSummary[] | null>(null);
-  const [notice, setNotice] = useState<{ kind: 'ok' | 'error'; text: string } | null>(null);
-  const [busyId, setBusyId] = useState<string | null>(null);
+  const [loadError, setLoadError] = useState<MessageKey | null>(null);
+  const [draft, setDraft] = useState<Draft | null>(() => readDraft());
   const [downloading, setDownloading] = useState(false);
-  const handledDelete = useRef(false);
+  const [downloadPart, setDownloadPart] = useState<number | null>(null);
+  const [accountError, setAccountError] = useState<MessageKey | null>(null);
+  const [confirmDelete, setConfirmDelete] = useState(false);
+  const [deletingAccount, setDeletingAccount] = useState(false);
+  const [deleteError, setDeleteError] = useState<MessageKey | null>(null);
+  const [deletePending, setDeletePending] = useState(false);
   useDocumentTitle(t('posts.title'));
 
-  const showError = useCallback(
-    (caught: unknown) =>
-      setNotice({
-        kind: 'error',
-        text: t(caught instanceof ApiError ? caught.messageKey : 'errors.internal'),
-      }),
-    [t],
-  );
-
   const load = useCallback(async () => {
+    setLoadError(null);
     try {
-      const result = await api.listPosts();
-      setPosts(result.posts);
-      return result.posts;
+      setPosts((await api.listPosts()).posts);
     } catch (caught) {
-      showError(caught);
-      setPosts([]);
-      return [];
+      setLoadError(errorKey(caught));
     }
-  }, [showError]);
+  }, []);
 
-  const remove = useCallback(
-    async (post: PostSummary) => {
-      const title = post.title || post.excerpt || t('common.untitled');
-      if (!window.confirm(t('posts.deleteConfirm', { title }))) return;
-      setBusyId(post.id);
-      try {
-        await api.deletePost(post.id);
-        setPosts((current) => current?.filter((p) => p.id !== post.id) ?? null);
-        setNotice({ kind: 'ok', text: t('posts.deleted') });
-      } catch (caught) {
-        showError(caught);
-      } finally {
-        setBusyId(null);
-      }
-    },
-    [t, showError],
-  );
-
+  // Load once per account. If another tab switches accounts, start over, and
+  // never leave the delete dialog open for an account it was not opened for.
+  const userId = session?.user.id;
   useEffect(() => {
-    if (!signedIn) return;
-    void load().then((loaded) => {
-      const target = query.delete;
-      if (!target || handledDelete.current) return;
-      handledDelete.current = true;
-      route('/posts', true);
-      const post = loaded.find((p) => p.id === target);
-      if (post) void remove(post);
-      else setNotice({ kind: 'error', text: t('errors.not_found') });
-    });
-    // Load once per visit; the other values are stable or read at that moment.
-  }, [signedIn]);
+    setConfirmDelete(false);
+    setPosts(null);
+    if (userId) void load();
+  }, [userId, load]);
 
   const download = async () => {
+    if (downloading) return;
     setDownloading(true);
+    setAccountError(null);
     try {
       // One part after another; each link answers with Content-Disposition:
       // attachment, so the browser saves it without leaving the page.
@@ -93,102 +92,211 @@ export function Posts() {
         }
         after = part.next;
         if (after !== null) {
-          setNotice({ kind: 'ok', text: t('posts.downloadingPart', { part: part.part + 1 }) });
+          setDownloadPart(part.part + 1);
           await new Promise((resolve) => setTimeout(resolve, 800));
         }
       } while (after !== null);
-      setNotice(null);
     } catch (caught) {
-      showError(caught);
+      setAccountError(errorKey(caught));
     } finally {
       setDownloading(false);
+      setDownloadPart(null);
     }
+  };
+
+  const signOut = async () => {
+    try {
+      await api.signOut();
+    } catch {
+      // The session is dropped on this device either way.
+    }
+    clearSession();
+    showToast(t('posts.signedOut'));
+    route('/');
   };
 
   const deleteAccount = async () => {
-    const count = posts?.length ?? 0;
-    if (!window.confirm(t('posts.deleteAccountConfirm', { count }))) return;
+    setDeletingAccount(true);
+    setDeleteError(null);
     try {
-      await api.deleteAccount(() => setNotice({ kind: 'ok', text: t('posts.deletingAccount') }));
+      // The server can ask to wait while a publish settles; say so.
+      await api.deleteAccount(() => setDeletePending(true));
       clearSession();
-      window.alert(t('posts.accountDeleted'));
+      showToast(t('posts.accountDeleted'));
       route('/');
     } catch (caught) {
-      showError(caught);
+      setDeleteError(errorKey(caught));
+      setDeletingAccount(false);
+      setDeletePending(false);
+      // Show the failure in the dialog, even if the browser closed it meanwhile.
+      setConfirmDelete(true);
     }
   };
 
-  if (!signedIn) return null;
+  if (!signedIn || !session) return null;
+
+  const user = session.user;
+  const draftTitle = draft
+    ? draft.title.trim() || truncate(draft.markdown.trim().replace(/\s+/g, ' '), 60)
+    : '';
+  const when = draft ? savedWhen(locale, draft.savedAt) : null;
 
   return (
-    <div class="posts-page">
-      <div class="page-head">
-        <h1>{t('posts.title')}</h1>
-        <p class="muted">
-          {posts ? `${t('posts.count', { count: posts.length })} · ` : ''}
-          {t('posts.onlyYou')}
-        </p>
-      </div>
-      {notice && (
-        <p class={`notice ${notice.kind === 'error' ? 'notice-error' : 'notice-ok'}`} role="status">
-          {notice.text}
-        </p>
+    <>
+      <h1 class="title">{t('posts.title')}</h1>
+      <p class="meta">
+        {user.provider === 'x'
+          ? t('posts.signedInX', { handle: user.handle })
+          : t('posts.signedInLocal', { handle: user.handle })}{' '}
+        {t('posts.unlisted')}
+      </p>
+
+      {draft && (
+        <section class="panel panel--private posts__panel" aria-labelledby="draft-title">
+          <h2 class="panel__title" id="draft-title">
+            {t('posts.draftTitle')}
+          </h2>
+          <p class="panel__text">
+            {when
+              ? t('posts.draftText', { title: draftTitle, when })
+              : t('posts.draftJustNow', { title: draftTitle })}
+          </p>
+          <div class="actions actions--stack panel__actions">
+            <a class="btn btn--primary" href="/compose">
+              {t('posts.keepWriting')}
+            </a>
+            <button
+              type="button"
+              class="btn btn--quiet"
+              onClick={() => {
+                remove(STORAGE_KEYS.draft);
+                setDraft(null);
+              }}
+            >
+              {t('posts.discardDraft')}
+            </button>
+          </div>
+        </section>
       )}
-      {posts === null ? (
-        <p class="status">{t('common.loading')}</p>
+
+      {loadError ? (
+        <div class="panel panel--error posts__panel" role="alert">
+          <h2 class="panel__title">{t('posts.loadFailedTitle')}</h2>
+          <p class="panel__text">{t(loadError)}</p>
+          <div class="actions panel__actions">
+            <button type="button" class="btn btn--secondary" onClick={() => void load()}>
+              {t('common.tryAgain')}
+            </button>
+          </div>
+        </div>
+      ) : posts === null ? (
+        <p class="meta loading" role="status">
+          {t('common.loading')}
+        </p>
       ) : posts.length === 0 ? (
-        <div class="empty">
-          <p>{t('posts.empty')}</p>
-          <a class="button button-primary" href="/compose">
+        <div class="empty posts__panel">
+          <h2 class="empty__title">{t('posts.emptyTitle')}</h2>
+          <p class="copy">{t('posts.emptyText')}</p>
+          <a class="btn btn--primary" href="/compose">
             {t('posts.writeFirst')}
           </a>
         </div>
       ) : (
-        <ul class="post-list">
+        <ul class="postlist" aria-label={t('posts.listLabel')}>
           {posts.map((post) => (
-            <li key={post.id} class="post-item">
-              <div class="post-item-text">
-                <a class="post-item-title" href={`/${post.id}`} lang={post.lang}>
-                  {post.title || post.excerpt || t('common.untitled')}
-                </a>
-                <p class="hint">
-                  {t('posts.publishedOn', { date: formatDate(locale, post.createdAt) })} ·{' '}
-                  <span class="mono">/{post.id}</span>
-                </p>
-              </div>
-              <div class="post-item-actions">
-                <a class="button" href={`/${post.id}`}>
-                  {t('posts.open')}
-                </a>
-                <button
-                  type="button"
-                  class="button button-danger"
-                  disabled={busyId === post.id}
-                  onClick={() => void remove(post)}
+            <li key={post.id} class="postlist__item">
+              <a class="postlist__link" href={`/${post.id}`}>
+                <span
+                  class={
+                    post.title ? 'postlist__title' : 'postlist__title postlist__title--untitled'
+                  }
+                  lang={post.lang}
+                  dir={textDirection(post.lang)}
                 >
-                  {busyId === post.id ? t('posts.deleting') : t('posts.delete')}
-                </button>
-              </div>
+                  {post.title || truncate(post.excerpt, 100)}
+                </span>
+                <span class="postlist__meta">
+                  <span>{formatDate(locale, post.createdAt)}</span>
+                  <span class="mono">{shortLink(post.url)}</span>
+                  <span lang={post.lang}>{autonym(post.lang)}</span>
+                </span>
+              </a>
             </li>
           ))}
         </ul>
       )}
-      <section class="card account" aria-labelledby="account-title">
-        <h2 id="account-title">{t('posts.accountTitle')}</h2>
-        <div class="account-actions">
-          <button
-            type="button"
-            class="button"
-            disabled={downloading}
-            onClick={() => void download()}
-          >
-            {downloading ? t('posts.downloading') : t('posts.download')}
-          </button>
-          <button type="button" class="button button-danger" onClick={() => void deleteAccount()}>
-            {t('posts.deleteAccount')}
-          </button>
+
+      <h2 class="heading">{t('posts.accountTitle')}</h2>
+      <p class="meta account__text">{t('posts.downloadText')}</p>
+      <div class="actions actions--stack">
+        <button
+          type="button"
+          class="btn btn--secondary"
+          aria-busy={downloading ? 'true' : undefined}
+          aria-disabled={downloading ? 'true' : undefined}
+          onClick={() => void download()}
+        >
+          {downloadPart !== null
+            ? t('posts.downloadingPart', { part: downloadPart })
+            : downloading
+              ? t('posts.downloading')
+              : t('posts.download')}
+        </button>
+        <button type="button" class="btn btn--quiet" onClick={() => void signOut()}>
+          {t('posts.signOut')}
+        </button>
+        <button
+          type="button"
+          class="btn btn--danger actions__push"
+          onClick={() => {
+            setDeleteError(null);
+            setConfirmDelete(true);
+          }}
+        >
+          {t('posts.deleteAccount')}
+        </button>
+      </div>
+      {accountError && (
+        <div class="panel panel--error posts__panel" role="alert">
+          <p class="panel__text">{t(accountError)}</p>
         </div>
-      </section>
+      )}
+
+      <ConfirmDialog
+        open={confirmDelete}
+        danger
+        title={t('posts.deleteAccountTitle')}
+        text={t('posts.deleteAccountText')}
+        cancelLabel={t('posts.deleteAccountKeep')}
+        confirmLabel={t('posts.deleteAccountConfirm')}
+        busyLabel={t('posts.deleting')}
+        busy={deletingAccount}
+        error={deleteError ? t(deleteError) : null}
+        status={deletePending ? t('posts.deletingAccount') : null}
+        onCancel={() => setConfirmDelete(false)}
+        onConfirm={() => void deleteAccount()}
+      />
+    </>
+  );
+}
+
+function PostDeleted() {
+  const signedIn = useRequireSession();
+  const { t } = useApp();
+  useDocumentTitle(t('deleted.title'));
+  if (!signedIn) return null;
+  return (
+    <div class="state">
+      <h1 class="title">{t('deleted.title')}</h1>
+      <p class="copy">{t('deleted.text')}</p>
+      <div class="actions actions--stack">
+        <a class="btn btn--primary" href="/compose">
+          {t('deleted.write')}
+        </a>
+        <a class="btn btn--quiet" href="/posts">
+          {t('deleted.back')}
+        </a>
+      </div>
     </div>
   );
 }

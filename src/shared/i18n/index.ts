@@ -18,7 +18,7 @@ export const LOCALE_NAMES: Record<Locale, string> = {
   en: 'English',
   es: 'Español',
   fr: 'Français',
-  'pt-BR': 'Português (Brasil)',
+  'pt-BR': 'Português',
 };
 
 export const CATALOGS: Record<Locale, Catalog> = { en, es, fr, 'pt-BR': ptBR };

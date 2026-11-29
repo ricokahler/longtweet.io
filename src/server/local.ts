@@ -236,6 +236,15 @@ async function main() {
         });
       }
 
+      // In dev, /author.js is built from source on each request.
+      if (route.kind === 'file' && route.key === 'app/author.js' && vite) {
+        const { buildAuthorBundle } = await import('../../scripts/author-bundle');
+        return send(res, 200, await buildAuthorBundle(), {
+          'Content-Type': CONTENT_TYPES['.js'] ?? 'text/javascript',
+          'Cache-Control': 'no-cache',
+        });
+      }
+
       if (route.kind === 'file' && !vite) {
         const relative = route.key.slice('app/'.length);
         const body = await readClientFile(relative);

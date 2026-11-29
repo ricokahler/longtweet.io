@@ -1,0 +1,321 @@
+/*
+ * Long Tweet controls
+ * -------------------
+ * Buttons, panels, the link box, field errors, the toast and the dialog,
+ * from design/app.css. The app loads them, and so does /author.js, which
+ * brings the author controls to a post page (src/web/author/).
+ */
+
+/* ---- Buttons ----------------------------------------------------------- */
+
+.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-2);
+  min-block-size: var(--target);
+  padding: var(--space-2) 1.125rem;
+  border: var(--border) solid transparent;
+  border-radius: var(--radius-md);
+  background: transparent;
+  color: var(--ink);
+  font: var(--weight-medium) var(--text-sm) / 1.2 var(--font-sans);
+  text-align: center;
+  text-decoration: none;
+  cursor: pointer;
+  transition:
+    background-color var(--duration) var(--easing),
+    border-color var(--duration) var(--easing),
+    color var(--duration) var(--easing);
+}
+
+.btn--primary {
+  background: var(--ink);
+  color: var(--on-ink);
+}
+
+.btn--primary:hover {
+  background: var(--ink-hover);
+  color: var(--on-ink);
+}
+
+.btn--secondary {
+  border-color: var(--line);
+}
+
+.btn--secondary:hover {
+  border-color: var(--ink);
+  background: var(--paper-tint);
+  color: var(--ink);
+}
+
+.btn--quiet {
+  padding-inline: var(--space-3);
+  text-decoration-line: underline;
+  text-decoration-color: var(--rubric);
+  text-decoration-thickness: 0.08em;
+  text-underline-offset: 0.2em;
+}
+
+.btn--quiet:hover {
+  background: var(--paper-tint);
+  color: var(--ink);
+}
+
+.btn--danger {
+  border-color: var(--rubric);
+  color: var(--rubric);
+}
+
+.btn--danger:hover {
+  background: var(--rubric-tint);
+  color: var(--rubric-strong);
+}
+
+.btn--danger-solid {
+  background: var(--rubric);
+  color: var(--on-rubric);
+}
+
+.btn--danger-solid:hover {
+  background: var(--rubric-strong);
+  color: var(--on-rubric);
+}
+
+.btn--lg {
+  min-block-size: 3.25rem;
+  padding-inline: var(--space-5);
+  font-size: var(--text-md);
+}
+
+.btn--block {
+  inline-size: 100%;
+}
+
+.btn:disabled,
+.btn[aria-disabled='true'] {
+  border-color: var(--rule);
+  background: var(--paper-tint);
+  color: var(--ink-3);
+  cursor: not-allowed;
+}
+
+.btn:active:not(:disabled) {
+  transform: translateY(1px);
+}
+
+/* Buttons in a row wrap, and stack full width on small phones. */
+.actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-3);
+}
+
+.actions--end {
+  justify-content: flex-end;
+}
+
+.actions__push {
+  margin-inline-start: auto;
+}
+
+@media (max-width: 29.99rem) {
+  .actions--stack > .btn {
+    inline-size: 100%;
+  }
+
+  .actions--stack > .actions__push {
+    margin-inline-start: 0;
+  }
+}
+
+/* A busy button keeps its focus, so it is aria-disabled rather than disabled. */
+.btn[aria-busy='true'] {
+  cursor: progress;
+}
+
+/* ---- Field errors and icons -------------------------------------------- */
+
+.field-error {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-2);
+  color: var(--rubric);
+  font: var(--weight-medium) var(--text-xs) / var(--leading-ui) var(--font-sans);
+}
+
+.icon {
+  flex: none;
+  inline-size: 1em;
+  block-size: 1em;
+  margin-block-start: 0.25em;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.75;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+/* ---- Panels --------------------------------------------------------------
+   .panel          a plain framed block
+   .panel--private dashed frame: only the signed-in author sees this
+   .panel--error   something went wrong */
+
+.panel {
+  padding: var(--space-4);
+  border: var(--border) solid var(--rule);
+  border-radius: var(--radius-md);
+  background: var(--paper-raised);
+  font: var(--text-sm) / var(--leading-ui) var(--font-sans);
+}
+
+.panel--private {
+  border: var(--border) dashed var(--line);
+  background: var(--paper-tint);
+}
+
+.panel--error {
+  border-color: var(--rubric);
+  border-inline-start-width: 3px;
+  background: var(--rubric-tint);
+}
+
+.panel__title {
+  margin: 0 0 var(--space-1);
+  font: var(--weight-medium) var(--text-md) / var(--leading-snug) var(--font-sans);
+}
+
+.panel__text {
+  margin: 0;
+  color: var(--ink-2);
+}
+
+.panel--error .panel__text {
+  color: var(--ink);
+}
+
+.panel__actions {
+  margin-block-start: var(--space-4);
+}
+
+@media (min-width: 40rem) {
+  .panel {
+    padding: var(--space-4) var(--space-5);
+  }
+}
+
+/* The short link, shown whole and easy to copy. It wraps, it never truncates. */
+.linkbox {
+  display: flex;
+  align-items: stretch;
+  margin-block-start: var(--space-3);
+  border: var(--border) solid var(--line);
+  border-radius: var(--radius-md);
+  background: var(--paper-raised);
+  overflow: hidden;
+}
+
+.linkbox__url {
+  flex: 1;
+  min-inline-size: 0;
+  align-self: center;
+  padding: var(--space-2) var(--space-3);
+  font: 0.875rem / 1.4 var(--font-mono);
+  overflow-wrap: anywhere;
+}
+
+.linkbox .btn {
+  flex: none;
+  border-radius: 0;
+}
+
+/* ---- Toast ---------------------------------------------------------------- */
+
+.toast {
+  position: fixed;
+  inset-block-end: var(--space-4);
+  inset-inline: var(--space-4);
+  z-index: 20;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  max-inline-size: 24rem;
+  margin-inline: auto;
+  padding-block: var(--space-2);
+  padding-inline: var(--space-4) var(--space-2);
+  border-radius: var(--radius-lg);
+  background: var(--ink);
+  color: var(--on-ink);
+  font: var(--weight-medium) var(--text-sm) / 1.4 var(--font-sans);
+  box-shadow: var(--shadow);
+}
+
+.toast__close {
+  flex: none;
+  min-inline-size: var(--target);
+  min-block-size: var(--target);
+  padding-inline: var(--space-2);
+  border: 0;
+  border-radius: var(--radius-md);
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-decoration-line: underline;
+  text-underline-offset: 0.2em;
+  cursor: pointer;
+}
+
+.toast :focus-visible {
+  outline-color: var(--on-ink);
+}
+
+/* ---- Dialog ---------------------------------------------------------------- */
+
+.dialog {
+  inline-size: min(100% - 2rem, 28rem);
+  padding: var(--space-5);
+  border: var(--border) solid var(--line);
+  border-radius: var(--radius-lg);
+  background: var(--paper-raised);
+  color: var(--ink);
+  box-shadow: var(--shadow);
+}
+
+.dialog::backdrop {
+  background: var(--scrim);
+}
+
+.dialog__title {
+  margin: 0 0 var(--space-2);
+  font: var(--weight-bold) var(--text-xl) / var(--leading-snug) var(--font-serif);
+}
+
+.dialog__text {
+  margin: 0 0 var(--space-5);
+  color: var(--ink-2);
+  font: var(--text-sm) / 1.55 var(--font-sans);
+}
+
+/* The toast fades in over --duration. With reduced motion it simply appears. */
+
+.toast {
+  animation: toast-in var(--duration) var(--easing);
+}
+
+@keyframes toast-in {
+  from {
+    opacity: 0;
+  }
+}
+
+/* Dialog buttons: the safe choice first, the action last, at the end of the row. */
+
+.dialog .actions {
+  justify-content: flex-end;
+}
+
+.dialog .field-error {
+  margin-block: calc(var(--space-2) * -1) var(--space-4);
+}

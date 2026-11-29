@@ -74,6 +74,8 @@ const OPTIONS: sanitizeHtml.IOptions = {
   // Text inside removed script, style and similar elements is dropped too.
   nonTextTags: ['script', 'style', 'textarea', 'option', 'noscript', 'title', 'template', 'iframe'],
   transformTags: {
+    // The post title is the page's only first-level heading, as with Markdown.
+    h1: 'h2',
     a: (tagName, attribs) => ({ tagName, attribs: { ...attribs, rel: LINK_REL } }),
     img: (tagName, attribs): sanitizeHtml.Tag => {
       const src = attribs.src ?? '';

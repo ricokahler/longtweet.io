@@ -37,6 +37,7 @@ describe('routeRequest', () => {
     });
     expect(routeRequest('/favicon.svg')).toEqual({ kind: 'file', key: 'app/favicon.svg' });
     expect(routeRequest('/robots.txt')).toEqual({ kind: 'file', key: 'app/robots.txt' });
+    expect(routeRequest('/author.js')).toEqual({ kind: 'file', key: 'app/author.js' });
   });
 
   it('serves the allowlisted 2020 images from legacy/', () => {
@@ -185,6 +186,7 @@ describe('CloudFront viewer-request function', () => {
     ['/posts', '/app/index.html'],
     ['/assets/index-abc.js', '/app/assets/index-abc.js'],
     ['/favicon.svg', '/app/favicon.svg'],
+    ['/author.js', '/app/author.js'],
     ['/3hiz8afxa', '/posts/3hiz8afxa'],
   ])('rewrites %s to %s', (uri, expected) => {
     expect(runViewerRequest(uri)).toMatchObject({ uri: expected });
