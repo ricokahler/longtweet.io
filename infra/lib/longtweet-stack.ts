@@ -1,4 +1,3 @@
-import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { Aws, CfnOutput, Duration, RemovalPolicy, Stack, Tags, type StackProps } from 'aws-cdk-lib';
@@ -40,6 +39,9 @@ import {
 } from '../../src/shared/constants';
 
 const REPO_ROOT = fileURLToPath(new URL('../../', import.meta.url));
+
+/** Physical id of the health fixture custom resource. It must never depend on the page. */
+export const HEALTH_FIXTURE_RESOURCE_ID = 'longtweet-health-fixture-page';
 
 /** Tag key on every resource, with the stage name as value. */
 export const STAGE_TAG = 'longtweet:stage';
@@ -238,6 +240,18 @@ export class LongTweetStack extends Stack {
           this.bucket.arnForObjects(`${POSTS_PREFIX}*`),
           this.bucket.arnForObjects(`${CONTENT_PREFIX}*`),
         ],
+      }),
+    );
+    // Not for listing (the API never lists the bucket): S3 answers a request
+    // for a missing key with 404 only to callers that have s3:ListBucket, and
+    // with 403 otherwise. The API has to tell "gone" from "forbidden", for
+    // example when it confirms a deleted post's objects are gone. Key names
+    // are nothing it could not already learn from the table.
+    this.fn.addToRolePolicy(
+      new iam.PolicyStatement({
+        sid: 'TellMissingFromForbidden',
+        actions: ['s3:ListBucket'],
+        resources: [this.bucket.bucketArn],
       }),
     );
     this.fn.addToRolePolicy(
@@ -581,8 +595,16 @@ export class LongTweetStack extends Stack {
 
     // Uptime fixture ----------------------------------------------------------
     // A fixed post page at posts/healthchk, written at deploy time by a custom
-    // resource whose role may write that one key and nothing else. Health
+    // resource whose role may put that one key and nothing else. Health
     // checks that load /healthchk exercise the same path as every post.
+    //
+    // The resource keeps one physical id whatever the page says. CloudFormation
+    // treats a changed physical id as a replacement and then deletes the "old"
+    // resource; with an id derived from the page, that delete would remove the
+    // very key the update had just written. For the same reason there is no
+    // delete call at all: nothing this resource does can take the page away.
+    // A changed page still triggers an update, because the page is part of
+    // the resource's properties.
 
     const fixtureHtml = renderHealthFixture(
       knownSiteUrl ?? 'https://longtweet.invalid',
@@ -606,7 +628,7 @@ export class LongTweetStack extends Stack {
     fixtureRole.addToPolicy(
       new iam.PolicyStatement({
         sid: 'FixtureOnly',
-        actions: ['s3:PutObject', 's3:DeleteObject'],
+        actions: ['s3:PutObject'],
         resources: [this.bucket.arnForObjects(HEALTH_FIXTURE_KEY)],
       }),
     );
@@ -621,20 +643,12 @@ export class LongTweetStack extends Stack {
         ContentType: 'text/html; charset=utf-8',
         CacheControl: POST_CACHE_CONTROL,
       },
-      physicalResourceId: cr.PhysicalResourceId.of(
-        `healthchk-${createHash('sha256').update(fixtureHtml).digest('hex').slice(0, 16)}`,
-      ),
+      physicalResourceId: cr.PhysicalResourceId.of(HEALTH_FIXTURE_RESOURCE_ID),
       logging: cr.Logging.withDataHidden(),
     };
     new cr.AwsCustomResource(this, 'HealthFixture', {
       onCreate: putFixture,
       onUpdate: putFixture,
-      onDelete: {
-        service: 'S3',
-        action: 'deleteObject',
-        parameters: { Bucket: this.bucket.bucketName, Key: HEALTH_FIXTURE_KEY },
-        logging: cr.Logging.withDataHidden(),
-      },
       role: fixtureRole.withoutPolicyUpdates(),
       logGroup: fixtureLogs,
       installLatestAwsSdk: false,

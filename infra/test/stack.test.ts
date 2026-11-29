@@ -6,6 +6,8 @@ import { Match, Template } from 'aws-cdk-lib/assertions';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { DEPLOY_REGION, stackName, stageConfig, type StageConfig } from '../config';
 import { LongTweetStack } from '../lib/longtweet-stack';
+import { DeleteObjectCommand, PutObjectCommand } from '@aws-sdk/client-s3';
+import { fakeS3, type FakeS3 } from '../../tests/aws-fakes';
 import { isAllowed, resolve, type PolicyStatement } from './iam-eval';
 
 // CDK assertion tests: synthesize the stack and check the CloudFormation
@@ -272,8 +274,21 @@ describe('effective IAM grants', () => {
     expect(can('s3:DeleteObject', object('exports/a.zip'))).toBe(false);
     for (const key of ['app/index.html', 'legacy/x.png', 'other']) {
       expect(can('s3:PutObject', object(key)), key).toBe(false);
+      expect(can('s3:GetObject', object(key)), key).toBe(false);
+      expect(can('s3:DeleteObject', object(key)), key).toBe(false);
     }
-    expect(can('s3:ListBucket', bucketArn())).toBe(false);
+    // s3:ListBucket on this bucket, so S3 says 404 (not 403) for a missing
+    // key and the API can tell "gone" from "forbidden". No version access.
+    expect(can('s3:ListBucket', bucketArn())).toBe(true);
+    expect(can('s3:ListBucket', 'arn:aws:s3:::some-other-bucket')).toBe(false);
+    for (const action of [
+      's3:ListBucketVersions',
+      's3:GetObjectVersion',
+      's3:DeleteObjectVersion',
+    ]) {
+      expect(can(action, bucketArn()), action).toBe(false);
+      expect(can(action, object('posts/abc123xyz')), action).toBe(false);
+    }
     const logGroupArn = resolve(stack.resolve(stack.logGroup.logGroupArn) as unknown);
     expect(can('logs:PutLogEvents', `${logGroupArn}:log-stream:x`)).toBe(true);
     expect(can('logs:PutLogEvents', 'arn:aws:logs:us-east-1:123456789012:log-group:other:*')).toBe(
@@ -294,12 +309,13 @@ describe('effective IAM grants', () => {
     expect(role(id)?.Properties.ManagedPolicyArns).toBeUndefined();
   });
 
-  it('the health fixture writer can write and delete exactly posts/healthchk, nothing else', () => {
+  it('the health fixture writer can put exactly posts/healthchk, nothing else', () => {
     const id = stack.getLogicalId(stack.healthFixtureRole.node.defaultChild as never);
     const grants = grantsFor(id);
     const can = (action: string, resource: string) => isAllowed(grants, { action, resource });
     expect(can('s3:PutObject', object('posts/healthchk'))).toBe(true);
-    expect(can('s3:DeleteObject', object('posts/healthchk'))).toBe(true);
+    // It cannot remove the page, not even its own.
+    expect(can('s3:DeleteObject', object('posts/healthchk'))).toBe(false);
     for (const key of [
       'posts/healthchk2',
       'posts/abc123xyz',
@@ -334,19 +350,140 @@ describe('effective IAM grants', () => {
 });
 
 describe('health fixture', () => {
+  /** A custom resource property as the provider receives it: tokens filled in. */
+  function resolved(value: unknown): string {
+    if (typeof value === 'string') return value;
+    const node = value as { Ref?: string; 'Fn::Join'?: [string, unknown[]] };
+    if (node.Ref !== undefined) return 'site-bucket';
+    if (node['Fn::Join']) return node['Fn::Join'][1].map(resolved).join(node['Fn::Join'][0]);
+    throw new Error(`Unexpected token in a custom resource property: ${json(value)}`);
+  }
+
+  interface SdkCall {
+    service: string;
+    action: string;
+    parameters: { Bucket: string; Key: string; Body?: string; ContentType?: string };
+    physicalResourceId?: { id: string };
+  }
+
+  interface FixtureProps {
+    Create?: SdkCall;
+    Update?: SdkCall;
+    Delete?: SdkCall;
+  }
+
+  function fixtureProps(t: Template): FixtureProps {
+    const [, resource] = only(resourcesOfType(t, 'Custom::AWS'));
+    const call = (value: unknown) =>
+      value === undefined ? undefined : (JSON.parse(resolved(value)) as SdkCall);
+    return {
+      Create: call(resource.Properties.Create),
+      Update: call(resource.Properties.Update),
+      Delete: call(resource.Properties.Delete),
+    };
+  }
+
+  /**
+   * What CloudFormation does with a custom resource, as far as it matters
+   * here: it runs Create, later Update with the new properties, and when an
+   * update comes back with a different physical id it treats the update as a
+   * replacement and afterwards deletes the old resource (Delete, with the
+   * old properties). The calls run against a fake S3 bucket.
+   */
+  function cloudFormation(s3: FakeS3) {
+    const run = async (call: SdkCall | undefined): Promise<string | undefined> => {
+      if (!call) return undefined;
+      expect(call.service).toBe('S3');
+      if (call.action === 'putObject') await s3.client.send(new PutObjectCommand(call.parameters));
+      else if (call.action === 'deleteObject') {
+        await s3.client.send(new DeleteObjectCommand(call.parameters));
+      } else throw new Error(`Unexpected action ${call.action}`);
+      return call.physicalResourceId?.id;
+    };
+    let physicalId: string | undefined;
+    return {
+      create: async (props: FixtureProps) => {
+        physicalId = (await run(props.Create)) ?? 'generated-id';
+      },
+      update: async (before: FixtureProps, after: FixtureProps) => {
+        const next = (await run(after.Update)) ?? physicalId;
+        if (next !== physicalId) await run(before.Delete);
+        physicalId = next;
+      },
+    };
+  }
+
+  const page = (s3: FakeS3) =>
+    new TextDecoder().decode(s3.objects.get('posts/healthchk')?.body ?? new Uint8Array());
+
   it('writes the fixture page to posts/healthchk at deploy time, like a published post', () => {
-    const [, resource] = only(resourcesOfType(template, 'Custom::AWS'));
-    const create = json(resource.Properties.Create);
-    expect(create).toContain('\\"action\\":\\"putObject\\"');
-    expect(create).toContain('\\"Key\\":\\"posts/healthchk\\"');
-    expect(create).toContain('longtweet-health-fixture');
-    expect(create).toContain('noindex');
-    expect(create).toContain('text/html; charset=utf-8');
-    expect(create).toContain('s-maxage=31536000');
-    expect(json(resource.Properties.Update)).toBe(create);
-    expect(json(resource.Properties.Delete)).toContain('deleteObject');
-    // Redeploying the same page is a no-op; a changed page gets a new id.
-    expect(create).toMatch(/healthchk-[0-9a-f]{16}/);
+    const { Create, Update, Delete } = fixtureProps(template);
+    expect(Create).toMatchObject({
+      service: 'S3',
+      action: 'putObject',
+      parameters: {
+        Bucket: 'site-bucket',
+        Key: 'posts/healthchk',
+        ContentType: 'text/html; charset=utf-8',
+        CacheControl: 'public, max-age=0, must-revalidate, s-maxage=31536000',
+      },
+    });
+    expect(Create?.parameters.Body).toContain('longtweet-health-fixture');
+    expect(Create?.parameters.Body).toContain('noindex');
+    expect(Update).toEqual(Create);
+    // Nothing this resource does can remove the page.
+    expect(Delete).toBeUndefined();
+  });
+
+  it('keeps one physical id whatever the page says', () => {
+    const renamed = synth({ ...stageConfig('staging'), siteName: 'Another Name' }).template;
+    const before = fixtureProps(template);
+    const after = fixtureProps(renamed);
+    expect(after.Update?.parameters.Body).not.toBe(before.Update?.parameters.Body);
+    for (const call of [before.Create, before.Update, after.Create, after.Update]) {
+      expect(call?.physicalResourceId).toEqual({ id: 'longtweet-health-fixture-page' });
+    }
+  });
+
+  it('an update that changes the page leaves the new page in the bucket', async () => {
+    const before = fixtureProps(template);
+    const after = fixtureProps(
+      synth({ ...stageConfig('staging'), siteName: 'Another Name' }).template,
+    );
+    const s3 = fakeS3('site-bucket');
+    const stackUpdates = cloudFormation(s3);
+    await stackUpdates.create(before);
+    expect(page(s3)).toContain('Long Tweet');
+    await stackUpdates.update(before, after);
+    expect(s3.objects.has('posts/healthchk')).toBe(true);
+    expect(page(s3)).toBe(after.Update?.parameters.Body);
+    expect(page(s3)).toContain('Another Name');
+    // And back again.
+    await stackUpdates.update(after, before);
+    expect(page(s3)).toBe(before.Update?.parameters.Body);
+  });
+
+  it('(the same update with an id derived from the page, and a delete call, loses the page)', async () => {
+    // The design this replaced, to show the test above would catch it.
+    const withDerivedId = (props: FixtureProps, id: string): FixtureProps => ({
+      Create: props.Create && { ...props.Create, physicalResourceId: { id } },
+      Update: props.Update && { ...props.Update, physicalResourceId: { id } },
+      Delete: {
+        service: 'S3',
+        action: 'deleteObject',
+        parameters: { Bucket: 'site-bucket', Key: 'posts/healthchk' },
+      },
+    });
+    const before = withDerivedId(fixtureProps(template), 'healthchk-1111');
+    const after = withDerivedId(
+      fixtureProps(synth({ ...stageConfig('staging'), siteName: 'Another Name' }).template),
+      'healthchk-2222',
+    );
+    const s3 = fakeS3('site-bucket');
+    const stackUpdates = cloudFormation(s3);
+    await stackUpdates.create(before);
+    await stackUpdates.update(before, after);
+    expect(s3.objects.has('posts/healthchk')).toBe(false);
   });
 
   it('runs the custom resource as the one-key fixture role, with its own log group', () => {
@@ -440,6 +577,7 @@ describe('API Lambda', () => {
         's3:DeleteObject',
         's3:GetObject',
         's3:PutObject',
+        's3:ListBucket',
         'logs:CreateLogStream',
         'logs:PutLogEvents',
         's3:GetObject',
