@@ -7,7 +7,7 @@
 //   user-sessions/{userId}/{tokenHash}   UserSessionRecord (expires)
 //   posts/{postId}                       PostRecord
 //   user-posts/{userId}/{postId}         UserPostRecord
-//   x-login/{sha256(state)}              XLoginRecord (expires)
+//   x-login-used/{sha256(nonce)}         used X sign-in nonces (expire)
 //   BlobStore posts/{postId}             rendered post page (HTML)
 //   BlobStore content/{postId}.json      PostContent (JSON)
 //
@@ -72,6 +72,8 @@ export interface PostRecord {
   excerpt: string;
   /** Set for posts migrated from another system. */
   source?: PostSource;
+  /** Size of the stored body (content/{id}.json) in bytes; plans export parts. */
+  contentBytes?: number;
 }
 
 export interface PostContent {
@@ -86,13 +88,6 @@ export interface PostContent {
 
 export interface UserPostRecord {
   createdAt: string;
-}
-
-export interface XLoginRecord {
-  oauthToken: string;
-  /** The temporary request token secret, never the access token secret. */
-  oauthTokenSecret: string;
-  expiresAt: string;
 }
 
 export interface PostSummary {

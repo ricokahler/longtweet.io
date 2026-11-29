@@ -43,6 +43,7 @@ const KNOWN_ERRORS = new Set([
   'errors.network',
   'errors.account_deleting',
   'errors.forbidden',
+  'errors.busy',
 ]);
 
 type TokenGetter = () => string | null;
@@ -133,10 +134,13 @@ export const api = {
   deletePost: async (id: string) => {
     await request('DELETE', `/api/posts/${encodeURIComponent(id)}`);
   },
-  /** A short-lived link to a zip of all posts (the archive can be larger than an API response). */
-  exportPosts: (locale: string) =>
-    json<{ url: string; expiresAt: string; fileName: string }>(
+  /**
+   * A short-lived link to one part of the "download all" zip (archives can be
+   * larger than an API response, so they come in parts).
+   */
+  exportPart: (locale: string, part: number) =>
+    json<{ url: string; expiresAt: string; fileName: string; part: number; parts: number }>(
       'GET',
-      `/api/me/export?locale=${encodeURIComponent(locale)}`,
+      `/api/me/export?locale=${encodeURIComponent(locale)}&part=${part}`,
     ),
 };

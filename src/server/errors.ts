@@ -24,11 +24,12 @@ export const ERROR_CODES = [
   'internal',
   'account_deleting',
   'forbidden',
+  'busy',
 ] as const;
 
 export type ErrorCode = (typeof ERROR_CODES)[number];
 
-export type ErrorStatus = 400 | 401 | 403 | 404 | 409 | 413 | 429 | 500 | 502;
+export type ErrorStatus = 400 | 401 | 403 | 404 | 409 | 413 | 429 | 500 | 502 | 503;
 
 export class ApiError extends Error {
   readonly status: ErrorStatus;

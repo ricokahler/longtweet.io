@@ -51,3 +51,40 @@ export function buildExportZip(
   }
   return zipSync(files, { level: 6 });
 }
+
+/** Assumed body size for records written before contentBytes existed (a long post). */
+export const UNKNOWN_CONTENT_BYTES = 1024 * 1024;
+
+export interface ExportPartLimits {
+  maxPosts: number;
+  maxBytes: number;
+}
+
+/**
+ * Splits posts into export parts, oldest first, so part n is the same every
+ * time it is asked for. A part holds at most maxPosts posts and about
+ * maxBytes of content (a single larger post still gets its own part).
+ */
+export function planExportParts(posts: PostRecord[], limits: ExportPartLimits): PostRecord[][] {
+  const ordered = [...posts].sort((a, b) =>
+    a.createdAt === b.createdAt ? (a.id < b.id ? -1 : 1) : a.createdAt < b.createdAt ? -1 : 1,
+  );
+  const parts: PostRecord[][] = [];
+  let current: PostRecord[] = [];
+  let bytes = 0;
+  for (const post of ordered) {
+    const size = post.contentBytes ?? UNKNOWN_CONTENT_BYTES;
+    if (
+      current.length > 0 &&
+      (current.length >= limits.maxPosts || bytes + size > limits.maxBytes)
+    ) {
+      parts.push(current);
+      current = [];
+      bytes = 0;
+    }
+    current.push(post);
+    bytes += size;
+  }
+  if (current.length > 0) parts.push(current);
+  return parts;
+}

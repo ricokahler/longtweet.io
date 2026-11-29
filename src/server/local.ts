@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { getRequestListener } from '@hono/node-server';
 import { createFsStorage } from './adapters/fs';
 import { createApp, type RequestInfo, type RequestLike } from './app';
+import { deriveSealingKey } from './auth/sealed';
 import { noopInvalidator } from './cdn';
 import { baseConfigFromEnv, type AppConfig } from './config';
 import { createJsonLogger } from './logger';
@@ -53,6 +54,10 @@ const config: AppConfig = {
     ...(process.env.AUTH_ATTEMPTS_PER_WINDOW
       ? { authAttemptsPerWindow: Number(process.env.AUTH_ATTEMPTS_PER_WINDOW) }
       : {}),
+    // The end-to-end tests use tiny export parts to exercise multi-part downloads.
+    ...(process.env.EXPORT_PART_MAX_POSTS
+      ? { exportPartMaxPosts: Number(process.env.EXPORT_PART_MAX_POSTS) }
+      : {}),
   },
   x:
     process.env.X_CONSUMER_KEY && process.env.X_CONSUMER_SECRET
@@ -75,6 +80,12 @@ const app = createApp({
   cdn: noopInvalidator,
   logger: createJsonLogger({ stage: 'local' }),
   requestInfo: localRequestInfo,
+  // Sign in with X state stays valid across restarts when a secret is set.
+  ...(process.env.X_STATE_SECRET
+    ? { stateKey: deriveSealingKey(process.env.X_STATE_SECRET, 'x-login-state') }
+    : {}),
+  // Like the Lambda's HeadObject: the fixture page is in storage.
+  checkFixture: async () => (await storage.blobs.get(HEALTH_FIXTURE_KEY)) !== null,
 });
 const api = getRequestListener(app.fetch);
 
@@ -130,6 +141,14 @@ async function readClientFile(relative: string): Promise<Uint8Array | null> {
 type ViteServer = Awaited<ReturnType<typeof import('vite').createServer>>;
 
 async function main() {
+  // What the deploy's custom resource does on AWS: write the uptime fixture
+  // to posts/healthchk, where /healthchk reads it like any post.
+  await storage.blobs.put(
+    HEALTH_FIXTURE_KEY,
+    renderHealthFixture(config.siteUrl ?? `http://${host}:${port}`, config.siteName),
+    { contentType: 'text/html; charset=utf-8', cacheControl: POST_CACHE_CONTROL },
+  );
+
   let vite: ViteServer | undefined;
   if (dev) {
     const { createServer } = await import('vite');
@@ -171,14 +190,6 @@ async function main() {
         return send(res, 200, html, {
           'Content-Type': 'text/html; charset=utf-8',
           'Cache-Control': 'no-cache',
-        });
-      }
-
-      if (route.kind === 'post' && route.key === HEALTH_FIXTURE_KEY) {
-        return send(res, 200, renderHealthFixture(config.siteUrl ?? url.origin, config.siteName), {
-          'Content-Type': 'text/html; charset=utf-8',
-          'Cache-Control': POST_CACHE_CONTROL,
-          'X-Robots-Tag': ROBOTS_NOINDEX,
         });
       }
 

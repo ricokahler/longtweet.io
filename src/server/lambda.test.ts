@@ -5,7 +5,14 @@ import { mockClient } from 'aws-sdk-client-mock';
 import { describe, expect, it } from 'vitest';
 import { fakeDynamo } from '../../tests/aws-fakes';
 import { CloudFrontInvalidator } from './cdn';
-import { lambdaRequestInfo, loadOriginSecret, loadStageParameters } from './lambda';
+import { HeadObjectCommand, S3Client } from '@aws-sdk/client-s3';
+import {
+  fixtureCheck,
+  isScheduledEvent,
+  lambdaRequestInfo,
+  loadOriginSecret,
+  loadStageParameters,
+} from './lambda';
 import { S3ExportStore } from './exports';
 import { fakeS3 } from '../../tests/aws-fakes';
 import { DynamoRateLimiter, MemoryRateLimiter } from './rate-limit';
@@ -176,5 +183,38 @@ describe('S3ExportStore', () => {
     expect(url.searchParams.get('X-Amz-Expires')).toBe('300');
     expect(url.searchParams.get('X-Amz-Signature')).toMatch(/^[0-9a-f]{64}$/);
     expect(link.expiresAt).toBe(new Date(300_000).toISOString());
+  });
+});
+
+describe('fixtureCheck', () => {
+  it('heads exactly the fixture key and reports whether it is there', async () => {
+    const s3 = mockClient(S3Client);
+    s3.on(HeadObjectCommand).resolvesOnce({}).rejectsOnce(new Error('NotFound'));
+    const check = fixtureCheck(new S3Client({ region: 'us-east-1' }), 'site-bucket');
+    expect(await check()).toBe(true);
+    expect(await check()).toBe(false);
+    expect(s3.commandCalls(HeadObjectCommand).map((call) => call.args[0].input)).toEqual([
+      { Bucket: 'site-bucket', Key: 'posts/healthchk' },
+      { Bucket: 'site-bucket', Key: 'posts/healthchk' },
+    ]);
+    s3.restore();
+  });
+});
+
+describe('isScheduledEvent', () => {
+  it('recognizes only EventBridge schedules, never an HTTP request', () => {
+    expect(
+      isScheduledEvent({ source: 'aws.events', 'detail-type': 'Scheduled Event', detail: {} }),
+    ).toBe(true);
+    expect(isScheduledEvent({ version: '2.0', rawPath: '/api/health', headers: {} })).toBe(false);
+    expect(
+      isScheduledEvent({
+        version: '2.0',
+        rawPath: '/api/health',
+        headers: { source: 'aws.events', 'detail-type': 'Scheduled Event' },
+      }),
+    ).toBe(false);
+    expect(isScheduledEvent({ source: 'aws.events', 'detail-type': 'Other' })).toBe(false);
+    expect(isScheduledEvent(null)).toBe(false);
   });
 });

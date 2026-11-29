@@ -41,6 +41,8 @@ export default defineConfig({
       SITE_URL: E2E_BASE_URL,
       SIGNUPS: 'open',
       AUTH_ATTEMPTS_PER_WINDOW: '200',
+      // One post per export part, so the journey exercises multi-part downloads.
+      EXPORT_PART_MAX_POSTS: '1',
     },
   },
 });

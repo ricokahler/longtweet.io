@@ -104,6 +104,7 @@ export const fr: Catalog = {
   'posts.deleted': 'Publication supprimée.',
   'posts.download': 'Télécharger toutes les publications (.zip)',
   'posts.downloading': 'Préparation du téléchargement…',
+  'posts.downloadingPart': 'Préparation de la partie {part} sur {parts}…',
   'posts.accountTitle': 'Votre compte',
   'posts.deleteAccount': 'Supprimer mon compte',
   'posts.deleteAccountConfirm': {
@@ -200,5 +201,6 @@ export const fr: Catalog = {
   'errors.internal': 'Un problème est survenu de notre côté. Veuillez réessayer.',
   'errors.account_deleting': 'Ce compte est en cours de suppression.',
   'errors.forbidden': "Cette requête n'est pas autorisée.",
+  'errors.busy': 'Cela a pris trop de temps. Veuillez réessayer dans un instant.',
   'errors.network': 'Impossible de joindre le serveur. Vérifiez votre connexion et réessayez.',
 };

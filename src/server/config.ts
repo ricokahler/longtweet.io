@@ -13,6 +13,12 @@ export interface AppConfig {
     postsPerHour: number;
     authAttemptsPerWindow: number;
     authWindowMs: number;
+    /** "Download all" comes in parts of at most this many posts... */
+    exportPartMaxPosts: number;
+    /** ...and at most about this many bytes of post content. */
+    exportPartMaxBytes: number;
+    /** Building and uploading one part must finish within this time. */
+    exportPartBudgetMs: number;
   };
 }
 
@@ -20,6 +26,9 @@ export const DEFAULT_LIMITS: AppConfig['limits'] = {
   postsPerHour: 30,
   authAttemptsPerWindow: 10,
   authWindowMs: 10 * 60 * 1000,
+  exportPartMaxPosts: 200,
+  exportPartMaxBytes: 20 * 1024 * 1024,
+  exportPartBudgetMs: 10_000,
 };
 
 export function normalizeSiteUrl(value: string | undefined | null): string | null {

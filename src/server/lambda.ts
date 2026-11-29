@@ -1,16 +1,19 @@
 import { CloudFrontClient } from '@aws-sdk/client-cloudfront';
 import { DynamoDBClient } from '@aws-sdk/client-dynamodb';
-import { S3Client } from '@aws-sdk/client-s3';
+import { HeadObjectCommand, S3Client } from '@aws-sdk/client-s3';
 import { GetSecretValueCommand, SecretsManagerClient } from '@aws-sdk/client-secrets-manager';
 import { GetParametersCommand, SSMClient } from '@aws-sdk/client-ssm';
 import { handle, type LambdaContext, type LambdaEvent } from '@hono/aws-lambda';
 import { DynamoKeyValueStore } from './adapters/dynamodb';
 import { S3BlobStore } from './adapters/s3';
 import { createApp, type RequestInfo, type RequestLike } from './app';
+import { deriveSealingKey } from './auth/sealed';
 import type { XConsumer } from './auth/x';
 import { CloudFrontInvalidator, noopInvalidator } from './cdn';
 import { baseConfigFromEnv, normalizeSiteUrl, type AppConfig } from './config';
+import { sweepDeletions } from './accounts';
 import { S3ExportStore } from './exports';
+import { HEALTH_FIXTURE_KEY } from '../shared/routing';
 import { createJsonLogger } from './logger';
 import { DynamoRateLimiter } from './rate-limit';
 
@@ -60,7 +63,7 @@ function required(name: string): string {
 
 type LambdaBindings = { event: LambdaEvent; lambdaContext: LambdaContext };
 
-/** Reads the CloudFront origin secret from Secrets Manager, once per cold start. */
+/** Reads a secret string from Secrets Manager, once per cold start. */
 export async function loadOriginSecret(
   client: SecretsManagerClient,
   secretId: string,
@@ -84,6 +87,18 @@ export function lambdaRequestInfo(c: RequestLike): RequestInfo {
   return { requestId: env?.lambdaContext?.awsRequestId, ip };
 }
 
+/** Deep health: the uptime fixture page is in the bucket (HeadObject needs s3:GetObject on it). */
+export function fixtureCheck(s3: S3Client, bucket: string): () => Promise<boolean> {
+  return async () => {
+    try {
+      await s3.send(new HeadObjectCommand({ Bucket: bucket, Key: HEALTH_FIXTURE_KEY }));
+      return true;
+    } catch {
+      return false;
+    }
+  };
+}
+
 async function buildHandler() {
   const region = process.env.AWS_REGION;
   const tableName = required('TABLE_NAME');
@@ -91,9 +106,11 @@ async function buildHandler() {
   const stage = required('STAGE');
   const dynamo = new DynamoDBClient({ region });
   const s3 = new S3Client({ region });
-  const [params, originSecret] = await Promise.all([
+  const secrets = new SecretsManagerClient({ region });
+  const [params, originSecret, stateSecret] = await Promise.all([
     loadStageParameters(new SSMClient({ region }), required('SSM_PREFIX')),
-    loadOriginSecret(new SecretsManagerClient({ region }), required('ORIGIN_SECRET_ARN')),
+    loadOriginSecret(secrets, required('ORIGIN_SECRET_ARN')),
+    loadOriginSecret(secrets, required('STATE_SECRET_ARN')),
   ]);
   const base = baseConfigFromEnv(process.env);
   const config: AppConfig = {
@@ -107,18 +124,38 @@ async function buildHandler() {
         distributionId: params.runtime.distributionId,
       })
     : noopInvalidator;
+  const kv = new DynamoKeyValueStore({ client: dynamo, tableName });
+  const blobs = new S3BlobStore({ client: s3, bucket });
+  const logger = createJsonLogger({ stage });
   const app = createApp({
-    kv: new DynamoKeyValueStore({ client: dynamo, tableName }),
-    blobs: new S3BlobStore({ client: s3, bucket }),
+    kv,
+    blobs,
     exports: new S3ExportStore({ client: s3, bucket }),
+    checkFixture: fixtureCheck(s3, bucket),
     originSecret,
+    stateKey: deriveSealingKey(stateSecret, 'x-login-state'),
     rateLimiter: new DynamoRateLimiter({ client: dynamo, tableName }),
     cdn,
     config,
-    logger: createJsonLogger({ stage }),
+    logger,
     requestInfo: lambdaRequestInfo,
   });
-  return handle(app);
+  const sweep = async () => {
+    const started = Date.now();
+    const result = await sweepDeletions({ kv, blobs, cdn }, Date.now);
+    logger.log(result.failed > 0 ? 'error' : 'info', 'sweep', {
+      ...result,
+      durationMs: Date.now() - started,
+    });
+    return result;
+  };
+  return { http: handle(app), sweep };
+}
+
+/** EventBridge's scheduled events run the deletion sweeper instead of the API. */
+export function isScheduledEvent(event: unknown): boolean {
+  const e = event as { source?: unknown; 'detail-type'?: unknown } | null;
+  return e?.source === 'aws.events' && e['detail-type'] === 'Scheduled Event';
 }
 
 let handlerPromise: ReturnType<typeof buildHandler> | undefined;
@@ -129,6 +166,7 @@ export const handler = async (event: LambdaEvent, context: LambdaContext) => {
     handlerPromise = undefined;
     throw error;
   });
-  const appHandler = await handlerPromise;
-  return appHandler(event, context);
+  const built = await handlerPromise;
+  if (isScheduledEvent(event)) return built.sweep();
+  return built.http(event, context);
 };

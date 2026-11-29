@@ -36,13 +36,15 @@ export async function publishPost(
   content: PostContent,
 ): Promise<{ html: string; created: boolean }> {
   const html = renderPostPage({ post, content, siteUrl: site.siteUrl, siteName: site.siteName });
-  const created = await stores.kv.setIfAbsent<PostRecord>(postRecordKey(post.id), post);
+  const body = JSON.stringify(content);
+  const record: PostRecord = { ...post, contentBytes: new TextEncoder().encode(body).length };
+  const created = await stores.kv.setIfAbsent<PostRecord>(postRecordKey(post.id), record);
   if (!created) return { html, created: false };
   try {
     await stores.kv.set<UserPostRecord>(userPostKey(post.authorId, post.id), {
       createdAt: post.createdAt,
     });
-    await stores.blobs.put(contentKey(post.id), JSON.stringify(content), {
+    await stores.blobs.put(contentKey(post.id), body, {
       contentType: 'application/json; charset=utf-8',
     });
     await stores.blobs.put(pageKey(post.id), html, {

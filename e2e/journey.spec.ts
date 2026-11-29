@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 import http from 'node:http';
-import { expect, test, type Page } from '@playwright/test';
+import { expect, test, type Download, type Page } from '@playwright/test';
 import { strFromU8, unzipSync } from 'fflate';
 import { createFsStorage } from '../src/server/adapters/fs';
 import { publishPost } from '../src/server/posts/store';
@@ -131,12 +131,23 @@ test('my posts lists, downloads and deletes my posts', async ({ page }) => {
   const titles = page.locator('.post-item-title');
   await expect(titles).toHaveText(['Second post', 'First post']);
 
-  const downloadPromise = page.waitForEvent('download');
+  // The e2e server puts one post in each export part: two parts, downloaded
+  // one after the other.
+  const downloads: Download[] = [];
+  page.on('download', (download) => downloads.push(download));
   await page.getByRole('button', { name: 'Download all posts (.zip)' }).click();
-  const download = await downloadPromise;
-  expect(download.suggestedFilename()).toMatch(/^longtweet-e2e_.*\.zip$/);
-  // Check what is inside, not just that a file arrived.
-  const files = unzipSync(new Uint8Array(readFileSync(await download.path())));
+  await expect.poll(() => downloads.length, { timeout: 20_000 }).toBe(2);
+  expect(downloads.map((d) => d.suggestedFilename())).toEqual([
+    expect.stringMatching(/^longtweet-e2e_.*-part-1-of-2\.zip$/),
+    expect.stringMatching(/^longtweet-e2e_.*-part-2-of-2\.zip$/),
+  ]);
+  // Check what is inside, not just that files arrived.
+  const files: Record<string, Uint8Array> = {};
+  for (const download of downloads) {
+    const part = unzipSync(new Uint8Array(readFileSync(await download.path())));
+    expect(Object.keys(part)).toHaveLength(1);
+    Object.assign(files, part);
+  }
   const texts = Object.values(files).map((bytes) => strFromU8(bytes));
   expect(Object.keys(files)).toHaveLength(2);
   expect(
@@ -337,6 +348,10 @@ test('uptime checks: the health route and the fixture post page', async ({ reque
   const health = await request.get('/api/health');
   expect(health.status()).toBe(200);
   expect(await health.json()).toEqual({ ok: true, stage: 'local' });
+  // The deep check reads the table and the fixture page: only ok or not.
+  const deep = await request.get('/api/health?deep=1');
+  expect(deep.status()).toBe(200);
+  expect(await deep.text()).toBe('{"ok":true,"deep":"ok"}');
   const fixture = await request.get('/healthchk');
   expect(fixture.status()).toBe(200);
   expect(fixture.headers()['x-robots-tag']).toBe('noindex, nofollow');

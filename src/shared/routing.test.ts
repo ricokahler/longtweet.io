@@ -5,6 +5,7 @@ import {
   viewerRequestCode,
   viewerResponseCode,
 } from '../../infra/lib/edge-functions';
+import { renderNotFoundPage } from './render/not-found-page';
 import {
   APP_ROUTE_PATTERN,
   HEALTH_FIXTURE_KEY,
@@ -135,6 +136,8 @@ describe('routeRequest', () => {
   });
 });
 
+const NOT_FOUND_HTML = renderNotFoundPage('Long Tweet');
+
 // The CloudFront Functions are built from the same module. Run the built
 // code in a fresh JavaScript context, the way CloudFront would.
 
@@ -153,7 +156,7 @@ function runViewerRequest(
   uri: string,
   querystring: Record<string, unknown> = {},
 ): CfRequest | CfResponse {
-  const handler = runInNewContext(`${viewerRequestCode()}; handler;`) as (
+  const handler = runInNewContext(`${viewerRequestCode(NOT_FOUND_HTML)}; handler;`) as (
     event: unknown,
   ) => CfRequest | CfResponse;
   return handler({ request: { uri, method: 'GET', querystring, headers: {} } });
@@ -172,7 +175,8 @@ function runViewerResponse(uri: string): CfResponse {
 describe('CloudFront viewer-request function', () => {
   it('contains no import or export statements', () => {
     expect(routingModuleJs()).not.toMatch(/^\s*(export|import)\s/m);
-    expect(viewerRequestCode().length).toBeLessThan(10_240);
+    // CloudFront Functions are limited to 10 KB of code, 404 page included.
+    expect(new TextEncoder().encode(viewerRequestCode(NOT_FOUND_HTML)).length).toBeLessThan(10_240);
   });
 
   it.each<[string, string]>([
@@ -186,16 +190,24 @@ describe('CloudFront viewer-request function', () => {
     expect(runViewerRequest(uri)).toMatchObject({ uri: expected });
   });
 
-  it.each(['/content/abc.json', '/posts/3hiz8afxa', '/app/index.html', '/nope.txt', '/a/b/c'])(
-    'rewrites %s to a key that does not exist, so S3 answers 403 and CloudFront shows the 404 page',
-    (uri) => {
-      const result = runViewerRequest(uri) as CfRequest;
-      expect(result.uri).toBe('/app/__not_found__');
-    },
-  );
-
-  it('passes the error page path through for the 404 response', () => {
-    expect(runViewerRequest('/app/404.html')).toMatchObject({ uri: '/app/404.html' });
+  it.each([
+    '/content/abc.json',
+    '/posts/3hiz8afxa',
+    '/app/index.html',
+    '/app/404.html',
+    '/legacy/x.png',
+    '/exports/a.zip',
+    '/nope.txt',
+    '/a/b/c',
+  ])('answers %s with a generated 404 page, so S3 is never asked', (uri) => {
+    const result = runViewerRequest(uri) as CfResponse & {
+      body: { encoding: string; data: string };
+      uri?: string;
+    };
+    expect(result.uri).toBeUndefined();
+    expect(result.statusCode).toBe(404);
+    expect(result.headers['content-type']).toEqual({ value: 'text/html; charset=utf-8' });
+    expect(result.body).toEqual({ encoding: 'text', data: NOT_FOUND_HTML });
   });
 
   it('answers a trailing slash with a 301', () => {
@@ -219,8 +231,8 @@ describe('CloudFront viewer-request function', () => {
     );
   });
 
-  it('serves the uptime fixture from the app deploy', () => {
-    expect(runViewerRequest('/healthchk')).toMatchObject({ uri: '/app/healthchk.html' });
+  it('serves the uptime fixture from posts/, like any post', () => {
+    expect(runViewerRequest('/healthchk')).toMatchObject({ uri: '/posts/healthchk' });
   });
 
   it('matches routeRequest for every case', () => {
@@ -231,23 +243,18 @@ describe('CloudFront viewer-request function', () => {
       if (route.kind === 'app' || route.kind === 'file' || route.kind === 'post') {
         expect(result.uri).toBe(`/${route.key}`);
       } else {
-        expect(result.uri).toBe('/app/__not_found__');
+        expect((result as unknown as CfResponse).statusCode).toBe(404);
       }
     }
   });
 });
 
 describe('CloudFront viewer-response function', () => {
-  it('gives a direct request for the internal 404 page status 404', () => {
-    const response = runViewerResponse('/app/404.html');
-    expect(response.statusCode).toBe(404);
-  });
-
   it('marks the uptime fixture noindex, like every post', () => {
     expect(runViewerResponse('/healthchk').headers['x-robots-tag']).toEqual({
       value: 'noindex, nofollow',
     });
-    expect(runViewerResponse('/app/healthchk.html').headers['x-robots-tag']).toEqual({
+    expect(runViewerResponse('/posts/healthchk').headers['x-robots-tag']).toEqual({
       value: 'noindex, nofollow',
     });
   });

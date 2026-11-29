@@ -14,6 +14,7 @@ import {
 } from './accounts';
 import type { BlobStore, KeyValueStore } from './adapters/types';
 import { dummyPasswordHash, hashPassword, verifyPassword } from './auth/password';
+import { seal, unseal } from './auth/sealed';
 import {
   bearerToken,
   createSession,
@@ -42,7 +43,7 @@ import {
   type RandomBytes,
 } from './ids';
 import { silentLogger, type Logger } from './logger';
-import { buildExportZip } from './posts/export';
+import { buildExportZip, planExportParts } from './posts/export';
 import {
   deletePost,
   getPost,
@@ -66,7 +67,6 @@ import {
   type PostRecord,
   type PublicConfig,
   type UserRecord,
-  type XLoginRecord,
 } from '../shared/types';
 
 // The Long Tweet API: every /api/* route. The same app runs on AWS Lambda
@@ -100,6 +100,16 @@ export interface AppDeps {
    * header (CloudFront adds it), so API Gateway cannot be called directly.
    */
   originSecret?: string;
+  /**
+   * For GET /api/health?deep=1: checks that the uptime fixture page exists in
+   * the bucket (on AWS an S3 HeadObject). Defaults to "fine".
+   */
+  checkFixture?: () => Promise<boolean>;
+  /**
+   * 32-byte key that seals the X sign-in state (from Secrets Manager on AWS).
+   * Defaults to a random key per process, fine for tests and local use.
+   */
+  stateKey?: Uint8Array;
   logger?: Logger;
   fetch?: FetchLike;
   now?: () => number;
@@ -122,7 +132,23 @@ const HANDLE_PATTERN = /^[a-z0-9_]{3,30}$/;
 export const MAX_POST_BODY_BYTES = 2 * 1024 * 1024;
 const MAX_SMALL_BODY_BYTES = 16 * 1024;
 
-const xLoginKey = (state: string) => `x-login/${sha256Hex(state)}`;
+const xNonceKey = (nonce: string) => `x-login-used/${sha256Hex(nonce)}`;
+const X_STATE_PURPOSE = 'x-login-state-v1';
+
+/** What the X sign-in seals into the browser's state between start and callback. */
+interface SealedXState {
+  /** Request token. */
+  t: string;
+  /** Request token secret: only ever inside the sealed state. */
+  s: string;
+  /** Expiry, epoch ms. */
+  exp: number;
+  /** One-time nonce, recorded when the callback uses it. */
+  n: string;
+}
+const HEALTH_PROBE_KEY = 'health/probe';
+/** Deep health results are reused for this long per instance (Route 53 calls every few seconds). */
+export const DEEP_HEALTH_CACHE_MS = 10_000;
 
 function routeLabel(c: Context): string {
   const handlers = matchedRoutes(c).filter((route) => route.method !== 'ALL');
@@ -175,6 +201,7 @@ export function createApp(deps: AppDeps): Hono<AppEnv> {
   const requestInfo = (c: Context): RequestInfo =>
     getRequestInfo({ env: c.env as unknown, req: { header: (name) => c.req.header(name) } });
   const sessions: SessionDeps = { kv, now, random };
+  const stateKey = deps.stateKey ?? new Uint8Array(defaultRandomBytes(32));
   const accountStores = { kv, blobs, cdn };
   const localExports = deps.exports ? null : new LocalExportStore(blobs, kv, now, random);
   const exportStore: ExportStore = deps.exports ?? new LocalExportStore(blobs, kv, now, random);
@@ -271,9 +298,41 @@ export function createApp(deps: AppDeps): Hono<AppEnv> {
 
   // Public ----------------------------------------------------------------
 
-  // For uptime checks: no auth, one cheap read (a GetItem on a fixed key).
+  // Uptime checks, no auth.
+  //   /api/health          one GetItem on a fixed key; reports the stage
+  //   /api/health?deep=1   one GetItem and one HeadObject on posts/healthchk,
+  //                        at most once per 10 s per instance; 200
+  //                        {"ok":true,"deep":"ok"} only when both pass, else
+  //                        503 {"ok":false}, no details. Uptime checks match
+  //                        "deep":"ok", which the shallow answer never has.
+  let deepResult: { ok: boolean; at: number } | null = null;
+  let deepInFlight: Promise<boolean> | null = null;
+  function deepHealth(): Promise<boolean> {
+    if (deepResult && now() - deepResult.at < DEEP_HEALTH_CACHE_MS) {
+      return Promise.resolve(deepResult.ok);
+    }
+    deepInFlight ??= (async () => {
+      try {
+        await kv.get(HEALTH_PROBE_KEY);
+        return deps.checkFixture ? await deps.checkFixture() : true;
+      } catch {
+        return false;
+      }
+    })().then((ok) => {
+      deepResult = { ok, at: now() };
+      deepInFlight = null;
+      return ok;
+    });
+    return deepInFlight;
+  }
+
   app.get('/api/health', async (c) => {
-    await kv.get('health/probe');
+    if (c.req.query('deep') === '1') {
+      return (await deepHealth())
+        ? c.json({ ok: true, deep: 'ok' }, 200)
+        : c.json({ ok: false }, 503);
+    }
+    await kv.get(HEALTH_PROBE_KEY);
     return c.json({ ok: true, stage: config.stage });
   });
 
@@ -343,7 +402,6 @@ export function createApp(deps: AppDeps): Hono<AppEnv> {
   app.post('/api/auth/x/start', smallBody, async (c) => {
     if (!config.x) throw new ApiError(404, 'x_disabled');
     await limitAuth(c);
-    const state = newSecret(random);
     let request;
     try {
       request = await getRequestToken(fetchImpl, config.x, `${siteUrlFor(c)}/callback`);
@@ -351,12 +409,15 @@ export function createApp(deps: AppDeps): Hono<AppEnv> {
       if (error instanceof XAuthError) throw new ApiError(502, 'x_failed');
       throw error;
     }
-    const expiresAt = now() + X_LOGIN_TTL_MS;
-    await kv.set<XLoginRecord>(
-      xLoginKey(state),
-      { ...request, expiresAt: new Date(expiresAt).toISOString() },
-      { expiresAt },
-    );
+    // The request token and its secret travel sealed in the browser's state,
+    // never in the database. Only the nonce is stored, when it is used.
+    const sealedState: SealedXState = {
+      t: request.oauthToken,
+      s: request.oauthTokenSecret,
+      exp: now() + X_LOGIN_TTL_MS,
+      n: newSecret(random),
+    };
+    const state = seal(stateKey, X_STATE_PURPOSE, sealedState);
     return c.json({ state, authorizeUrl: authenticateUrl(request.oauthToken) });
   });
 
@@ -398,13 +459,26 @@ export function createApp(deps: AppDeps): Hono<AppEnv> {
     const oauthToken = optionalString(body, 'oauthToken');
     const oauthVerifier = optionalString(body, 'oauthVerifier');
     if (!state || !oauthToken || !oauthVerifier) throw new ApiError(400, 'bad_request');
-    // Atomic consume: of two simultaneous callbacks with the same state, only
-    // one gets the request token secret; the item is gone either way.
-    const login = await kv.take<XLoginRecord>(xLoginKey(state));
-    if (!login || !safeEqual(login.oauthToken, oauthToken)) throw new ApiError(400, 'x_failed');
+    const login = unseal<SealedXState>(stateKey, X_STATE_PURPOSE, state);
+    if (!login || login.exp <= now() || !safeEqual(login.t, oauthToken)) {
+      throw new ApiError(400, 'x_failed');
+    }
+    // Atomic consumption: the first callback records the nonce; any other
+    // callback with the same state (simultaneous or replayed) is refused.
+    const fresh = await kv.setIfAbsent(
+      xNonceKey(login.n),
+      { usedAt: new Date(now()).toISOString() },
+      { expiresAt: login.exp + 60_000 },
+    );
+    if (!fresh) throw new ApiError(400, 'x_failed');
     let identity: XIdentity;
     try {
-      identity = await completeSignIn(fetchImpl, config.x, login, oauthVerifier);
+      identity = await completeSignIn(
+        fetchImpl,
+        config.x,
+        { oauthToken: login.t, oauthTokenSecret: login.s },
+        oauthVerifier,
+      );
     } catch (error) {
       if (error instanceof XAuthError) throw new ApiError(502, 'x_failed');
       throw error;
@@ -439,15 +513,29 @@ export function createApp(deps: AppDeps): Hono<AppEnv> {
     const locale = isLocale(requested)
       ? requested
       : matchLocale(parseAcceptLanguage(c.req.header('Accept-Language')));
-    const posts = await listUserPosts(kv, user.id);
-    const entries = await mapLimit(posts, 8, async (post) => ({
-      post,
-      content: (await getPostContent(blobs, post.id)) ?? { markdown: '' },
-    }));
+    // Bounded work per request: the library is split into parts of at most
+    // exportPartMaxPosts posts and about exportPartMaxBytes of content, and
+    // each part must be read within exportPartBudgetMs. ?part=n picks one;
+    // the answer says how many there are.
+    const parts = planExportParts(await listUserPosts(kv, user.id), {
+      maxPosts: config.limits.exportPartMaxPosts,
+      maxBytes: config.limits.exportPartMaxBytes,
+    });
+    const total = Math.max(parts.length, 1);
+    const requestedPart = c.req.query('part');
+    const part = requestedPart === undefined ? 1 : Number(requestedPart);
+    if (!Number.isInteger(part) || part < 1 || part > total) throw new ApiError(400, 'bad_request');
+    const deadline = performance.now() + config.limits.exportPartBudgetMs;
+    const entries = await mapLimit(parts[part - 1] ?? [], 8, async (post) => {
+      if (performance.now() > deadline) throw new ApiError(503, 'busy');
+      return { post, content: (await getPostContent(blobs, post.id)) ?? { markdown: '' } };
+    });
+    if (performance.now() > deadline) throw new ApiError(503, 'busy');
     const zip = buildExportZip(entries, siteUrlFor(c), new Date(now()), locale);
-    const fileName = `longtweet-${user.handle.replace(/[^A-Za-z0-9_]/g, '')}-${nowIso().slice(0, 10)}.zip`;
+    const base = `longtweet-${user.handle.replace(/[^A-Za-z0-9_]/g, '')}-${nowIso().slice(0, 10)}`;
+    const fileName = total > 1 ? `${base}-part-${part}-of-${total}.zip` : `${base}.zip`;
     const link = await exportStore.save(zip, fileName);
-    return c.json({ ...link, fileName });
+    return c.json({ ...link, fileName, part, parts: total });
   });
 
   if (localExports) {

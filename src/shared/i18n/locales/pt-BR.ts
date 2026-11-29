@@ -105,6 +105,7 @@ export const ptBR: Catalog = {
   'posts.deleted': 'Publicação apagada.',
   'posts.download': 'Baixar todas as publicações (.zip)',
   'posts.downloading': 'Preparando o download…',
+  'posts.downloadingPart': 'Preparando a parte {part} de {parts}…',
   'posts.accountTitle': 'Sua conta',
   'posts.deleteAccount': 'Apagar minha conta',
   'posts.deleteAccountConfirm': {
@@ -199,5 +200,6 @@ export const ptBR: Catalog = {
   'errors.internal': 'Algo deu errado do nosso lado. Tente de novo.',
   'errors.account_deleting': 'Esta conta está sendo apagada.',
   'errors.forbidden': 'Esta requisição não é permitida.',
+  'errors.busy': 'Isso demorou demais. Tente de novo daqui a pouco.',
   'errors.network': 'Não conseguimos falar com o servidor. Confira sua conexão e tente de novo.',
 };

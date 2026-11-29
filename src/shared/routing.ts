@@ -89,11 +89,12 @@ export var POST_ID_PATTERN: RegExp = /^[A-Za-z0-9_-]{7,14}$/;
 
 export var APP_INDEX_KEY = 'app/index.html';
 
-// A synthetic post page for uptime checks: rendered by the same renderer at
-// build time and deployed with the app (so site deploys still never write
-// under posts/). Reserved, so no real post can take the id.
+// A synthetic post page for uptime checks, stored at posts/healthchk like any
+// post (a CDK custom resource writes it, with permission for that one key),
+// so a check that loads /healthchk exercises the same path readers use.
+// Reserved, so no real post can take the id.
 export var HEALTH_FIXTURE_ID = 'healthchk';
-export var HEALTH_FIXTURE_KEY = 'app/healthchk.html';
+export var HEALTH_FIXTURE_KEY = 'posts/healthchk';
 export var NOT_FOUND_KEY = 'app/404.html';
 export var POSTS_PREFIX = 'posts/';
 
@@ -169,14 +170,6 @@ export function routeRequest(uri: string): Route {
  */
 export function redirectLocation(path: string, query: string): string {
   return query ? path + '?' + query : path;
-}
-
-/**
- * True for the internal error page. CloudFront fetches it to answer 404s;
- * a viewer asking for it directly gets status 404 too.
- */
-export function isNotFoundPage(uri: string): boolean {
-  return uri === '/' + NOT_FOUND_KEY;
 }
 
 // Used by the SPA router so links to post pages do a full page load.
