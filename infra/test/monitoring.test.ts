@@ -34,6 +34,7 @@ interface AlarmMetric {
   Expression?: string;
   MetricStat?: {
     Stat: string;
+    Period: number;
     Metric: {
       Namespace: string;
       MetricName: string;
@@ -127,8 +128,12 @@ function dashboardBody(template: Template): string {
 }
 
 const HEALTH_ALARM_IDS = ['site-health-check', 'api-health-check'];
+const SWEEP_ALARM_IDS = ['deletion-sweep-failures', 'deletion-sweep-stalled'];
+/** Alarms where no data means something is down. */
+const MISSING_IS_FAILING = [...HEALTH_ALARM_IDS, 'deletion-sweep-stalled'];
 const ALARM_IDS = [
   ...HEALTH_ALARM_IDS,
+  ...SWEEP_ALARM_IDS,
   'lambda-errors',
   'lambda-throttles',
   'lambda-duration-near-timeout',
@@ -152,7 +157,7 @@ describe('Monitoring', () => {
       expect(alarm.AlarmDescription.length).toBeGreaterThan(120);
       // Health checks run all the time, so no data from them means failure.
       expect(alarm.TreatMissingData).toBe(
-        HEALTH_ALARM_IDS.includes(id) ? 'breaching' : 'notBreaching',
+        MISSING_IS_FAILING.includes(id) ? 'breaching' : 'notBreaching',
       );
       expect(alarm.AlarmActions).toEqual(topicRef);
       expect(alarm.OKActions).toEqual(topicRef);
@@ -442,6 +447,71 @@ describe('Monitoring', () => {
     });
   });
 
+  it('alarms on the deletion sweep from its log line: failures, a stuck job, no report', () => {
+    const { template } = synth();
+    template.hasResourceProperties('AWS::Logs::MetricFilter', {
+      LogGroupName: { Ref: Match.stringLikeRegexp('FnLogs') },
+      // Level "error" covers a failed job and a sweep that could not run.
+      FilterPattern: '{ ($.msg = "sweep") && ($.level = "error") }',
+      MetricTransformations: [
+        {
+          MetricNamespace: 'LongTweet/test',
+          MetricName: 'SweepFailures',
+          MetricValue: '1',
+          Unit: 'Count',
+        },
+      ],
+    });
+    template.hasResourceProperties('AWS::Logs::MetricFilter', {
+      // Every sweep that ran reports its oldest open deletion.
+      FilterPattern: '{ ($.msg = "sweep") && ($.oldestOpenSeconds >= 0) }',
+      MetricTransformations: [
+        {
+          MetricNamespace: 'LongTweet/test',
+          MetricName: 'SweepOldestOpenSeconds',
+          MetricValue: '$.oldestOpenSeconds',
+          Unit: 'Seconds',
+        },
+      ],
+    });
+    const failures = alarmByName(template, 'LongTweet-test-deletion-sweep-failures');
+    expect(
+      metricStats(failures).map(
+        (m) => `${m.Metric.Namespace}/${m.Metric.MetricName}:${m.Stat}:${m.Period}`,
+      ),
+    ).toEqual(['LongTweet/test/SweepFailures:Sum:900']);
+    expect(failures).toMatchObject({
+      Threshold: 1,
+      ComparisonOperator: 'GreaterThanOrEqualToThreshold',
+      EvaluationPeriods: 3,
+      DatapointsToAlarm: 2,
+      TreatMissingData: 'notBreaching',
+    });
+    const stalled = alarmByName(template, 'LongTweet-test-deletion-sweep-stalled');
+    expect(stalled).toMatchObject({
+      Threshold: 1,
+      EvaluationPeriods: 2,
+      DatapointsToAlarm: 2,
+      // No sweep report at all must fire, not stay quiet.
+      TreatMissingData: 'breaching',
+    });
+    expect(stalled.Metrics.find((m) => m.Expression)?.Expression).toBe(
+      'IF(FILL(runs, 0) < 1 OR FILL(oldest, 0) >= 3600, 1, 0)',
+    );
+    const stats = metricStats(stalled).map((m) => `${m.Metric.MetricName}:${m.Stat}`);
+    expect(stats.sort()).toEqual([
+      'SweepOldestOpenSeconds:Maximum',
+      'SweepOldestOpenSeconds:SampleCount',
+    ]);
+    expect(dashboardBody(template)).toContain('Deletion sweep: failed runs and oldest open');
+  });
+
+  it('can leave the deletion sweep alarms out', () => {
+    const { template } = synth({ deletionSweep: false });
+    template.resourceCountIs('AWS::Logs::MetricFilter', 1);
+    template.resourceCountIs('AWS::CloudWatch::Alarm', ALARM_IDS.length - SWEEP_ALARM_IDS.length);
+  });
+
   it('can leave the health checks out', () => {
     const { template } = synth({ healthChecks: false });
     template.resourceCountIs('AWS::Route53::HealthCheck', 0);
@@ -493,7 +563,9 @@ describe('monitorStack on the real app stack', () => {
       Math.round(timeout * 0.8),
     );
     // Publishes are counted from the stack's own log group.
-    const filter = onlyProps<{ LogGroupName: unknown }>(template, 'AWS::Logs::MetricFilter');
+    const filter = onlyProps<{ LogGroupName: unknown }>(template, 'AWS::Logs::MetricFilter', {
+      MetricTransformations: [Match.objectLike({ MetricName: 'Publishes' })],
+    });
     expect(filter.LogGroupName).toEqual({
       Ref: stack.getLogicalId(stack.logGroup.node.defaultChild as logs.CfnLogGroup),
     });

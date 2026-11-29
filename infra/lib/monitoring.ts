@@ -66,6 +66,27 @@ export const DEFAULT_PUBLISH_FILTER_PATTERN: logs.IFilterPattern = logs.FilterPa
 );
 
 /**
+ * The deletion sweep: a scheduled run of the API function every 15 minutes
+ * that finishes account deletions people asked for. It writes one line per
+ * run, {"msg":"sweep","finished":n,"pending":n,"failed":n,"deferred":n,
+ * "oldestOpenSeconds":n,...}, at level "error" when a job failed. When the
+ * sweep could not run at all, the line is level "error" with no counts.
+ * Two log metric filters turn that line into metrics; nothing about an
+ * account is recorded.
+ */
+export const SWEEP_FAILURE_FILTER_PATTERN: logs.IFilterPattern = logs.FilterPattern.all(
+  logs.FilterPattern.stringValue('$.msg', '=', 'sweep'),
+  logs.FilterPattern.stringValue('$.level', '=', 'error'),
+);
+/** Every sweep line that carries counts, which is every sweep that ran. */
+export const SWEEP_REPORT_FILTER_PATTERN: logs.IFilterPattern = logs.FilterPattern.all(
+  logs.FilterPattern.stringValue('$.msg', '=', 'sweep'),
+  logs.FilterPattern.numberValue('$.oldestOpenSeconds', '>=', 0),
+);
+/** A healthy deletion closes within a sweep or two; after this it is stuck. */
+export const SWEEP_STUCK_AFTER = Duration.hours(1);
+
+/**
  * The app's health fixture: a fixed page from the real post renderer, stored
  * at posts/healthchk like any post page (the app stack writes it on every
  * deploy) and served at /healthchk through the same CloudFront function and
@@ -139,6 +160,11 @@ export interface MonitoringProps {
    */
   readonly healthChecks?: boolean;
   /**
+   * Alarms on the scheduled deletion sweep, from its log line.
+   * @default true
+   */
+  readonly deletionSweep?: boolean;
+  /**
    * Monthly cost budget in US dollars. AWS Budgets tracks the whole AWS
    * account, so when stages share an account set it on one stage only.
    * @default no budget
@@ -170,6 +196,8 @@ export interface AlarmSpec {
 }
 
 const FIVE_MINUTES = Duration.minutes(5);
+/** The sweep runs every 15 minutes. */
+const SWEEP_PERIOD = Duration.minutes(15);
 
 export class Monitoring extends Construct {
   /** Alarm and budget notifications go here. */
@@ -180,6 +208,9 @@ export class Monitoring extends Construct {
   public readonly budget?: budgets.CfnBudget;
   /** Successful publishes, counted from the Lambda logs. */
   public readonly publishesMetric: cloudwatch.Metric;
+  /** Deletion sweep metrics from the log line; unset when deletionSweep is off. */
+  public readonly sweepFailuresMetric?: cloudwatch.Metric;
+  public readonly sweepOldestOpenMetric?: cloudwatch.Metric;
   /** Route 53 health checks, keyed by alarm id. */
   public readonly healthChecks: Record<string, route53.CfnHealthCheck> = {};
 
@@ -284,6 +315,35 @@ export class Monitoring extends Construct {
     const specs = buildAlarmSpecs(props, timeout);
     if (props.healthChecks ?? true) {
       specs.push(...this.createHealthChecks(props));
+    }
+    if (props.deletionSweep ?? true) {
+      const failures = new logs.MetricFilter(this, 'SweepFailuresFilter', {
+        logGroup,
+        filterPattern: SWEEP_FAILURE_FILTER_PATTERN,
+        metricNamespace: `LongTweet/${props.stage}`,
+        metricName: 'SweepFailures',
+        metricValue: '1',
+        unit: cloudwatch.Unit.COUNT,
+      });
+      const oldestOpen = new logs.MetricFilter(this, 'SweepOldestOpenFilter', {
+        logGroup,
+        filterPattern: SWEEP_REPORT_FILTER_PATTERN,
+        metricNamespace: `LongTweet/${props.stage}`,
+        metricName: 'SweepOldestOpenSeconds',
+        metricValue: '$.oldestOpenSeconds',
+        unit: cloudwatch.Unit.SECONDS,
+      });
+      this.sweepFailuresMetric = failures.metric({
+        statistic: cloudwatch.Stats.SUM,
+        period: SWEEP_PERIOD,
+        label: 'Failed sweep runs',
+      });
+      this.sweepOldestOpenMetric = oldestOpen.metric({
+        statistic: cloudwatch.Stats.MAXIMUM,
+        period: SWEEP_PERIOD,
+        label: 'Oldest open deletion (s)',
+      });
+      specs.push(...sweepAlarmSpecs(this.sweepFailuresMetric, this.sweepOldestOpenMetric));
     }
     for (const spec of specs) {
       this.alarms[spec.id] = this.createAlarm(spec);
@@ -635,19 +695,41 @@ export class Monitoring extends Construct {
       healthMetrics.length > 0
         ? new cloudwatch.GraphWidget({
             title: 'Health checks (1 = healthy)',
-            width: 12,
+            width: 8,
             height: h,
             left: healthMetrics,
             leftYAxis: { min: 0, max: 1 },
           })
         : new cloudwatch.TextWidget({
-            width: 12,
+            width: 8,
             height: h,
             markdown: '### Health checks\nHealth checks are off for this stage.',
           }),
+      this.sweepFailuresMetric && this.sweepOldestOpenMetric
+        ? new cloudwatch.GraphWidget({
+            title: 'Deletion sweep: failed runs and oldest open deletion',
+            width: 8,
+            height: h,
+            left: [this.sweepFailuresMetric],
+            right: [this.sweepOldestOpenMetric],
+            leftYAxis: { min: 0 },
+            rightYAxis: { min: 0 },
+            rightAnnotations: [
+              {
+                value: SWEEP_STUCK_AFTER.toSeconds(),
+                label: 'stuck',
+                color: cloudwatch.Color.RED,
+              },
+            ],
+          })
+        : new cloudwatch.TextWidget({
+            width: 8,
+            height: h,
+            markdown: '### Deletion sweep\nDeletion sweep alarms are off for this stage.',
+          }),
       new cloudwatch.GraphWidget({
         title: 'DynamoDB: throttled requests by operation',
-        width: 12,
+        width: 8,
         height: h,
         left: DYNAMODB_OPERATIONS.map((operation) =>
           table.metric('ThrottledRequests', {
@@ -801,6 +883,54 @@ export function buildAlarmSpecs(
       datapointsToAlarm: 2,
       reason:
         'System errors are failures on the AWS side. The SDK retries them, so one is noise; errors in two periods out of three point at a DynamoDB problem in the region. Check the AWS Health Dashboard.',
+    },
+  ];
+}
+
+/**
+ * Alarms on the deletion sweep. A deletion that never finishes is a broken
+ * promise to the person who asked, and nobody else would notice.
+ */
+export function sweepAlarmSpecs(
+  failures: cloudwatch.Metric,
+  oldestOpen: cloudwatch.Metric,
+): AlarmSpec[] {
+  const GTE = cloudwatch.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD;
+  const halfHour = Duration.minutes(30);
+  const stuckSeconds = SWEEP_STUCK_AFTER.toSeconds();
+  return [
+    {
+      id: 'deletion-sweep-failures',
+      title: 'Deletion sweep: failed in 2 of the last 3 fifteen-minute periods',
+      metric: failures.with({ statistic: cloudwatch.Stats.SUM, period: SWEEP_PERIOD }),
+      threshold: 1,
+      comparisonOperator: GTE,
+      evaluationPeriods: 3,
+      datapointsToAlarm: 2,
+      reason:
+        'The sweep runs every 15 minutes and logs at level "error" when a deletion job failed or when it could not run at all. One failed run can be a blip the next run fixes; failing in two periods out of three means account deletions are not completing.',
+    },
+    {
+      id: 'deletion-sweep-stalled',
+      title: `Deletion sweep: no report for an hour, or a deletion open for over ${SWEEP_STUCK_AFTER.toHours()} hour`,
+      metric: new cloudwatch.MathExpression({
+        // runs: sweep reports in the half hour (2 when healthy).
+        expression: `IF(FILL(runs, 0) < 1 OR FILL(oldest, 0) >= ${stuckSeconds}, 1, 0)`,
+        usingMetrics: {
+          runs: oldestOpen.with({ statistic: cloudwatch.Stats.SAMPLE_COUNT, period: halfHour }),
+          oldest: oldestOpen.with({ statistic: cloudwatch.Stats.MAXIMUM, period: halfHour }),
+        },
+        period: halfHour,
+        label: 'Deletion sweep stalled',
+      }),
+      threshold: 1,
+      comparisonOperator: GTE,
+      evaluationPeriods: 2,
+      datapointsToAlarm: 2,
+      // No report at all is the failure this alarm exists for.
+      treatMissingData: cloudwatch.TreatMissingData.BREACHING,
+      reason:
+        'A healthy deletion closes within a sweep or two, so one still open after an hour is stuck even if no run failed. The same alarm fires when no sweep has reported for an hour (the schedule is off, the function fails before it logs, or the table is unreachable); missing data counts as failing. It fires once right after a stage is first created, until the first sweeps report.',
     },
   ];
 }
