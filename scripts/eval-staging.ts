@@ -1,7 +1,7 @@
 import { randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
-import { chromium, type Browser, type Page } from '@playwright/test';
+import { chromium, type Browser, type BrowserContext } from '@playwright/test';
 import { POST_CSP } from '../src/shared/render/post-page';
 
 // Live eval: the real writer and reader journey against a deployed stage,
@@ -20,6 +20,53 @@ import { POST_CSP } from '../src/shared/render/post-page';
 //    raw tool output.
 // Writes a JSON trace to eval-results/.
 
+/**
+ * Keeps a browser context on one origin. Playwright routes only the first
+ * URL of a redirect chain (the browser follows a fulfilled 3xx on its own,
+ * unrouted), so every request is fetched here hop by hop with redirects off:
+ * each Location is checked, and only the final response reaches the page. A
+ * request for, or a redirect to, another origin is aborted.
+ */
+export async function guardOrigin(
+  context: BrowserContext,
+  origin: string,
+  onBlocked: (origin: string) => void,
+): Promise<void> {
+  await context.route('**/*', async (route) => {
+    const request = route.request();
+    let url = new URL(request.url());
+    let method = request.method();
+    let postData = request.postDataBuffer() ?? undefined;
+    for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
+      if (url.origin !== origin) {
+        onBlocked(url.origin);
+        await route.abort('blockedbyclient');
+        return;
+      }
+      const response = await route.fetch({
+        url: url.href,
+        method,
+        postData,
+        maxRedirects: 0,
+      });
+      const status = response.status();
+      const location = response.headers().location;
+      if (status < 300 || status >= 400 || !location) {
+        await route.fulfill({ response });
+        return;
+      }
+      url = new URL(location, url);
+      // Like a browser: 303, and 301/302 after a POST, continue as GET.
+      if (status === 303 || ((status === 301 || status === 302) && method === 'POST')) {
+        method = 'GET';
+        postData = undefined;
+      }
+    }
+    await route.abort('failed');
+  });
+}
+
+const MAX_REDIRECTS = 10;
 const REFUSED_HOSTS = new Set(['longtweet.io', 'www.longtweet.io', 'api.longtweet.io']);
 const PAGE_BUDGET_BYTES = 10 * 1024;
 const POLL_INTERVAL_MS = 5_000;
@@ -156,7 +203,14 @@ export async function runEval(base: URL, stage: string, outDir = 'eval-results')
   const title = `Long Tweet eval ${runId}`;
   const at = (p: string) => new URL(p, base).toString();
   // Objects, so values set inside step callbacks are visible afterwards.
-  const account: { created: boolean; token: string | null } = { created: false, token: null };
+  // The sign-up attempt is recorded before the click, so cleanup can recover
+  // (by signing in with these credentials, kept only in memory) even if the
+  // result was ambiguous. The password never goes into the trace.
+  const account: { attempted: boolean; created: boolean; token: string | null } = {
+    attempted: false,
+    created: false,
+    token: null,
+  };
   const post: { id: string | null } = { id: null };
   let browser: Browser | undefined;
 
@@ -190,20 +244,6 @@ export async function runEval(base: URL, stage: string, outDir = 'eval-results')
     if (!ok) throw new StepError('content', `${name} failed`);
   }
 
-  async function guardOrigin(page: Page): Promise<void> {
-    // Every request the browser makes must stay on the stage's origin,
-    // including navigations and redirects.
-    await page.route('**/*', async (route) => {
-      const url = new URL(route.request().url());
-      if (url.origin === base.origin || url.protocol === 'data:' || url.protocol === 'blob:') {
-        await route.continue();
-      } else {
-        trace.blockedRequests.push(url.origin);
-        await route.abort('blockedbyclient');
-      }
-    });
-  }
-
   try {
     await step('check the target reports the expected stage', 'wrong-stage', async (r) => {
       r.url = at('/api/config');
@@ -224,8 +264,10 @@ export async function runEval(base: URL, stage: string, outDir = 'eval-results')
     });
 
     browser = await chromium.launch({ executablePath: chromiumPath() });
-    const page = await (await browser.newContext()).newPage();
-    await guardOrigin(page);
+    // No service workers: they could fetch outside the routing below.
+    const context = await browser.newContext({ serviceWorkers: 'block' });
+    await guardOrigin(context, base.origin, (origin) => trace.blockedRequests.push(origin));
+    const page = await context.newPage();
 
     await step('open home page', 'unreachable', async (r) => {
       r.url = at('/');
@@ -247,6 +289,7 @@ export async function runEval(base: URL, stage: string, outDir = 'eval-results')
       const signUp = page.waitForResponse(
         (response) => new URL(response.url()).pathname === '/api/auth/local/sign-up',
       );
+      account.attempted = true;
       await page.locator('form').getByRole('button', { name: 'Create account' }).click();
       const response = await signUp;
       r.status = response.status();
@@ -363,12 +406,13 @@ export async function runEval(base: URL, stage: string, outDir = 'eval-results')
 
   /** Deletes the throwaway account, signing in again if the token was lost. */
   async function cleanup(): Promise<void> {
-    if (!account.created && !account.token) return;
+    if (!account.attempted) return;
     trace.cleanup.attempted = true;
     try {
       let token = account.token;
       trace.cleanup.via = 'session';
       if (!token) {
+        // Ambiguous sign-up: find out by signing in with the same credentials.
         trace.cleanup.via = 'sign-in';
         const signIn = await originFetch(at('/api/auth/local/sign-in'), {
           method: 'POST',
@@ -378,6 +422,11 @@ export async function runEval(base: URL, stage: string, outDir = 'eval-results')
         if (signIn.ok) {
           const body = (await signIn.json()) as { token?: unknown };
           token = typeof body.token === 'string' ? body.token : null;
+        } else if (signIn.status === 401 && !account.created) {
+          // The account was never created: nothing to clean up.
+          trace.cleanup.ok = true;
+          trace.cleanup.status = 401;
+          return;
         }
       }
       if (!token) throw new StepError('cleanup', 'Could not get a session to delete the account');

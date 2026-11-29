@@ -92,7 +92,9 @@ export function checkSafety(options: Options, env: NodeJS.ProcessEnv = process.e
   if (options.command === 'deploy' && env[PRODUCTION_MARKER] !== 'yes') {
     throw new Error(
       'Production is only deployed by the manual promote workflow ' +
-        '(it sets LONGTWEET_ALLOW_PRODUCTION_DEPLOY=yes). Use --stage staging or a dev stage.',
+        '(it sets LONGTWEET_ALLOW_PRODUCTION_DEPLOY=yes). Use --stage staging or a dev stage. ' +
+        'In AWS, the production account trusts only the promote role; see ' +
+        'docs/runbook.md#one-time-setup and #promote.',
     );
   }
 }
