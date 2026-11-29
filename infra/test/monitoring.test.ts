@@ -128,9 +128,15 @@ function dashboardBody(template: Template): string {
 }
 
 const HEALTH_ALARM_IDS = ['site-health-check', 'api-health-check'];
-const SWEEP_ALARM_IDS = ['deletion-sweep-failures', 'deletion-sweep-stalled'];
+const SWEEP_ALARM_IDS = [
+  'deletion-sweep-failures',
+  'deletion-sweep-stuck',
+  'deletion-sweep-no-report',
+];
 /** Alarms where no data means something is down. */
-const MISSING_IS_FAILING = [...HEALTH_ALARM_IDS, 'deletion-sweep-stalled'];
+const MISSING_IS_FAILING = [...HEALTH_ALARM_IDS, 'deletion-sweep-no-report'];
+/** Alarms that keep their state through a gap in data. */
+const MISSING_KEEPS_STATE = ['deletion-sweep-stuck'];
 const ALARM_IDS = [
   ...HEALTH_ALARM_IDS,
   ...SWEEP_ALARM_IDS,
@@ -157,7 +163,11 @@ describe('Monitoring', () => {
       expect(alarm.AlarmDescription.length).toBeGreaterThan(120);
       // Health checks run all the time, so no data from them means failure.
       expect(alarm.TreatMissingData).toBe(
-        MISSING_IS_FAILING.includes(id) ? 'breaching' : 'notBreaching',
+        MISSING_IS_FAILING.includes(id)
+          ? 'breaching'
+          : MISSING_KEEPS_STATE.includes(id)
+            ? 'ignore'
+            : 'notBreaching',
       );
       expect(alarm.AlarmActions).toEqual(topicRef);
       expect(alarm.OKActions).toEqual(topicRef);
@@ -487,22 +497,31 @@ describe('Monitoring', () => {
       DatapointsToAlarm: 2,
       TreatMissingData: 'notBreaching',
     });
-    const stalled = alarmByName(template, 'LongTweet-test-deletion-sweep-stalled');
-    expect(stalled).toMatchObject({
+    // One report of a deletion open over an hour fires it; a gap keeps it on.
+    const stuck = alarmByName(template, 'LongTweet-test-deletion-sweep-stuck');
+    expect(metricStats(stuck).map((m) => `${m.Metric.MetricName}:${m.Stat}:${m.Period}`)).toEqual([
+      'SweepOldestOpenSeconds:Maximum:900',
+    ]);
+    expect(stuck).toMatchObject({
+      Threshold: 3600,
+      ComparisonOperator: 'GreaterThanThreshold',
+      EvaluationPeriods: 1,
+      DatapointsToAlarm: 1,
+      TreatMissingData: 'ignore',
+    });
+    // The heartbeat: no sweep report in four fifteen-minute periods fires it.
+    const noReport = alarmByName(template, 'LongTweet-test-deletion-sweep-no-report');
+    expect(
+      metricStats(noReport).map((m) => `${m.Metric.MetricName}:${m.Stat}:${m.Period}`),
+    ).toEqual(['SweepOldestOpenSeconds:SampleCount:900']);
+    expect(noReport).toMatchObject({
       Threshold: 1,
-      EvaluationPeriods: 2,
-      DatapointsToAlarm: 2,
+      ComparisonOperator: 'LessThanThreshold',
+      EvaluationPeriods: 4,
+      DatapointsToAlarm: 4,
       // No sweep report at all must fire, not stay quiet.
       TreatMissingData: 'breaching',
     });
-    expect(stalled.Metrics.find((m) => m.Expression)?.Expression).toBe(
-      'IF(FILL(runs, 0) < 1 OR FILL(oldest, 0) >= 3600, 1, 0)',
-    );
-    const stats = metricStats(stalled).map((m) => `${m.Metric.MetricName}:${m.Stat}`);
-    expect(stats.sort()).toEqual([
-      'SweepOldestOpenSeconds:Maximum',
-      'SweepOldestOpenSeconds:SampleCount',
-    ]);
     expect(dashboardBody(template)).toContain('Deletion sweep: failed runs and oldest open');
   });
 

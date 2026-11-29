@@ -896,7 +896,6 @@ export function sweepAlarmSpecs(
   oldestOpen: cloudwatch.Metric,
 ): AlarmSpec[] {
   const GTE = cloudwatch.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD;
-  const halfHour = Duration.minutes(30);
   const stuckSeconds = SWEEP_STUCK_AFTER.toSeconds();
   return [
     {
@@ -911,26 +910,35 @@ export function sweepAlarmSpecs(
         'The sweep runs every 15 minutes and logs at level "error" when a deletion job failed or when it could not run at all. One failed run can be a blip the next run fixes; failing in two periods out of three means account deletions are not completing.',
     },
     {
-      id: 'deletion-sweep-stalled',
-      title: `Deletion sweep: no report for an hour, or a deletion open for over ${SWEEP_STUCK_AFTER.toHours()} hour`,
-      metric: new cloudwatch.MathExpression({
-        // runs: sweep reports in the half hour (2 when healthy).
-        expression: `IF(FILL(runs, 0) < 1 OR FILL(oldest, 0) >= ${stuckSeconds}, 1, 0)`,
-        usingMetrics: {
-          runs: oldestOpen.with({ statistic: cloudwatch.Stats.SAMPLE_COUNT, period: halfHour }),
-          oldest: oldestOpen.with({ statistic: cloudwatch.Stats.MAXIMUM, period: halfHour }),
-        },
-        period: halfHour,
-        label: 'Deletion sweep stalled',
-      }),
+      id: 'deletion-sweep-stuck',
+      title: `Deletion sweep: a deletion open for over ${SWEEP_STUCK_AFTER.toHours()} hour`,
+      metric: oldestOpen.with({ statistic: cloudwatch.Stats.MAXIMUM, period: SWEEP_PERIOD }),
+      threshold: stuckSeconds,
+      comparisonOperator: cloudwatch.ComparisonOperator.GREATER_THAN_THRESHOLD,
+      // One report is enough: the deletion may close before the next one.
+      evaluationPeriods: 1,
+      datapointsToAlarm: 1,
+      // A period without a report keeps the current state, so a stuck
+      // deletion stays in alarm until a sweep reports it closed. No reports
+      // at all is deletion-sweep-no-report's job.
+      treatMissingData: cloudwatch.TreatMissingData.IGNORE,
+      reason:
+        'A healthy deletion closes within a sweep or two, so one still open after an hour is stuck even if no run failed. A single sweep report over the hour fires it, and it stays on until a sweep reports the deletion closed.',
+    },
+    {
+      id: 'deletion-sweep-no-report',
+      title: 'Deletion sweep: no sweep report for an hour',
+      // Present only when a sweep reported, so missing data is the signal.
+      metric: oldestOpen.with({ statistic: cloudwatch.Stats.SAMPLE_COUNT, period: SWEEP_PERIOD }),
       threshold: 1,
-      comparisonOperator: GTE,
-      evaluationPeriods: 2,
-      datapointsToAlarm: 2,
-      // No report at all is the failure this alarm exists for.
+      comparisonOperator: cloudwatch.ComparisonOperator.LESS_THAN_THRESHOLD,
+      // Four fifteen-minute periods in a row, so a run that lands late in
+      // its period, or a period still in progress, does not fire it.
+      evaluationPeriods: 4,
+      datapointsToAlarm: 4,
       treatMissingData: cloudwatch.TreatMissingData.BREACHING,
       reason:
-        'A healthy deletion closes within a sweep or two, so one still open after an hour is stuck even if no run failed. The same alarm fires when no sweep has reported for an hour (the schedule is off, the function fails before it logs, or the table is unreachable); missing data counts as failing. It fires once right after a stage is first created, until the first sweeps report.',
+        'The heartbeat. Every sweep that runs reports, every 15 minutes. No report for an hour means the schedule is off, the function fails before it logs, or the table is unreachable, and deletions are not being finished; missing data counts as failing. It fires once right after a stage is first created, until the first sweep reports.',
     },
   ];
 }

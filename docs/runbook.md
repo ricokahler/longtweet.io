@@ -145,13 +145,13 @@ Once for the repository:
 The jobs that hold AWS credentials run only three things, all from `.github/` on the workflow's commit:
 
 - `scripts/check-production-environment.sh`: the production environment still has its protection (promote only).
-- `scripts/validate-cloud-assembly.mjs`: the build job's output is safe to deploy. A CDK asset manifest can tell the CLI to run a command or build a Docker image; the validator refuses those, any path or symlink that leaves the assembly, another stack or other roles, and any manifest schema version or key it does not know.
+- `scripts/validate-cloud-assembly.mjs`: the build job's output is safe to deploy. A CDK asset manifest can tell the CLI to run a command or build a Docker image; the validator refuses those, legacy `aws:cdk:asset` stack metadata (which the CLI also turns into file or Docker assets) and any metadata type it does not know, any path or symlink that leaves the assembly, another stack or other roles, and any manifest schema version or key it does not know. It also binds the template to the bytes it checked: the template's S3 object key must be the sha256 of the template file, as CDK names it, so the CLI cannot deploy another object that is already in the bucket.
 - `cdk-cli/`: a `package.json` and `package-lock.json` that pin the CDK CLI by exact version and integrity hash. `npm ci` there fails if the downloaded package does not match.
 
 Two upgrades need a matching change, and a unit test fails until it is made:
 
 - **Upgrading `aws-cdk`** in the root `package.json`: set the same version in `.github/cdk-cli/package.json` and run `npm install --package-lock-only --ignore-scripts` in that folder.
-- **A new cloud assembly schema version** (the validator says "unexpected manifest schema version"): read what changed in the CDK release notes, check the validator still covers every asset source type, then add the version to `EXPECTED_SCHEMA_VERSIONS`. Keep the old one while commits built with it may still be promoted.
+- **A new cloud assembly schema version** (the validator says "unexpected manifest schema version"): read what changed in the CDK release notes, check the validator still covers every asset source type, then add the version to `EXPECTED_SCHEMA_VERSIONS`. A new metadata type ("unexpected metadata type") works the same way: add it to `METADATA_TYPES` only if the CLI just prints or records it. Keep the old one while commits built with it may still be promoted.
 
 ## Promote
 
@@ -339,13 +339,23 @@ The deletion sweep failed in 2 of the last 3 fifteen-minute periods. The sweep i
 3. `failed` above 0 with `failures` naming S3 or CloudFront errors: the sweep cannot delete pages or clear the CDN copy. Check the function role's permissions from the last deploy; roll back if a deploy caused it.
 4. The sweep retries on its own every 15 minutes; the alarm clears when the jobs finish. Nothing has to be re-queued by hand.
 
-### deletion-sweep-stalled
+### deletion-sweep-stuck
 
-No sweep has reported for an hour, or a deletion has been open for over an hour (a healthy one closes within a sweep or two). Missing data counts as failing. This alarm also fires once right after a stage is first created, and clears when the first sweeps report.
+A sweep reported a deletion open for over an hour. A healthy one closes within a sweep or two. One report is enough, and the alarm stays on until a sweep reports that deletion closed (a period with no report keeps it on; no reports at all is deletion-sweep-no-report).
 
-1. Run the query above. No lines in the last hour: the schedule is not invoking the function. EventBridge, Rules, the `LongTweet-<stage>-DeletionSweeper...` rule must be enabled, and its metrics show invocations; then follow lambda-errors and lambda-throttles.
-2. Lines with a growing `oldestOpenSeconds` and `pending` or `deferred` above 0 but no failures: one deletion is stuck without erroring. The dashboard's "Deletion sweep" widget shows since when. Look for a very large account (many posts take several sweeps; that is fine as long as `finished` keeps moving) or a job the sweep keeps deferring.
-3. If a deploy caused it, roll back; the open jobs are kept in the table and the next sweep picks them up.
+1. Run the query above. A growing `oldestOpenSeconds` with `pending` or `deferred` above 0 but no failures: one deletion is stuck without erroring. The dashboard's "Deletion sweep" widget shows since when.
+2. Look for a very large account (many posts take several sweeps; that is fine as long as `finished` keeps moving) or a job the sweep keeps deferring.
+3. `failed` above 0: follow deletion-sweep-failures.
+4. If a deploy caused it, roll back; the open jobs are kept in the table and the next sweep picks them up.
+
+### deletion-sweep-no-report
+
+No sweep has reported in four fifteen-minute periods in a row (an hour). Missing data counts as failing. This alarm also fires once right after a stage is first created, and clears when the first sweep reports.
+
+1. Run the query above. No lines in the last hour: the schedule is not invoking the function, or the function fails before it logs.
+2. EventBridge, Rules: the `LongTweet-<stage>-DeletionSweeper...` rule must be enabled, and its metrics show invocations.
+3. Then follow lambda-errors and lambda-throttles, and check DynamoDB (dynamodb-throttles, dynamodb-system-errors).
+4. If a deploy caused it, roll back; the open jobs are kept in the table and the next sweep picks them up.
 
 ### lambda-errors
 
