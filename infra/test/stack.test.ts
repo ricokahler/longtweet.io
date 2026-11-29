@@ -277,10 +277,23 @@ describe('effective IAM grants', () => {
       expect(can('s3:GetObject', object(key)), key).toBe(false);
       expect(can('s3:DeleteObject', object(key)), key).toBe(false);
     }
-    // s3:ListBucket on this bucket, so S3 says 404 (not 403) for a missing
-    // key and the API can tell "gone" from "forbidden". No version access.
-    expect(can('s3:ListBucket', bucketArn())).toBe(true);
-    expect(can('s3:ListBucket', 'arn:aws:s3:::some-other-bucket')).toBe(false);
+    // s3:ListBucket only for exact-key listings under its own prefixes (to
+    // tell a missing key from a forbidden one). No version access.
+    const list = (prefix?: string, resource = bucketArn()) =>
+      isAllowed(grants, {
+        action: 's3:ListBucket',
+        resource,
+        ...(prefix === undefined ? {} : { context: { 's3:prefix': prefix } }),
+      });
+    for (const prefix of ['posts/abc123xyz', 'content/abc123xyz.json', 'exports/a.zip', 'posts/']) {
+      expect(list(prefix), prefix).toBe(true);
+    }
+    for (const prefix of ['', 'app/', 'app/index.html', 'legacy/', 'post', 'users/', 'p']) {
+      expect(list(prefix), prefix).toBe(false);
+    }
+    // A request without a prefix (a GET's implicit check, or a full listing) is not covered.
+    expect(list()).toBe(false);
+    expect(list('posts/x', 'arn:aws:s3:::some-other-bucket')).toBe(false);
     for (const action of [
       's3:ListBucketVersions',
       's3:GetObjectVersion',
@@ -596,6 +609,9 @@ describe('API Lambda', () => {
     expect(json(byAction('dynamodb:Query')?.Resource)).toContain(
       stack.getLogicalId(stack.table.node.defaultChild as never),
     );
+    expect(statements.find((s) => s.Sid === 'TellMissingFromForbidden')?.Condition).toEqual({
+      StringLike: { 's3:prefix': ['posts/*', 'content/*', 'exports/*'] },
+    });
     const s3Resources = json(statements.find((s) => s.Sid === 'PostObjects')?.Resource);
     expect(s3Resources).toContain('/posts/*');
     expect(s3Resources).toContain('/content/*');

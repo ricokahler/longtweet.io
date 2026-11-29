@@ -242,16 +242,21 @@ export class LongTweetStack extends Stack {
         ],
       }),
     );
-    // Not for listing (the API never lists the bucket): S3 answers a request
-    // for a missing key with 404 only to callers that have s3:ListBucket, and
-    // with 403 otherwise. The API has to tell "gone" from "forbidden", for
-    // example when it confirms a deleted post's objects are gone. Key names
-    // are nothing it could not already learn from the table.
+    // For one purpose only: telling a missing key from a forbidden one. S3
+    // answers 403 instead of 404 for a missing key unless the caller may list
+    // the bucket, so on a 403 the API lists exactly that key (Prefix = key,
+    // one result). The s3:prefix condition limits listing to the API's own
+    // prefixes; key names there are nothing it could not read from the table.
     this.fn.addToRolePolicy(
       new iam.PolicyStatement({
         sid: 'TellMissingFromForbidden',
         actions: ['s3:ListBucket'],
         resources: [this.bucket.bucketArn],
+        conditions: {
+          StringLike: {
+            's3:prefix': [`${POSTS_PREFIX}*`, `${CONTENT_PREFIX}*`, `${EXPORTS_PREFIX}*`],
+          },
+        },
       }),
     );
     this.fn.addToRolePolicy(
