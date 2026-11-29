@@ -1,0 +1,1075 @@
+/*
+ * Long Tweet app stylesheet (readable reference)
+ * ----------------------------------------------
+ * Components for the app pages: home, sign-in, compose, my posts, and the
+ * small states. Load tokens.css first. Rendered Markdown inside the compose
+ * preview uses the "prose" block of post.css, unchanged.
+ *
+ * Rules of the house:
+ * - Logical properties only, so right-to-left works later.
+ * - Your words are set in serif. The interface speaks in sans.
+ * - Solid frames are public. Dashed frames are "only you can see this".
+ * - Every control is at least 44px tall.
+ */
+
+/* ---- Page column ------------------------------------------------------- */
+
+.page {
+  box-sizing: content-box;
+  max-inline-size: var(--measure);
+  margin-inline: auto;
+  padding-inline: var(--gutter);
+  font-size: var(--text-read); /* makes --measure mean 33em of reading text */
+}
+
+@media (min-width: 40rem) {
+  .page {
+    padding-inline: var(--gutter-wide);
+  }
+}
+
+.main {
+  min-block-size: 60vh;
+  padding-block-start: var(--space-6);
+}
+
+@media (min-width: 40rem) {
+  .main {
+    padding-block-start: var(--space-7);
+  }
+}
+
+/* Compose starts with the tabs, which bring their own height. */
+.main--compose {
+  padding-block-start: var(--space-4);
+}
+
+@media (min-width: 40rem) {
+  .main--compose {
+    padding-block-start: var(--space-5);
+  }
+}
+
+.visually-hidden {
+  position: absolute;
+  inline-size: 1px;
+  block-size: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+  border: 0;
+}
+
+.skip-link {
+  position: absolute;
+  inset-block-start: var(--space-2);
+  inset-inline-start: var(--space-2);
+  z-index: 10;
+  display: inline-flex;
+  align-items: center;
+  min-block-size: var(--target);
+  padding: var(--space-2) var(--space-4);
+  border-radius: var(--radius-md);
+  background: var(--ink);
+  color: var(--on-ink);
+  font: var(--weight-medium) var(--text-sm) / 1 var(--font-sans);
+  transform: translateY(-200%);
+}
+
+.skip-link:focus {
+  transform: none;
+}
+
+/* ---- Links ------------------------------------------------------------- */
+
+/* Longhand properties on purpose: older Safari drops the shorthand. */
+a {
+  color: inherit;
+  text-decoration-line: underline;
+  text-decoration-color: var(--rubric);
+  text-decoration-thickness: 0.08em;
+  text-underline-offset: 0.2em;
+  transition: color var(--duration) var(--easing);
+}
+
+a:hover {
+  color: var(--rubric);
+}
+
+/* ---- Masthead ---------------------------------------------------------- */
+
+.masthead {
+  display: flex;
+  flex-wrap: wrap; /* last resort: the nav drops to its own row before anything is cut off */
+  align-items: center;
+  justify-content: space-between;
+  gap: 0 var(--space-4);
+  min-block-size: 4.25rem;
+  padding-block: var(--space-3);
+  border-block-end: var(--border) solid var(--ink);
+}
+
+.wordmark {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3em;
+  flex: none;
+  min-block-size: var(--target);
+  color: var(--ink);
+  font: var(--weight-bold) 1.125rem / 1 var(--font-serif);
+  text-decoration: none;
+  white-space: nowrap;
+}
+
+.wordmark:hover {
+  color: var(--ink);
+}
+
+.wordmark__mark {
+  color: var(--rubric);
+}
+
+.nav {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-inline-size: 0;
+  margin-inline-start: auto;
+}
+
+.nav__link {
+  display: inline-flex;
+  align-items: center;
+  min-inline-size: var(--target);
+  min-block-size: var(--target);
+  padding-inline: var(--space-2);
+  font: var(--weight-medium) var(--text-sm) / 1.2 var(--font-sans);
+  text-decoration: none;
+}
+
+/* A handle never pushes the Write button off the page. */
+.nav__handle {
+  display: block;
+  max-inline-size: 11rem;
+  overflow: hidden;
+  line-height: var(--target);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+@media (max-width: 29.99rem) {
+  .nav__handle {
+    max-inline-size: 7.5rem;
+  }
+}
+
+/* ---- Headings and prose on app pages ------------------------------------ */
+
+.title {
+  margin-block: 0 var(--space-3);
+  font: var(--weight-bold) var(--text-2xl) / var(--leading-tight) var(--font-serif);
+  letter-spacing: -0.01em;
+  text-wrap: balance;
+}
+
+.display {
+  margin-block: var(--space-4) var(--space-5);
+  font: var(--weight-bold) var(--text-3xl) / 1.04 var(--font-serif);
+  letter-spacing: -0.02em;
+  text-wrap: balance;
+}
+
+.heading {
+  margin-block: var(--space-7) var(--space-3);
+  font: var(--weight-bold) var(--text-xl) / var(--leading-snug) var(--font-serif);
+  text-wrap: balance;
+}
+
+.lede,
+.copy {
+  margin-block: 0 var(--space-5);
+  font: var(--text-read) / var(--leading-read) var(--font-serif);
+}
+
+.lede {
+  font-size: calc(var(--text-read) * 1.1);
+  line-height: 1.5;
+}
+
+.meta {
+  margin: 0;
+  color: var(--ink-2);
+  font: var(--text-sm) / var(--leading-ui) var(--font-sans);
+}
+
+.fine {
+  margin: 0;
+  color: var(--ink-2);
+  font: var(--text-xs) / var(--leading-ui) var(--font-sans);
+}
+
+.mono {
+  font-family: var(--font-mono);
+  font-size: 0.92em;
+}
+
+/* ---- Buttons ----------------------------------------------------------- */
+
+.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-2);
+  min-block-size: var(--target);
+  padding: var(--space-2) 1.125rem;
+  border: var(--border) solid transparent;
+  border-radius: var(--radius-md);
+  background: transparent;
+  color: var(--ink);
+  font: var(--weight-medium) var(--text-sm) / 1.2 var(--font-sans);
+  text-align: center;
+  text-decoration: none;
+  cursor: pointer;
+  transition: background-color var(--duration) var(--easing),
+    border-color var(--duration) var(--easing), color var(--duration) var(--easing);
+}
+
+.btn--primary {
+  background: var(--ink);
+  color: var(--on-ink);
+}
+
+.btn--primary:hover {
+  background: var(--ink-hover);
+  color: var(--on-ink);
+}
+
+.btn--secondary {
+  border-color: var(--line);
+}
+
+.btn--secondary:hover {
+  border-color: var(--ink);
+  background: var(--paper-tint);
+  color: var(--ink);
+}
+
+.btn--quiet {
+  padding-inline: var(--space-3);
+  text-decoration-line: underline;
+  text-decoration-color: var(--rubric);
+  text-decoration-thickness: 0.08em;
+  text-underline-offset: 0.2em;
+}
+
+.btn--quiet:hover {
+  background: var(--paper-tint);
+  color: var(--ink);
+}
+
+.btn--danger {
+  border-color: var(--rubric);
+  color: var(--rubric);
+}
+
+.btn--danger:hover {
+  background: var(--rubric-tint);
+  color: var(--rubric-strong);
+}
+
+.btn--danger-solid {
+  background: var(--rubric);
+  color: var(--on-rubric);
+}
+
+.btn--danger-solid:hover {
+  background: var(--rubric-strong);
+  color: var(--on-rubric);
+}
+
+.btn--lg {
+  min-block-size: 3.25rem;
+  padding-inline: var(--space-5);
+  font-size: var(--text-md);
+}
+
+.btn--block {
+  inline-size: 100%;
+}
+
+.btn:disabled,
+.btn[aria-disabled='true'] {
+  border-color: var(--rule);
+  background: var(--paper-tint);
+  color: var(--ink-3);
+  cursor: not-allowed;
+}
+
+.btn:active:not(:disabled) {
+  transform: translateY(1px);
+}
+
+/* Buttons in a row wrap, and stack full width on small phones. */
+.actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-3);
+}
+
+.actions--end {
+  justify-content: flex-end;
+}
+
+.actions__push {
+  margin-inline-start: auto;
+}
+
+@media (max-width: 29.99rem) {
+  .actions--stack > .btn {
+    inline-size: 100%;
+  }
+
+  .actions--stack > .actions__push {
+    margin-inline-start: 0;
+  }
+}
+
+/* ---- Fields ------------------------------------------------------------ */
+
+.field {
+  display: grid;
+  gap: var(--space-2);
+  margin-block-end: var(--space-4);
+}
+
+.label {
+  font: var(--weight-medium) var(--text-sm) / var(--leading-snug) var(--font-sans);
+}
+
+.input,
+.select {
+  inline-size: 100%;
+  min-block-size: var(--target);
+  padding: var(--space-2) var(--space-3);
+  border: var(--border) solid var(--line);
+  border-radius: var(--radius-md);
+  background: var(--paper-raised);
+  color: var(--ink);
+  font: var(--text-md) / 1.4 var(--font-sans);
+  transition: border-color var(--duration) var(--easing);
+}
+
+.input::placeholder,
+.editor__title::placeholder,
+.editor__body::placeholder {
+  color: var(--ink-3);
+  opacity: 1;
+}
+
+.input:hover,
+.select:hover {
+  border-color: var(--ink-2);
+}
+
+.input:focus-visible,
+.select:focus-visible {
+  border-color: var(--ink);
+  outline-offset: 1px;
+}
+
+.input[aria-invalid='true'] {
+  border-color: var(--rubric);
+  box-shadow: inset 0 0 0 1px var(--rubric);
+}
+
+.select {
+  appearance: none;
+  padding-inline-end: var(--space-6);
+}
+
+.select-wrap {
+  position: relative;
+  display: block;
+}
+
+/* Chevron drawn with borders so it follows the text color in both themes.
+   Its two borders are physical on purpose: a down arrow points down in
+   every writing direction. Only its position is logical. */
+.select-wrap::after {
+  content: '';
+  position: absolute;
+  inset-block-start: 50%;
+  inset-inline-end: 0.95rem;
+  inline-size: 0.5rem;
+  block-size: 0.5rem;
+  border-bottom: 1.5px solid var(--ink);
+  border-right: 1.5px solid var(--ink);
+  transform: translateY(-70%) rotate(45deg);
+  pointer-events: none;
+}
+
+.hint {
+  color: var(--ink-2);
+  font: var(--text-xs) / var(--leading-ui) var(--font-sans);
+}
+
+.field-error {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-2);
+  color: var(--rubric);
+  font: var(--weight-medium) var(--text-xs) / var(--leading-ui) var(--font-sans);
+}
+
+.icon {
+  flex: none;
+  inline-size: 1em;
+  block-size: 1em;
+  margin-block-start: 0.25em;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.75;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.divider {
+  display: flex;
+  align-items: center;
+  gap: var(--space-4);
+  margin-block: var(--space-5);
+  color: var(--ink-2);
+  font: var(--text-sm) / 1 var(--font-sans);
+}
+
+.divider::before,
+.divider::after {
+  content: '';
+  flex: 1;
+  border-block-start: var(--border) solid var(--rule);
+}
+
+/* ---- Tabs (Write / Preview) --------------------------------------------- */
+
+.tabs {
+  display: flex;
+  gap: var(--space-5);
+  margin: 0;
+  border-block-end: var(--border) solid var(--rule);
+}
+
+.tab {
+  min-inline-size: var(--target);
+  min-block-size: var(--target);
+  margin-block-end: -1px;
+  padding: 0 var(--space-1);
+  border: 0;
+  border-block-end: var(--border-thick) solid transparent;
+  background: none;
+  color: var(--ink-2);
+  font: var(--weight-medium) var(--text-sm) / 1.2 var(--font-sans);
+  cursor: pointer;
+}
+
+.tab:hover {
+  color: var(--ink);
+}
+
+.tab[aria-selected='true'] {
+  border-block-end-color: var(--ink);
+  color: var(--ink);
+}
+
+/* ---- Compose editor ----------------------------------------------------- */
+
+.editor {
+  margin-block-start: var(--space-4);
+  border: var(--border) solid var(--line);
+  border-radius: var(--radius-md);
+  background: var(--paper-raised);
+}
+
+.editor__title,
+.editor__body {
+  display: block;
+  inline-size: 100%;
+  margin: 0;
+  border: 0;
+  background: transparent;
+  color: var(--ink);
+}
+
+.editor__title {
+  /* A one-row textarea that grows, so a long title wraps instead of hiding. */
+  resize: none;
+  overflow: hidden;
+  padding: var(--space-4) var(--space-4) var(--space-3);
+  border-block-end: var(--border) solid var(--rule);
+  border-start-start-radius: var(--radius-md);
+  border-start-end-radius: var(--radius-md);
+  font: var(--weight-bold) var(--text-xl) / var(--leading-snug) var(--font-serif);
+}
+
+.editor__body {
+  min-block-size: 22rem;
+  padding: var(--space-4);
+  font: var(--text-read) / var(--leading-read) var(--font-serif);
+  resize: vertical;
+}
+
+/* Focus is drawn inside the sheet so it is never clipped. */
+.editor__title:focus-visible,
+.editor__body:focus-visible {
+  outline: var(--border-thick) solid var(--focus);
+  outline-offset: -2px;
+}
+
+.editor__preview {
+  padding: var(--space-5) var(--space-4);
+}
+
+.editor__bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-1) var(--space-4);
+  padding: var(--space-2) var(--space-4);
+  border-block-start: var(--border) solid var(--rule);
+  border-end-start-radius: var(--radius-md);
+  border-end-end-radius: var(--radius-md);
+  background: var(--paper-tint);
+}
+
+@media (min-width: 40rem) {
+  .editor__title,
+  .editor__body {
+    padding-inline: var(--space-5);
+  }
+
+  .editor__preview {
+    padding: var(--space-6) var(--space-5);
+  }
+
+  .editor__bar {
+    padding-inline: var(--space-5);
+  }
+}
+
+/* The same title and byline as the post page, for the preview. */
+.post-title {
+  margin: 0 0 0.75rem;
+  font: var(--weight-bold) var(--text-2xl) / var(--leading-tight) var(--font-serif);
+  letter-spacing: -0.01em;
+  text-wrap: balance;
+}
+
+.by {
+  margin: 0 0 2rem;
+  color: var(--ink-2);
+  font: var(--text-sm) / var(--leading-ui) var(--font-sans);
+}
+
+article {
+  font: var(--text-read) / var(--leading-read) var(--font-serif);
+}
+
+/* ---- Inline status ("Draft saved") -------------------------------------- */
+
+.status {
+  display: inline-flex;
+  align-items: flex-start;
+  gap: var(--space-2);
+  margin: 0;
+  color: var(--ink-2);
+  font: var(--text-xs) / var(--leading-ui) var(--font-sans);
+}
+
+.status--error {
+  color: var(--rubric);
+  font-weight: var(--weight-medium);
+}
+
+.count {
+  margin: 0;
+  color: var(--ink-2);
+  font: var(--text-xs) / var(--leading-ui) var(--font-sans);
+  font-variant-numeric: tabular-nums;
+}
+
+/* ---- Details ("Formatting help") ---------------------------------------- */
+
+.help {
+  margin-block: var(--space-3) var(--space-5);
+  font: var(--text-sm) / var(--leading-ui) var(--font-sans);
+}
+
+.help summary {
+  display: inline-flex;
+  align-items: center;
+  min-block-size: var(--target);
+  color: var(--ink-2);
+  font-weight: var(--weight-medium);
+  cursor: pointer;
+}
+
+.help__table {
+  inline-size: 100%;
+  margin-block: var(--space-2) 0;
+  border-collapse: collapse;
+}
+
+.help__table th,
+.help__table td {
+  padding: var(--space-2) 0;
+  border-block-start: var(--border) solid var(--rule);
+  font-weight: var(--weight-regular);
+  text-align: start;
+  vertical-align: baseline;
+}
+
+.help__table th {
+  inline-size: 55%;
+  padding-inline-end: var(--space-4);
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+}
+
+/* ---- Publish row --------------------------------------------------------- */
+
+.publish {
+  display: grid;
+  gap: var(--space-4);
+  align-items: end;
+}
+
+.publish .field {
+  margin: 0;
+}
+
+@media (min-width: 30rem) {
+  .publish {
+    grid-template-columns: minmax(0, 16rem) 1fr;
+  }
+
+  .publish .btn {
+    justify-self: end;
+    min-inline-size: 9rem;
+  }
+}
+
+/* ---- Panels --------------------------------------------------------------
+   .panel          a plain framed block
+   .panel--private dashed frame: only the signed-in author sees this
+   .panel--error   something went wrong */
+
+.panel {
+  padding: var(--space-4);
+  border: var(--border) solid var(--rule);
+  border-radius: var(--radius-md);
+  background: var(--paper-raised);
+  font: var(--text-sm) / var(--leading-ui) var(--font-sans);
+}
+
+.panel--private {
+  border: var(--border) dashed var(--line);
+  background: var(--paper-tint);
+}
+
+.panel--error {
+  border-color: var(--rubric);
+  border-inline-start-width: 3px;
+  background: var(--rubric-tint);
+}
+
+.panel__title {
+  margin: 0 0 var(--space-1);
+  font: var(--weight-medium) var(--text-md) / var(--leading-snug) var(--font-sans);
+}
+
+.panel__text {
+  margin: 0;
+  color: var(--ink-2);
+}
+
+.panel--error .panel__text {
+  color: var(--ink);
+}
+
+.panel__actions {
+  margin-block-start: var(--space-4);
+}
+
+@media (min-width: 40rem) {
+  .panel {
+    padding: var(--space-4) var(--space-5);
+  }
+}
+
+/* The short link, shown whole and easy to copy. It wraps, it never truncates. */
+.linkbox {
+  display: flex;
+  align-items: stretch;
+  margin-block-start: var(--space-3);
+  border: var(--border) solid var(--line);
+  border-radius: var(--radius-md);
+  background: var(--paper-raised);
+  overflow: hidden;
+}
+
+.linkbox__url {
+  flex: 1;
+  min-inline-size: 0;
+  align-self: center;
+  padding: var(--space-2) var(--space-3);
+  font: 0.875rem / 1.4 var(--font-mono);
+  overflow-wrap: anywhere;
+}
+
+.linkbox .btn {
+  flex: none;
+  border-radius: 0;
+}
+
+/* ---- My posts ------------------------------------------------------------ */
+
+.postlist {
+  margin: var(--space-5) 0 0;
+  padding: 0;
+  border-block-start: var(--border) solid var(--rule);
+  list-style: none;
+}
+
+.postlist__item {
+  border-block-end: var(--border) solid var(--rule);
+}
+
+.postlist__link {
+  display: block;
+  padding-block: var(--space-4);
+  color: inherit;
+  text-decoration: none;
+}
+
+.postlist__title {
+  display: block;
+  font: var(--weight-bold) var(--text-lg) / var(--leading-snug) var(--font-serif);
+  text-wrap: balance;
+}
+
+.postlist__title--untitled {
+  font-weight: var(--weight-regular);
+}
+
+.postlist__link:hover .postlist__title {
+  text-decoration-line: underline;
+  text-decoration-color: var(--rubric);
+  text-decoration-thickness: 0.08em;
+  text-underline-offset: 0.2em;
+}
+
+.postlist__meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0 var(--space-4);
+  margin-block-start: var(--space-1);
+  color: var(--ink-2);
+  font: var(--text-xs) / var(--leading-ui) var(--font-sans);
+}
+
+/* ---- Home ---------------------------------------------------------------- */
+
+.specimen {
+  margin: var(--space-7) 0 0;
+}
+
+.specimen__sheet {
+  padding: var(--space-5) var(--space-4) 0;
+  border: var(--border) solid var(--line);
+  border-radius: var(--radius-md);
+  background: var(--paper-raised);
+  overflow: hidden;
+}
+
+.specimen__url {
+  display: block;
+  margin-block-end: var(--space-4);
+  padding-block-end: var(--space-3);
+  border-block-end: var(--border) solid var(--rule);
+  color: var(--ink-2);
+  font: var(--text-xs) / 1.4 var(--font-mono);
+}
+
+.specimen__title {
+  margin: 0 0 var(--space-2);
+  font: var(--weight-bold) var(--text-xl) / 1.2 var(--font-serif);
+  text-wrap: balance;
+}
+
+.specimen__sheet .by {
+  margin-block-end: var(--space-4);
+  font-size: var(--text-xs);
+}
+
+.specimen__text {
+  margin: 0 0 1em;
+  font: 1rem / 1.6 var(--font-serif);
+}
+
+/* The sample text runs off the sheet, like a page seen through a window. */
+.specimen__text:last-child {
+  max-block-size: 4.2em;
+  margin: 0;
+  overflow: hidden;
+  -webkit-mask-image: linear-gradient(#000 30%, transparent);
+  mask-image: linear-gradient(#000 30%, transparent);
+}
+
+.specimen figcaption {
+  margin-block-start: var(--space-3);
+  color: var(--ink-2);
+  font: var(--text-xs) / var(--leading-ui) var(--font-sans);
+}
+
+@media (min-width: 40rem) {
+  .specimen__sheet {
+    padding: var(--space-6) var(--space-6) 0;
+  }
+}
+
+.principles {
+  display: grid;
+  gap: var(--space-5) var(--space-6);
+  margin: var(--space-5) 0 0;
+}
+
+@media (min-width: 40rem) {
+  .principles {
+    grid-template-columns: 1fr 1fr;
+  }
+}
+
+.principles dt {
+  margin-block-end: var(--space-1);
+  padding-block-start: var(--space-3);
+  border-block-start: var(--border) solid var(--ink);
+  font: var(--weight-bold) var(--text-lg) / var(--leading-snug) var(--font-serif);
+}
+
+.principles dd {
+  margin: 0;
+  color: var(--ink-2);
+  font: var(--text-sm) / 1.55 var(--font-sans);
+}
+
+.steps {
+  margin: var(--space-5) 0 0;
+  padding: 0;
+  list-style: none;
+  counter-reset: step;
+}
+
+.steps li {
+  position: relative;
+  min-block-size: 3rem;
+  margin-block-end: var(--space-5);
+  padding-inline-start: 3.25rem;
+  counter-increment: step;
+}
+
+.steps li::before {
+  content: counter(step);
+  position: absolute;
+  inset-block-start: -0.35rem;
+  inset-inline-start: 0;
+  color: var(--rubric);
+  font: var(--weight-bold) 2.5rem / 1 var(--font-serif);
+}
+
+.steps strong {
+  display: block;
+  font: var(--weight-bold) var(--text-lg) / var(--leading-snug) var(--font-serif);
+}
+
+.steps span {
+  color: var(--ink-2);
+  font: var(--text-sm) / 1.55 var(--font-sans);
+}
+
+/* ---- Empty and small states ---------------------------------------------- */
+
+.empty {
+  padding-block: var(--space-6);
+  border-block: var(--border) solid var(--rule);
+}
+
+.empty__title {
+  margin: 0 0 var(--space-2);
+  font: var(--weight-bold) var(--text-xl) / var(--leading-snug) var(--font-serif);
+}
+
+.empty .copy {
+  margin-block-end: var(--space-4);
+  color: var(--ink-2);
+}
+
+/* ---- Toast ---------------------------------------------------------------- */
+
+.toast {
+  position: fixed;
+  inset-block-end: var(--space-4);
+  inset-inline: var(--space-4);
+  z-index: 20;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  max-inline-size: 24rem;
+  margin-inline: auto;
+  padding-block: var(--space-2);
+  padding-inline: var(--space-4) var(--space-2);
+  border-radius: var(--radius-lg);
+  background: var(--ink);
+  color: var(--on-ink);
+  font: var(--weight-medium) var(--text-sm) / 1.4 var(--font-sans);
+  box-shadow: var(--shadow);
+}
+
+.toast__close {
+  flex: none;
+  min-inline-size: var(--target);
+  min-block-size: var(--target);
+  padding-inline: var(--space-2);
+  border: 0;
+  border-radius: var(--radius-md);
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-decoration-line: underline;
+  text-underline-offset: 0.2em;
+  cursor: pointer;
+}
+
+.toast :focus-visible {
+  outline-color: var(--on-ink);
+}
+
+/* ---- Dialog ---------------------------------------------------------------- */
+
+.dialog {
+  inline-size: min(100% - 2rem, 28rem);
+  padding: var(--space-5);
+  border: var(--border) solid var(--line);
+  border-radius: var(--radius-lg);
+  background: var(--paper-raised);
+  color: var(--ink);
+  box-shadow: var(--shadow);
+}
+
+.dialog::backdrop {
+  background: var(--scrim);
+}
+
+.dialog__title {
+  margin: 0 0 var(--space-2);
+  font: var(--weight-bold) var(--text-xl) / var(--leading-snug) var(--font-serif);
+}
+
+.dialog__text {
+  margin: 0 0 var(--space-5);
+  color: var(--ink-2);
+  font: var(--text-sm) / 1.55 var(--font-sans);
+}
+
+/* ---- Footer ---------------------------------------------------------------- */
+
+.footer {
+  margin-block-start: var(--space-8);
+  padding-block: var(--space-4) var(--space-6);
+  border-block-start: var(--border) solid var(--rule);
+  color: var(--ink-2);
+  font: var(--text-sm) / var(--leading-ui) var(--font-sans);
+}
+
+.footer__links,
+.langs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0 var(--space-5);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.footer__links a,
+.langs a,
+.langs [aria-current] {
+  display: inline-flex;
+  align-items: center;
+  min-inline-size: var(--target);
+  min-block-size: var(--target);
+}
+
+.footer__links {
+  margin-block-end: var(--space-2);
+}
+
+.langs a {
+  text-decoration-color: transparent;
+}
+
+.langs a:hover {
+  text-decoration-color: var(--rubric);
+}
+
+.langs [aria-current] {
+  color: var(--ink);
+  font-weight: var(--weight-medium);
+}
+
+.langs [aria-current]::before {
+  content: '';
+  inline-size: 0.4rem;
+  block-size: 0.4rem;
+  margin-inline-end: var(--space-2);
+  border-radius: 50%;
+  background: var(--rubric);
+}
+
+.footer__colophon {
+  max-inline-size: 34rem;
+  margin: 0;
+}
+
+/* ---- Mockup-only helpers (not part of the product) -------------------------- */
+
+.sheet-label {
+  margin: var(--space-8) 0 var(--space-4);
+  padding-block-start: var(--space-3);
+  border-block-start: var(--border) solid var(--ink);
+  color: var(--ink-2);
+  font: var(--weight-medium) var(--text-xs) / 1.4 var(--font-mono);
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+.sheet-label:first-of-type {
+  margin-block-start: 0;
+}
+
+.toast--static {
+  position: static;
+  margin-inline: 0;
+}
+
+.dialog--static {
+  position: static;
+  margin: 0;
+}
+
+.stack > * + * {
+  margin-block-start: var(--space-4);
+}

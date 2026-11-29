@@ -1,0 +1,182 @@
+/*
+ * Long Tweet design tokens
+ * ------------------------
+ * Paper, ink, and one second ink (the rubric red). Nothing else.
+ *
+ * - Light values are the default. Dark values follow the reader's system
+ *   setting through prefers-color-scheme. There is no manual theme toggle,
+ *   so nothing needs to be stored on the device.
+ * - Every text and control pairing below meets WCAG 2.2 AA. The measured
+ *   ratios are listed in DESIGN.md.
+ * - Sizes are in rem so the reader's browser font size is respected.
+ * - Tokens carry no physical direction. Components must use logical
+ *   properties (margin-inline, padding-block, inset-inline-start,
+ *   border-inline-start, text-align: start) so right-to-left works later.
+ *   The small base layer at the end of this file shows the pattern.
+ */
+
+:root {
+  color-scheme: light dark;
+
+  /* ---- Color: light ---------------------------------------------------- */
+  --paper: #fbfaf7;          /* page background */
+  --paper-raised: #ffffff;   /* inputs, editor sheet, dialogs */
+  --paper-tint: #f1eee7;     /* code blocks, panels, hover fills */
+
+  --ink: #1d1b17;            /* text, primary buttons, focus ring */
+  --ink-2: #4f4b43;          /* secondary text: bylines, hints, footer */
+  --ink-3: #6b675d;          /* quietest text: placeholders, counters */
+  --ink-hover: #3a3731;      /* primary button hover */
+  --on-ink: #fbfaf7;         /* text on ink fills */
+
+  --rule: #ddd9cf;           /* hairlines and dividers (decorative) */
+  --line: #8a8578;           /* control borders (3:1 or better on paper) */
+
+  --rubric: #b4271b;         /* the one accent: marks, link underlines, errors, delete */
+  --rubric-strong: #8f1e14;  /* rubric hover and active */
+  --rubric-tint: #f9e9e5;    /* error panel fill */
+  --on-rubric: #ffffff;      /* text on rubric fills */
+
+  --focus: #1d1b17;          /* focus ring color */
+  --selection: #f3d9d2;      /* text selection fill, ink text on top */
+  --scrim: rgb(29 27 23 / 0.5);
+  --shadow: 0 1px 2px rgb(29 27 23 / 0.08), 0 12px 32px rgb(29 27 23 / 0.12);
+
+  /* ---- Type ------------------------------------------------------------ */
+  /* System stacks only. No web fonts, ever. */
+  --font-serif: 'Iowan Old Style', 'Palatino Linotype', Palatino, 'Noto Serif',
+    'URW Palladio L', P052, Georgia, serif;
+  --font-sans: system-ui, -apple-system, 'Segoe UI', Roboto, 'Helvetica Neue',
+    'Noto Sans', Arial, sans-serif;
+  --font-mono: ui-monospace, 'SF Mono', 'Cascadia Mono', 'Roboto Mono', Menlo,
+    Consolas, 'Liberation Mono', monospace;
+
+  --text-xs: 0.8125rem;      /* 13px  counters, fine print */
+  --text-sm: 0.9375rem;      /* 15px  interface text, buttons, bylines */
+  --text-md: 1rem;           /* 16px  inputs (never smaller, avoids iOS zoom) */
+  --text-read: clamp(1.125rem, 1.05rem + 0.32vw, 1.25rem);   /* 18 to 20px  reading text */
+  --text-lg: 1.25rem;        /* 20px  h3, list titles */
+  --text-xl: 1.5rem;         /* 24px  h2 on app pages */
+  --text-2xl: clamp(1.75rem, 1.4rem + 1.6vw, 2.5rem);        /* 28 to 40px  page and post titles */
+  --text-3xl: clamp(2.5rem, 1.7rem + 3.6vw, 4rem);           /* 40 to 64px  home headline only */
+
+  --leading-tight: 1.12;     /* display and titles */
+  --leading-snug: 1.3;       /* headings, list titles, buttons */
+  --leading-ui: 1.5;         /* interface text */
+  --leading-read: 1.6;       /* reading text */
+
+  --weight-regular: 400;
+  --weight-medium: 600;      /* interface emphasis, buttons, labels */
+  --weight-bold: 700;        /* serif headings and titles */
+
+  /* ---- Space (4px base) ------------------------------------------------- */
+  --space-1: 0.25rem;        /*  4px */
+  --space-2: 0.5rem;         /*  8px */
+  --space-3: 0.75rem;        /* 12px */
+  --space-4: 1rem;           /* 16px */
+  --space-5: 1.5rem;         /* 24px */
+  --space-6: 2rem;           /* 32px */
+  --space-7: 3rem;           /* 48px */
+  --space-8: 4rem;           /* 64px */
+  --space-9: 6rem;           /* 96px */
+
+  /* ---- Shape ------------------------------------------------------------ */
+  --radius-sm: 2px;          /* inline code, focus ring corners */
+  --radius-md: 4px;          /* buttons, inputs, panels, code blocks */
+  --radius-lg: 8px;          /* dialogs and toasts only */
+  --border: 1px;
+  --border-thick: 2px;
+
+  /* ---- Layout ----------------------------------------------------------- */
+  --measure: 33em;           /* the one column, set on an element whose font-size is --text-read: 65 to 72 characters */
+  --gutter: 1.25rem;         /* page side padding on phones (20px) */
+  --gutter-wide: 2rem;       /* page side padding from 40rem up (32px) */
+  --target: 2.75rem;         /* minimum touch target (44px) */
+
+  /* Breakpoints (custom properties cannot be used in media queries, so these
+     are documentation): 30rem (480px) and 40rem (640px). */
+
+  /* ---- Motion ----------------------------------------------------------- */
+  --duration: 120ms;
+  --easing: ease-out;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --paper: #171613;
+    --paper-raised: #201e1b;
+    --paper-tint: #262420;
+
+    --ink: #ede9e0;
+    --ink-2: #c6c1b5;
+    --ink-3: #a19c90;
+    --ink-hover: #cfcabf;
+    --on-ink: #171613;
+
+    --rule: #36332e;
+    --line: #7c776c;
+
+    --rubric: #ff9a85;
+    --rubric-strong: #ffb5a5;
+    --rubric-tint: #3a1f1a;
+    --on-rubric: #171613;
+
+    --focus: #ede9e0;
+    --selection: #5c2b22;
+    --scrim: rgb(0 0 0 / 0.6);
+    --shadow: 0 1px 2px rgb(0 0 0 / 0.4), 0 12px 32px rgb(0 0 0 / 0.5);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    --duration: 0ms;
+  }
+}
+
+/* ---- Base layer ---------------------------------------------------------
+   Small on purpose. It shows how the tokens are meant to be used and keeps
+   every page keyboard friendly by default. */
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html {
+  -webkit-text-size-adjust: 100%;
+  text-size-adjust: 100%;
+}
+
+body {
+  margin: 0;
+  background: var(--paper);
+  color: var(--ink);
+  font-family: var(--font-sans);
+  font-size: var(--text-md);
+  line-height: var(--leading-ui);
+  overflow-wrap: break-word;
+}
+
+::selection {
+  background: var(--selection);
+  color: var(--ink);
+}
+
+:focus-visible {
+  outline: var(--border-thick) solid var(--focus);
+  outline-offset: 2px;
+  border-radius: var(--radius-sm);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
