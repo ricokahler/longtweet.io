@@ -16,50 +16,77 @@ function uniqueHandle(): string {
 
 async function signUp(page: Page, handle = uniqueHandle()): Promise<string> {
   await page.goto('/sign-in');
-  await page.getByRole('button', { name: 'Create account' }).first().click();
-  await page.getByLabel('Handle').fill(handle);
-  await page.getByLabel('Password').fill('e2e password 123');
-  await page.locator('form').getByRole('button', { name: 'Create account' }).click();
+  await page.getByRole('link', { name: 'Create a local account' }).click();
+  await expect(page).toHaveURL(/mode=create/);
+  await page.getByLabel('Username').fill(handle);
+  await page.getByLabel('Choose a password').fill('e2e password 123');
+  await page.getByRole('button', { name: 'Create account' }).click();
   await page.waitForURL(/\/compose$/);
   return handle;
 }
 
-test('sign up, write with preview, publish, read the post, see author controls, delete', async ({
+async function publish(page: Page, title: string, body: string): Promise<string> {
+  await page.goto('/compose');
+  if (title) await page.getByLabel('Title (optional)').fill(title);
+  await page.getByLabel('Post', { exact: true }).fill(body);
+  await page.getByRole('button', { name: 'Publish' }).click();
+  const dialog = page.getByRole('dialog', { name: 'Publish this post?' });
+  await expect(dialog).toBeVisible();
+  await dialog.getByRole('button', { name: 'Publish' }).click();
+  await page.waitForURL(/\/[A-Za-z0-9_-]{9}$/);
+  return new URL(page.url()).pathname.slice(1);
+}
+
+test('sign up, write with preview, publish, read the post, use the author controls, delete', async ({
   page,
+  context,
 }) => {
+  await context.grantPermissions(['clipboard-read', 'clipboard-write']);
   await page.goto('/');
   await expect(page.getByRole('heading', { level: 1 })).toHaveText('Write long. Share the link.');
-  await page.getByRole('link', { name: 'Sign in to write' }).click();
+  await expect(page.getByText('Free since 2020. No ads, no cookies, no trackers.')).toBeVisible();
+  await page.getByRole('link', { name: 'Start writing' }).click();
   await expect(page).toHaveURL(/\/sign-in$/);
 
   const handle = await signUp(page);
-  await expect(page.getByText(`Writing as @${handle}`)).toBeVisible();
+  // A local account shows its plain username, never with an @.
+  await expect(page.getByRole('link', { name: `My posts: ${handle}` })).toBeVisible();
 
-  await page.getByLabel('Title').fill('My first long post');
+  await page.getByLabel('Title (optional)').fill('My first long post');
   await page
-    .getByLabel('Your post')
+    .getByLabel('Post', { exact: true })
     .fill('## A heading\n\nSome **bold** text and a [link](https://example.com).');
   await expect(page.getByTestId('draft-status')).toHaveText('Draft saved on this device');
-  await expect(page.getByText(/characters · up to 300,000/)).toBeVisible();
+  await expect(page.getByText('67 characters')).toBeVisible();
 
   await page.getByRole('tab', { name: 'Preview' }).click();
+  await expect(page.getByRole('tab', { name: 'Preview' })).toHaveAttribute('aria-selected', 'true');
   const preview = page.getByRole('tabpanel');
+  await expect(preview.getByRole('heading', { name: 'My first long post' })).toBeVisible();
   await expect(preview.getByRole('heading', { name: 'A heading' })).toBeVisible();
   await expect(preview.locator('strong')).toHaveText('bold');
+  await expect(preview.getByText(`By ${handle} ·`)).toBeVisible();
   await expect(preview.getByRole('link', { name: 'link' })).toHaveAttribute(
     'rel',
     'noopener nofollow ugc',
   );
+  // Arrow keys move between the tabs.
+  await page.keyboard.press('ArrowLeft');
+  await expect(page.getByRole('tab', { name: 'Write' })).toBeFocused();
+  await expect(page.getByLabel('Post', { exact: true })).toBeVisible();
 
   // The draft survives a reload.
   await page.reload();
-  await expect(page.getByLabel('Title')).toHaveValue('My first long post');
+  await expect(page.getByLabel('Title (optional)')).toHaveValue('My first long post');
 
-  page.once('dialog', (dialog) => {
-    expect(dialog.type()).toBe('confirm');
-    void dialog.accept();
-  });
+  // Publishing asks first; Keep writing changes nothing.
   await page.getByRole('button', { name: 'Publish' }).click();
+  const dialog = page.getByRole('dialog', { name: 'Publish this post?' });
+  await expect(dialog.getByRole('button', { name: 'Keep writing' })).toBeFocused();
+  await dialog.getByRole('button', { name: 'Keep writing' }).click();
+  await expect(dialog).toBeHidden();
+  await page.getByRole('button', { name: 'Publish' }).click();
+  await dialog.getByRole('button', { name: 'Publish' }).click();
   await page.waitForURL(/\/[A-Za-z0-9_-]{9}$/);
   const postId = new URL(page.url()).pathname.slice(1);
 
@@ -71,70 +98,95 @@ test('sign up, write with preview, publish, read the post, see author controls, 
     POST_CSP,
   );
   await expect(page.locator('meta[name="robots"]')).toHaveAttribute('content', 'noindex, nofollow');
-  await expect(page.getByText(`@${handle}`)).toBeVisible();
-  await expect(page.locator('#lt-author')).toBeVisible();
-  await expect(page.getByRole('link', { name: 'Share on X' })).toHaveAttribute(
+  await expect(page.locator('.by')).toHaveText(new RegExp(`^By ${handle} · `));
+  await expect(page.locator('.by a')).toHaveCount(0);
+  const controls = page.getByRole('complementary', { name: 'This is your post' });
+  await expect(controls).toBeVisible();
+  await expect(
+    controls.getByText(`127.0.0.1:${new URL(E2E_BASE_URL).port}/${postId}`),
+  ).toBeVisible();
+  await expect(controls.getByRole('link', { name: 'Share on X' })).toHaveAttribute(
     'href',
-    /^https:\/\/x\.com\/intent\/post\?/,
+    `https://x.com/intent/post?url=${encodeURIComponent(`${E2E_BASE_URL}/${postId}`)}`,
   );
-  await expect(page.getByRole('link', { name: 'Share on Bluesky' })).toHaveAttribute(
+  await expect(controls.getByRole('link', { name: 'Share on Bluesky' })).toHaveAttribute(
     'href',
     /^https:\/\/bsky\.app\/intent\/compose\?text=/,
+  );
+  await controls.getByRole('button', { name: 'Copy link' }).click();
+  await expect(page.getByRole('status').getByText('Link copied')).toBeVisible();
+  expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(
+    `${E2E_BASE_URL}/${postId}`,
   );
 
   const response = await page.request.get(`/${postId}`);
   expect(response.status()).toBe(200);
   expect(response.headers()['x-robots-tag']).toBe('noindex, nofollow');
-  expect((await response.body()).length).toBeLessThan(10 * 1024);
+  expect((await response.body()).length).toBeLessThan(8 * 1024);
 
   // The draft was cleared after publishing.
   await page.goto('/compose');
-  await expect(page.getByLabel('Title')).toHaveValue('');
+  await expect(page.getByLabel('Title (optional)')).toHaveValue('');
 
-  // Delete from the post page: it hands off to My posts.
+  // Delete from the post page: the dialog focuses the safe choice first.
   await page.goto(`/${postId}`);
-  page.once('dialog', (dialog) => void dialog.accept());
-  await page.locator('#lt-author').getByRole('link', { name: 'Delete' }).click();
-  await expect(page.getByText('Post deleted.')).toBeVisible();
-  await expect(page).toHaveURL(/\/posts$/);
+  await controls.getByRole('button', { name: 'Delete' }).click();
+  const confirm = page.getByRole('dialog', { name: 'Delete this post?' });
+  await expect(confirm.getByRole('button', { name: 'Keep the post' })).toBeFocused();
+  await confirm.getByRole('button', { name: 'Delete post' }).click();
+  await expect(page).toHaveURL(/\/posts\?deleted$/);
+  await expect(page.getByRole('heading', { name: 'Your post is deleted' })).toBeVisible();
   expect((await page.request.get(`/${postId}`)).status()).toBe(404);
+  await page.getByRole('link', { name: 'Back to my posts' }).click();
+  await expect(page.getByRole('heading', { name: 'Nothing here yet' })).toBeVisible();
 });
 
-test('readers who are not the author do not see the author controls', async ({ page, browser }) => {
+test('readers, and other signed-in people, never load the author controls', async ({
+  page,
+  browser,
+}) => {
   await signUp(page);
-  await page.getByLabel('Your post').fill('Hello readers.');
-  page.once('dialog', (dialog) => void dialog.accept());
-  await page.getByRole('button', { name: 'Publish' }).click();
-  await page.waitForURL(/\/[A-Za-z0-9_-]{9}$/);
-  const url = page.url();
+  const url = `${E2E_BASE_URL}/${await publish(page, '', 'Hello readers.')}`;
 
-  const reader = await browser.newPage();
-  await reader.goto(url);
-  await expect(reader.getByText('Hello readers.')).toBeVisible();
-  await expect(reader.locator('#lt-author')).toBeHidden();
-  await reader.close();
-});
-
-test('my posts lists, downloads and deletes my posts', async ({ page }) => {
-  await signUp(page);
-  for (const title of ['First post', 'Second post']) {
-    await page.goto('/compose');
-    await page.getByLabel('Title').fill(title);
-    await page.getByLabel('Your post').fill(`Body of ${title}.`);
-    page.once('dialog', (dialog) => void dialog.accept());
-    await page.getByRole('button', { name: 'Publish' }).click();
-    await page.waitForURL(/\/[A-Za-z0-9_-]{9}$/);
+  for (const asSomeoneElse of [false, true]) {
+    const context = await browser.newContext();
+    const reader = await context.newPage();
+    if (asSomeoneElse) await signUp(reader);
+    const scripts: string[] = [];
+    reader.on('request', (request) => scripts.push(request.url()));
+    await reader.goto(url);
+    await expect(reader.getByText('Hello readers.')).toBeVisible();
+    await expect(reader.locator('.lt-author')).toHaveCount(0);
+    expect(scripts.filter((u) => u.endsWith('/author.js'))).toEqual([]);
+    await context.close();
   }
+});
+
+test('my posts lists, downloads, keeps the draft, and signs out', async ({ page }) => {
+  await signUp(page);
   await page.goto('/posts');
-  await expect(page.getByText('2 posts')).toBeVisible();
-  const titles = page.locator('.post-item-title');
-  await expect(titles).toHaveText(['Second post', 'First post']);
+  await expect(page.getByRole('heading', { name: 'Nothing here yet' })).toBeVisible();
+  await page.getByRole('link', { name: 'Write your first post' }).click();
+  await expect(page).toHaveURL(/\/compose$/);
+
+  for (const title of ['First post', 'Second post'])
+    await publish(page, title, `Body of ${title}.`);
+  await page.goto('/compose');
+  await page.getByLabel('Post', { exact: true }).fill('An unfinished thought');
+  await expect(page.getByTestId('draft-status')).toHaveText('Draft saved on this device');
+
+  await page.goto('/posts');
+  await expect(page.locator('.postlist__title')).toHaveText(['Second post', 'First post']);
+  // No counts, anywhere.
+  await expect(page.getByText(/\d+ posts?\b/)).toHaveCount(0);
+  const draft = page.getByRole('region', { name: 'You have a draft' });
+  await expect(draft).toContainText('“An unfinished thought”. Saved a moment ago on this device.');
 
   // The e2e server puts one post in each export part: two parts, downloaded
   // one after the other.
   const downloads: Download[] = [];
   page.on('download', (download) => downloads.push(download));
-  await page.getByRole('button', { name: 'Download all posts (.zip)' }).click();
+  await page.getByRole('button', { name: 'Download my posts' }).click();
   await expect.poll(() => downloads.length, { timeout: 20_000 }).toBe(2);
   expect(downloads.map((d) => d.suggestedFilename())).toEqual([
     expect.stringMatching(/^longtweet-e2e_.*-part-1\.zip$/),
@@ -160,27 +212,52 @@ test('my posts lists, downloads and deletes my posts', async ({ page }) => {
     expect(text?.trimEnd().endsWith(`Body of ${title}.`)).toBe(true);
   }
 
-  page.once('dialog', (dialog) => void dialog.accept());
-  await page.getByRole('button', { name: 'Delete', exact: true }).first().click();
-  await expect(page.getByText('Post deleted.')).toBeVisible();
-  await expect(titles).toHaveText(['First post']);
+  await draft.getByRole('button', { name: 'Discard draft' }).click();
+  await expect(draft).toHaveCount(0);
+
+  await page.getByRole('button', { name: 'Sign out' }).click();
+  await expect(page).toHaveURL(`${E2E_BASE_URL}/`);
+  await expect(page.getByRole('status').getByText('Signed out')).toBeVisible();
+  await expect(page.getByRole('link', { name: 'Sign in' })).toBeVisible();
 });
 
-test('switching to Spanish translates the interface and sticks', async ({ page }) => {
+test('wrong details show a field error that does not say which one was wrong', async ({ page }) => {
+  await page.goto('/sign-in');
+  await page.getByLabel('Username').fill('nobody_here');
+  await page.getByLabel('Password').fill('not the password');
+  await page.getByRole('button', { name: 'Sign in' }).click();
+  const password = page.getByLabel('Password');
+  await expect(password).toHaveAttribute('aria-invalid', 'true');
+  await expect(password).toHaveAccessibleDescription(
+    'That username and password do not match. Try again.',
+  );
+});
+
+test('the language links switch the interface, live in the URL and stick', async ({ page }) => {
   await page.goto('/');
-  await page.getByLabel('Language').selectOption('es');
+  const languages = page.getByRole('navigation', { name: 'Language' });
+  await expect(languages.getByText('English')).toHaveAttribute('aria-current', 'true');
+  await languages.getByRole('link', { name: 'Español' }).click();
+  await expect(page).toHaveURL(/\/\?lang=es$/);
   await expect(page.getByRole('heading', { level: 1 })).toHaveText(
     'Escribe largo. Comparte el enlace.',
   );
   await expect(page.locator('html')).toHaveAttribute('lang', 'es');
   await expect(page.getByRole('link', { name: 'Iniciar sesión' }).first()).toBeVisible();
-  await page.reload();
+  await expect(
+    page.getByRole('navigation', { name: 'Idioma' }).getByText('Español'),
+  ).toHaveAttribute('aria-current', 'true');
+  // Without ?lang the last choice is kept on this device.
+  await page.goto('/');
   await expect(page.getByRole('heading', { level: 1 })).toHaveText(
     'Escribe largo. Comparte el enlace.',
   );
   await page.getByRole('link', { name: 'Privacidad' }).click();
   await expect(page.getByRole('heading', { level: 1 })).toHaveText('Privacidad');
   await expect(page.getByText('No usamos cookies.')).toBeVisible();
+  // A shared language link works on its own.
+  await page.goto('/about?lang=fr');
+  await expect(page.getByRole('heading', { level: 1 })).toHaveText('À propos de Long Tweet');
 });
 
 test('the interface follows the browser language on a first visit', async ({ browser }) => {
@@ -193,26 +270,31 @@ test('the interface follows the browser language on a first visit', async ({ bro
   await context.close();
 });
 
-test('old-style 9-character URLs route to posts', async ({ request }) => {
+test('old-style 9-character URLs route to posts, with the X byline', async ({ request }) => {
   // The e2e server starts with a post shaped like a migrated 2020 post
   // (e2e/fixtures.ts), at the id of a real old link.
   const response = await request.get('/3hiz8afxa');
   expect(response.status()).toBe(200);
   const html = await response.text();
   expect(html).toContain(LEGACY_BODY_HTML);
-  expect(html).toContain('<time datetime="2020-07-15T05:16:50.753Z">2020-07-15</time>');
+  expect(html).toContain(
+    'By <a href="https://x.com/ricokahler" rel="nofollow ugc">@ricokahler</a> on X · <time datetime="2020-07-15T05:16:50.753Z">July 15, 2020</time>',
+  );
   // A trailing slash redirects to the canonical URL.
   const slash = await request.get('/3hiz8afxa/', { maxRedirects: 0 });
   expect(slash.status()).toBe(301);
   expect(slash.headers().location).toBe('/3hiz8afxa');
 });
 
-test('unknown ids and raw storage paths get a friendly 404', async ({ page, request }) => {
+test('unknown ids and raw storage paths get the 404 page in every language', async ({
+  page,
+  request,
+}) => {
   const response = await page.goto('/zzzzzzzzz');
   expect(response?.status()).toBe(404);
-  await expect(page.getByRole('heading', { name: 'Page not found' })).toBeVisible();
-  await expect(page.getByRole('heading', { name: 'Página no encontrada' })).toBeVisible();
-  await expect(page.getByRole('link', { name: 'Back to the home page' })).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'We could not find that page' })).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'No encontramos esa página' })).toBeVisible();
+  await expect(page.getByRole('link', { name: 'Go to the home page' })).toBeVisible();
   for (const path of [
     '/content/3hiz8afxa.json',
     '/posts/3hiz8afxa',
@@ -223,10 +305,10 @@ test('unknown ids and raw storage paths get a friendly 404', async ({ page, requ
   }
 });
 
-test('warns before leaving with unpublished text', async ({ page }) => {
+test('warns before leaving while the latest words are not saved', async ({ page }) => {
   await signUp(page);
   // Chrome only shows the leave warning after a real user gesture, so type.
-  await page.getByLabel('Your post').click();
+  await page.getByLabel('Post', { exact: true }).click();
   await page.keyboard.type('Unfinished thought');
   const dialog = new Promise<string>((resolve) => {
     page.once('dialog', (d) => {
@@ -250,36 +332,40 @@ test('signed-out visitors are sent to sign in, then back to where they were', as
 
   await page.goto('/posts');
   await expect(page).toHaveURL(/\/sign-in\?next=%2Fposts$/);
-  await page.getByLabel('Handle').fill(handle);
+  await page.getByLabel('Username').fill(handle);
   await page.getByLabel('Password').fill('e2e password 123');
-  await page.locator('form').getByRole('button', { name: 'Sign in' }).click();
+  await page.getByRole('button', { name: 'Sign in', exact: true }).click();
   await expect(page).toHaveURL(/\/posts$/);
   await expect(page.getByRole('heading', { level: 1 })).toHaveText('My posts');
 
   // A next= that points off the site is ignored.
   await page.evaluate(() => window.localStorage.clear());
   await page.goto('/sign-in?next=https://evil.example/');
-  await page.getByLabel('Handle').fill(handle);
+  await page.getByLabel('Username').fill(handle);
   await page.getByLabel('Password').fill('e2e password 123');
-  await page.locator('form').getByRole('button', { name: 'Sign in' }).click();
+  await page.getByRole('button', { name: 'Sign in', exact: true }).click();
   await expect(page).toHaveURL(/\/compose$/);
 });
 
-test('deleting the account removes the posts and the sign-in', async ({ page, request }) => {
+test('deleting the account asks first, then removes the posts and the sign-in', async ({
+  page,
+  request,
+}) => {
   const handle = await signUp(page);
-  await page.getByLabel('Your post').fill('A post that will go away with the account.');
-  page.once('dialog', (dialog) => void dialog.accept());
-  await page.getByRole('button', { name: 'Publish' }).click();
-  await page.waitForURL(/\/[A-Za-z0-9_-]{9}$/);
-  const postPath = new URL(page.url()).pathname;
+  const postPath = `/${await publish(page, '', 'A post that will go away with the account.')}`;
   expect((await request.get(postPath)).status()).toBe(200);
 
   await page.goto('/posts');
-  await expect(page.getByText('1 post')).toBeVisible();
-  // Accept the confirmation, then the "deleted" notice.
-  page.on('dialog', (dialog) => void dialog.accept());
   await page.getByRole('button', { name: 'Delete my account' }).click();
-  await expect(page).toHaveURL(/\/$/);
+  const dialog = page.getByRole('dialog', { name: 'Delete your account?' });
+  // The safe choice has focus first, and Escape closes the dialog.
+  await expect(dialog.getByRole('button', { name: 'Keep my account' })).toBeFocused();
+  await page.keyboard.press('Escape');
+  await expect(dialog).toBeHidden();
+  await page.getByRole('button', { name: 'Delete my account' }).click();
+  await dialog.getByRole('button', { name: 'Delete account' }).click();
+  await expect(page).toHaveURL(`${E2E_BASE_URL}/`);
+  await expect(page.getByRole('status').getByText('Account deleted')).toBeVisible();
   await expect(page.getByRole('link', { name: 'Sign in' }).first()).toBeVisible();
 
   expect((await request.get(postPath)).status()).toBe(404);
@@ -287,7 +373,7 @@ test('deleting the account removes the posts and the sign-in', async ({ page, re
     data: { handle, password: 'e2e password 123' },
   });
   expect(signIn.status()).toBe(401);
-  // The handle is free again.
+  // The username is free again.
   const again = await request.post('/api/auth/local/sign-up', {
     data: { handle, password: 'e2e password 123' },
   });

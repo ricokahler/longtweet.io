@@ -47,6 +47,7 @@
   },
   "devDependencies": {
     "@aws-sdk/client-cloudformation": "^3.1179.0",
+    "@axe-core/playwright": "^4.14.1",
     "@babel/core": "^7.29.16",
     "@eslint/js": "^10.0.1",
     "@hono/node-server": "^2.1.11",
