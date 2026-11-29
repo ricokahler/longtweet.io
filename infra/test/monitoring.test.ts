@@ -1,7 +1,7 @@
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { App, Duration, Stack } from 'aws-cdk-lib';
+import { App, CfnOutput, Duration, Stack } from 'aws-cdk-lib';
 import { Annotations, Match, Template } from 'aws-cdk-lib/assertions';
 import * as apigwv2 from 'aws-cdk-lib/aws-apigatewayv2';
 import { HttpLambdaIntegration } from 'aws-cdk-lib/aws-apigatewayv2-integrations';
@@ -24,7 +24,7 @@ import {
   Monitoring,
   type MonitoringProps,
   monitorStack,
-  resolveAlarmEmail,
+  alarmEmailFor,
   RUNBOOK_URL,
 } from '../lib/monitoring';
 
@@ -500,7 +500,9 @@ describe('monitorStack on the real app stack', () => {
     template.hasResourceProperties('AWS::Budgets::Budget', {
       Budget: Match.objectLike({ BudgetLimit: { Amount: config.monthlyBudgetUsd, Unit: 'USD' } }),
     });
-    template.hasResourceProperties('AWS::SNS::Subscription', { Endpoint: 'ops@example.com' });
+    // The email is a deploy parameter; the local context value is only its default.
+    template.hasResourceProperties('AWS::SNS::Subscription', { Endpoint: { Ref: 'AlarmEmail' } });
+    template.hasParameter('AlarmEmail', { NoEcho: true, Default: 'ops@example.com' });
     template.resourceCountIs('AWS::CloudFront::MonitoringSubscription', 0);
   });
 
@@ -521,56 +523,45 @@ describe('monitorStack on the real app stack', () => {
   });
 });
 
-describe('resolveAlarmEmail', () => {
+describe('alarmEmailFor', () => {
   const scope = (context: Record<string, string> = {}) =>
     new Stack(new App({ context }), 'S', { env: { account: '111111111111', region: 'us-east-1' } });
+  const parameter = (stack: Stack) =>
+    (Template.fromStack(stack).toJSON() as { Parameters?: Record<string, Record<string, unknown>> })
+      .Parameters?.AlarmEmail;
 
-  it('requires an email for staging and production, from context or the environment', () => {
+  it('makes staging and production take the email as a required NoEcho deploy parameter', () => {
     for (const stage of ['staging', 'production']) {
-      expect(() => resolveAlarmEmail(scope(), stage, {})).toThrow(/needs an alarm email/);
-      expect(resolveAlarmEmail(scope({ alarmEmail: 'a@example.com' }), stage, {})).toBe(
-        'a@example.com',
-      );
-      expect(resolveAlarmEmail(scope(), stage, { LONGTWEET_ALARM_EMAIL: 'b@example.com' })).toBe(
-        'b@example.com',
-      );
-    }
-  });
-
-  it('lets a synth-only run go without one, explicitly, with a warning', () => {
-    const viaEnv = scope();
-    expect(resolveAlarmEmail(viaEnv, 'staging', { LONGTWEET_ALLOW_NO_ALARM_EMAIL: 'yes' })).toBe(
-      undefined,
-    );
-    Annotations.fromStack(viaEnv).hasWarning('*', Match.stringLikeRegexp('no alarm email'));
-    expect(resolveAlarmEmail(scope({ allowNoAlarmEmail: 'true' }), 'production', {})).toBe(
-      undefined,
-    );
-  });
-
-  it('does not require one for a personal dev stage, and rejects a malformed one', () => {
-    expect(resolveAlarmEmail(scope(), 'dev-rico', {})).toBe(undefined);
-    expect(() =>
-      resolveAlarmEmail(scope(), 'staging', { LONGTWEET_ALARM_EMAIL: 'not an email' }),
-    ).toThrow(/not an email address/);
-  });
-
-  it('makes monitorStack fail for staging without an email', () => {
-    const saved = { ...process.env };
-    delete process.env.LONGTWEET_ALARM_EMAIL;
-    delete process.env.LONGTWEET_ALLOW_NO_ALARM_EMAIL;
-    try {
       const stack = scope();
-      expect(() =>
-        monitorStack(
-          Object.assign(stack, {
-            ...standIns(stack),
-            config: { stage: 'staging' },
-          }),
-        ),
-      ).toThrow(/needs an alarm email/);
-    } finally {
-      process.env = saved;
+      const value = alarmEmailFor(stack, stage, {});
+      expect(value).toMatch(/\$\{Token\[/);
+      new CfnOutput(stack, 'Probe', { value: value ?? '' });
+      const p = parameter(stack);
+      // No default: a deploy without --parameters AlarmEmail=... fails.
+      expect(p).toMatchObject({ Type: 'String', NoEcho: true });
+      expect(p).not.toHaveProperty('Default');
+      expect(String(p?.AllowedPattern)).toContain('@');
     }
+  });
+
+  it('uses a local email from context or the environment as the default, never committed', () => {
+    const viaContext = scope({ alarmEmail: 'a@example.com' });
+    new CfnOutput(viaContext, 'Probe', { value: alarmEmailFor(viaContext, 'staging', {}) ?? '' });
+    expect(parameter(viaContext)?.Default).toBe('a@example.com');
+    const viaEnv = scope();
+    new CfnOutput(viaEnv, 'Probe', {
+      value: alarmEmailFor(viaEnv, 'production', { LONGTWEET_ALARM_EMAIL: 'b@example.com' }) ?? '',
+    });
+    expect(parameter(viaEnv)?.Default).toBe('b@example.com');
+  });
+
+  it('keeps it optional and literal for a personal dev stage, and rejects a malformed one', () => {
+    expect(alarmEmailFor(scope(), 'dev-rico', {})).toBe(undefined);
+    expect(alarmEmailFor(scope(), 'dev-rico', { LONGTWEET_ALARM_EMAIL: 'c@example.com' })).toBe(
+      'c@example.com',
+    );
+    expect(() =>
+      alarmEmailFor(scope(), 'staging', { LONGTWEET_ALARM_EMAIL: 'not an email' }),
+    ).toThrow(/not an email address/);
   });
 });

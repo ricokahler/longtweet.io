@@ -25,7 +25,7 @@ aws cloudformation describe-stacks --stack-name LongTweet-<stage> --query "Stack
 - **No access logs, on purpose.** CloudFront access logging is off and there is no per-post view tracking. Reads are visible only as totals on the dashboard.
 - **Deploy history:** GitHub Actions, workflows "Deploy staging" and "Promote to production". CloudFormation, stack `LongTweet-<stage>`, Events tab, for what changed.
 - **Live eval traces:** each "Deploy staging" run uploads `eval-staging-<sha>-attempt-<n>` (kept 30 days) with every step, URL, status code and the cleanup result.
-- **Health checks:** Route 53, Health checks, `LongTweet-<stage>-site-health-check` (the app's health fixture page, `/healthchk`, served from `app/healthchk.html` through the same CloudFront function and S3 path as post pages; the body must contain `longtweet-health-fixture`) and `LongTweet-<stage>-api-health-check` (`/api/health?deep=1` through CloudFront, API Gateway and the Lambda, which reads DynamoDB and S3; the body must contain `"ok":true`). They run every 30 seconds from 3 regions whatever the traffic. They are on for production and off by default for staging and dev stages (`healthChecks` in `infra/config.ts`), because they are the largest fixed cost of a small stage ([cost.md](cost.md)); staging is checked by the live eval on every deploy instead. The fixture page ships with every site deploy. It is not a post: no account owns it and it says so.
+- **Health checks:** Route 53, Health checks, `LongTweet-<stage>-site-health-check` (the app's health fixture page, `/healthchk`, served from `app/healthchk.html` through the same CloudFront function and S3 path as post pages; the body must contain `longtweet-health-fixture`) and `LongTweet-<stage>-api-health-check` (`/api/health?deep=1` through CloudFront, API Gateway and the Lambda, which reads DynamoDB and S3; the body must contain `"deep":"ok"`, which only the deep route returns). They run every 30 seconds from 3 regions whatever the traffic. They are on for production and off by default for staging and dev stages (`healthChecks` in `infra/config.ts`), because they are the largest fixed cost of a small stage ([cost.md](cost.md)); staging is checked by the live eval on every deploy instead. The fixture page ships with every site deploy. It is not a post: no account owns it and it says so.
 
 Useful Logs Insights queries (pick the Lambda's log group):
 
@@ -116,7 +116,7 @@ Once for the repository:
 
 - **Staging** deploys itself: every push to `master` runs "Deploy staging", which builds, tests, deploys `LongTweet-staging` through the staging roles, then runs the live eval (`npm run eval:staging`): sign up a throwaway account, publish, read the page through CloudFront, check it, delete it, wait for the 404, delete the account. To redeploy without a new commit, run the workflow from the Actions tab.
 - **Your own dev stack** from your laptop: `npm run deploy` (stage `dev-<you>`), `npm run destroy` to remove it. Dev stages use the default bootstrap roles and need no alarm email.
-- **Synthesizing staging or production locally** (no deploy): `LONGTWEET_ALLOW_NO_ALARM_EMAIL=yes npm run synth -- --stage staging`.
+- **The alarm email is a deploy parameter.** Staging and production templates take it as the NoEcho CloudFormation parameter `AlarmEmail` with no default, so it is never in the repository, a synthesized template or a CI artifact, and a deploy without it fails. The workflows pass it from the environment secret `LONGTWEET_ALARM_EMAIL`; for a deploy from your laptop, set `LONGTWEET_ALARM_EMAIL` and it becomes the default in your local template.
 - **Production is never deployed from a laptop.** Use the promote workflow.
 
 ## Promote
@@ -282,9 +282,9 @@ Route 53 could not read the health fixture page `/healthchk` (with its text `lon
 
 ### api-health-check
 
-Route 53 could not get `"ok":true` from `/api/health?deep=1` through CloudFront, API Gateway and the Lambda for 2 minutes. The deep check reads DynamoDB and S3 (cached for 10 seconds), so a storage problem fails it too. Sign-in and publishing are down, even if nobody is trying right now.
+Route 53 could not get `"deep":"ok"` from `/api/health?deep=1` through CloudFront, API Gateway and the Lambda for 2 minutes. The deep check reads DynamoDB and S3 (cached for 10 seconds), so a storage problem fails it too. Sign-in and publishing are down, even if nobody is trying right now.
 
-1. `curl -s "$SITE_URL/api/health?deep=1"` (a 503 with `"ok":false` means DynamoDB or S3 failed), then the "Recent failures" query above.
+1. `curl -s "$SITE_URL/api/health?deep=1"` (a 503 means DynamoDB or S3 failed), then the "Recent failures" query above.
 2. Right after a deploy: roll back.
 3. Throttling or errors: follow lambda-throttles or lambda-errors.
 

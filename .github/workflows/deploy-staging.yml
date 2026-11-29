@@ -4,10 +4,13 @@
 # This workflow never touches production. Production only changes through
 # promote-production.yml, by hand, after a reviewer approves.
 #
-# AWS access is GitHub OIDC (no stored AWS keys): the job assumes the role in
-# AWS_STAGING_ROLE_ARN, which only trusts jobs from this repository running in
-# the "staging" GitHub environment. If that variable or secret is not set, the
-# deploy job is skipped with a notice. See docs/runbook.md, "One-time setup".
+# AWS access is GitHub OIDC (no stored AWS keys): the deploy job assumes the
+# role in AWS_STAGING_ROLE_ARN, which only trusts this workflow file on master
+# in the "staging" GitHub environment. Only that job can request an OIDC
+# token, and it runs no repository code: the build job synthesizes the stack
+# into an artifact, and the deploy job hands it to a pinned CDK CLI. If the
+# role is not set, the deploy is skipped with a notice. See
+# docs/runbook.md, "One-time setup".
 name: Deploy staging
 
 on:
@@ -76,26 +79,20 @@ jobs:
       - run: npm test
       - run: npm run build
       - name: Synthesize the staging stack (no AWS credentials needed)
-        env:
-          # Synth only: the alarm email is a deploy-time secret.
-          LONGTWEET_ALLOW_NO_ALARM_EMAIL: 'yes'
         run: npx cdk synth "$STACK" -c stage="$STAGE" --quiet
 
-  deploy:
-    # promote-production.yml finds this job by name to prove a commit passed
-    # staging. Renaming it means older commits no longer count as passed.
-    name: Deploy to staging and run the live eval
+  build:
+    name: Synthesize the staging deploy
     needs: [preflight, test]
     # Skipped (not green) when the role is not configured. Only master deploys.
     if: needs.preflight.outputs.configured == 'true' && github.ref == 'refs/heads/master'
     runs-on: ubuntu-latest
-    timeout-minutes: 60
-    environment:
-      name: staging
-      url: ${{ steps.outputs.outputs.site_url }}
+    timeout-minutes: 20
+    # No id-token here: dependencies and the build run without any way to AWS.
     permissions:
       contents: read
-      id-token: write # to request the GitHub OIDC token for AWS
+    outputs:
+      cdk_version: ${{ steps.cdk.outputs.version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -106,6 +103,52 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm run build
+      - name: Synthesize ${{ env.STACK }}
+        run: npx cdk synth "$STACK" -c stage="$STAGE" --quiet
+      - name: Record the CDK CLI version for the deploy job
+        id: cdk
+        run: echo "version=$(node -p "require('aws-cdk/package.json').version")" >> "$GITHUB_OUTPUT"
+      # Templates and bundled code only. The alarm email is a deploy-time
+      # parameter, so no secret is in here.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cdk-out-staging-${{ github.sha }}-attempt-${{ github.run_attempt }}
+          path: cdk.out/
+          if-no-files-found: error
+          retention-days: 1
+
+  deploy:
+    # promote-production.yml finds this job and the eval job by name to prove
+    # a commit passed staging. Renaming them means older commits no longer
+    # count as passed.
+    name: Deploy to staging
+    needs: [build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    environment:
+      name: staging
+      url: ${{ steps.outputs.outputs.site_url }}
+    permissions:
+      contents: read
+      id-token: write # to request the GitHub OIDC token for AWS
+    outputs:
+      site_url: ${{ steps.outputs.outputs.site_url }}
+    steps:
+      - name: Check the alarm email is configured
+        env:
+          ALARM_EMAIL: ${{ secrets.LONGTWEET_ALARM_EMAIL }}
+        run: |
+          if [ -z "$ALARM_EMAIL" ]; then
+            echo "::error::LONGTWEET_ALARM_EMAIL is not set on the staging environment. Setup: docs/runbook.md#one-time-setup"
+            exit 1
+          fi
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: cdk-out-staging-${{ github.sha }}-attempt-${{ github.run_attempt }}
+          path: cdk.out
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
 
       - name: Get short-lived AWS credentials (OIDC)
         uses: aws-actions/configure-aws-credentials@45666896f5d8e0f10ae255413f3a4cdd03bdc8f5 # v6.3.1
@@ -114,13 +157,16 @@ jobs:
           role-session-name: longtweet-staging-${{ github.run_id }}
           aws-region: ${{ env.AWS_REGION }}
 
+      # The same CDK CLI version the build used, from the npm registry; no
+      # repository code runs in this job.
       - name: Deploy ${{ env.STACK }}
         env:
-          # From the staging environment's secrets; the deploy fails without it.
-          LONGTWEET_ALARM_EMAIL: ${{ secrets.LONGTWEET_ALARM_EMAIL }}
+          CDK_VERSION: ${{ needs.build.outputs.cdk_version }}
+          ALARM_EMAIL: ${{ secrets.LONGTWEET_ALARM_EMAIL }}
         run: |
-          npx cdk deploy "$STACK" -c stage="$STAGE" \
+          npx --yes "aws-cdk@${CDK_VERSION}" deploy "$STACK" --app cdk.out \
             --require-approval never \
+            --parameters "AlarmEmail=${ALARM_EMAIL}" \
             --outputs-file cdk-outputs.json
 
       - name: Read the site URL from the stack outputs
@@ -134,12 +180,29 @@ jobs:
           echo "site_url=${site_url%/}" >> "$GITHUB_OUTPUT"
           echo "Staging is at ${site_url}" >> "$GITHUB_STEP_SUMMARY"
 
+  eval:
+    name: Live eval against staging
+    needs: [deploy]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    # No AWS access: the eval only uses the public site.
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+      - run: npm ci
       - name: Install the browser for the eval
         run: npx playwright install --with-deps chromium
 
       - name: Live eval against staging
         env:
-          LONGTWEET_EVAL_URL: ${{ steps.outputs.outputs.site_url }}
+          LONGTWEET_EVAL_URL: ${{ needs.deploy.outputs.site_url }}
         run: npm run eval:staging
 
       - name: Upload the eval trace

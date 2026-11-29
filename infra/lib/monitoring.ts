@@ -17,7 +17,7 @@
  * interfaces), so it can be attached to the app stack in one line and tested on
  * its own with stand-in resources.
  */
-import { Annotations, Aws, CfnOutput, Duration, Stack, Token } from 'aws-cdk-lib';
+import { Annotations, Aws, CfnOutput, CfnParameter, Duration, Stack, Token } from 'aws-cdk-lib';
 import * as apigwv2 from 'aws-cdk-lib/aws-apigatewayv2';
 import * as budgets from 'aws-cdk-lib/aws-budgets';
 import * as cloudfront from 'aws-cdk-lib/aws-cloudfront';
@@ -78,9 +78,10 @@ export const HEALTH_FIXTURE_TEXT = 'longtweet-health-fixture';
 /**
  * The API's deep health route: one DynamoDB read and one S3 HEAD (cached for
  * 10 seconds per Lambda instance), so storage problems fail the check too.
+ * Only the deep route answers this marker; plain /api/health does not.
  */
 export const API_HEALTH_PATH = '/api/health?deep=1';
-export const API_HEALTH_TEXT = '"ok":true';
+export const API_HEALTH_TEXT = '"deep":"ok"';
 
 /**
  * Route 53 health checkers in three regions: enough to tell an outage from
@@ -121,7 +122,7 @@ export interface MonitoringProps {
   /**
    * Where alarm and budget notifications go. When unset the topic has no
    * subscription and nobody is told. `monitorStack` requires it for staging
-   * and production (see `resolveAlarmEmail`).
+   * and production, as a deploy-time parameter (see `alarmEmailFor`).
    */
   readonly alarmEmail?: string;
   /**
@@ -383,7 +384,7 @@ export class Monitoring extends Construct {
         datapointsToAlarm: 2,
         treatMissingData: BREACHING,
         reason:
-          'Route 53 calls GET /api/health?deep=1 through CloudFront, API Gateway and the Lambda every 30 seconds from 3 regions; the Lambda reads DynamoDB and S3 and must answer "ok":true. Sign-in and publishing are down when this fails, even if nobody is trying. Missing data counts as failing.',
+          'Route 53 calls GET /api/health?deep=1 through CloudFront, API Gateway and the Lambda every 30 seconds from 3 regions; the Lambda reads DynamoDB and S3 and must answer "deep":"ok". Sign-in and publishing are down when this fails, even if nobody is trying. Missing data counts as failing.',
       },
     ];
   }
@@ -887,47 +888,46 @@ export interface MonitoredStack extends Construct {
 
 const EMAIL_PATTERN = /^[^@\s]+@[^@\s]+\.[^@\s]+$/;
 
+/** Name of the CloudFormation parameter that carries the alarm email. */
+export const ALARM_EMAIL_PARAMETER = 'AlarmEmail';
+
 /**
  * The alarm email for a stage. It is never committed (this repository is
- * public): it comes from `-c alarmEmail=...` or the LONGTWEET_ALARM_EMAIL
- * environment variable, which the deploy workflows set from a GitHub secret.
+ * public), never written into a synthesized template in CI, and never in a
+ * build artifact.
  *
- * Staging and production refuse to synthesize without one, so a deploy can
- * never create alarms that tell nobody. Synthesizing without deploying (CI)
- * opts out explicitly with LONGTWEET_ALLOW_NO_ALARM_EMAIL=yes or
- * `-c allowNoAlarmEmail=true`.
+ * Staging and production take it as a NoEcho CloudFormation parameter with
+ * no default, so the deploy step passes it (`--parameters AlarmEmail=...`,
+ * from a GitHub environment secret) and a deploy without it fails: alarms can
+ * never be created with nobody to tell. Synthesizing needs nothing. For a
+ * deploy from a laptop, LONGTWEET_ALARM_EMAIL or `-c alarmEmail=...` becomes
+ * the parameter's default in that local template only.
+ *
+ * Other stages (personal dev stacks) use the email if one is given.
  */
-export function resolveAlarmEmail(
-  scope: Construct,
+export function alarmEmailFor(
+  stack: Stack,
   stage: string,
   env: NodeJS.ProcessEnv = process.env,
 ): string | undefined {
-  const fromContext: unknown = scope.node.tryGetContext('alarmEmail');
+  const fromContext: unknown = stack.node.tryGetContext('alarmEmail');
   const email =
     (typeof fromContext === 'string' && fromContext.trim()) ||
     env.LONGTWEET_ALARM_EMAIL?.trim() ||
     undefined;
-  if (email !== undefined) {
-    if (!EMAIL_PATTERN.test(email)) {
-      throw new Error(`Monitoring: the alarm email for ${stage} is not an email address.`);
-    }
-    return email;
+  if (email !== undefined && !EMAIL_PATTERN.test(email)) {
+    throw new Error(`Monitoring: the alarm email for ${stage} is not an email address.`);
   }
-  if (!ALARM_EMAIL_REQUIRED_STAGES.includes(stage)) return undefined;
-  const allowMissing =
-    env.LONGTWEET_ALLOW_NO_ALARM_EMAIL === 'yes' ||
-    String(scope.node.tryGetContext('allowNoAlarmEmail') ?? '') === 'true';
-  if (!allowMissing) {
-    throw new Error(
-      `Monitoring: ${stage} needs an alarm email. Set LONGTWEET_ALARM_EMAIL (or -c alarmEmail=...). ` +
-        'To synthesize without deploying, set LONGTWEET_ALLOW_NO_ALARM_EMAIL=yes.',
-    );
-  }
-  Annotations.of(scope).addWarningV2(
-    'longtweet:monitoring-no-alarm-email',
-    `Monitoring: ${stage} has no alarm email. Fine for a synth check, never for a deploy.`,
-  );
-  return undefined;
+  if (!ALARM_EMAIL_REQUIRED_STAGES.includes(stage)) return email;
+  const parameter = new CfnParameter(stack, ALARM_EMAIL_PARAMETER, {
+    type: 'String',
+    noEcho: true,
+    description: `Where Long Tweet ${stage} alarm and budget emails go. Required.`,
+    allowedPattern: EMAIL_PATTERN.source,
+    constraintDescription: 'must be an email address',
+    ...(email !== undefined ? { default: email } : {}),
+  });
+  return parameter.valueAsString;
 }
 
 /**
@@ -944,7 +944,7 @@ export function monitorStack(stack: MonitoredStack): Monitoring {
     table: stack.table,
     bucket: stack.bucket,
     distribution: stack.distribution,
-    alarmEmail: resolveAlarmEmail(stack, config.stage),
+    alarmEmail: alarmEmailFor(Stack.of(stack), config.stage),
     monthlyBudgetUsd: config.monthlyBudgetUsd,
     cloudFrontAdditionalMetrics: config.cloudFrontAdditionalMetrics ?? false,
     // Off unless the stage turns them on (production does).
