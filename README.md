@@ -98,10 +98,10 @@ The function reads them at cold start; X sign-in turns on when both exist. Local
 ```sh
 npm ci
 npm run dev        # http://localhost:3000 with hot reload
-npm run seed       # optional: a "demo" account with sample posts in four languages
+npm run seed       # optional, with the server stopped: a "demo" account with sample posts in four languages
 ```
 
-The local server plays the part of CloudFront, S3, API Gateway and Lambda on one port. It runs the same Hono app the Lambda runs, stores data as files under `./data` (a data directory from an earlier version of this code keeps working: old files are converted as they are used; while the server runs it holds `.server.pid` there, an exclusive lock that tools writing to the same directory check, released only after in-flight work has finished), and routes every other path with the same routing module as the CloudFront Function. Copy [`.env.example`](.env.example) to `.env` to change the port, site name, sign-up policy or X keys.
+The local server plays the part of CloudFront, S3, API Gateway and Lambda on one port. It runs the same Hono app the Lambda runs, stores data as files under `./data` (a data directory from an earlier version of this code keeps working: old files are converted as they are used; while the server runs it holds `.server.pid` there, an exclusive lock: one process per data directory, so the seed script and the migration wait for the server to stop. The lock is released only after in-flight work has finished. The file-system storage is for local development and tests, never production), and routes every other path with the same routing module as the CloudFront Function. Copy [`.env.example`](.env.example) to `.env` to change the port, site name, sign-up policy or X keys.
 
 | Command                          | What it does                                                                     |
 | -------------------------------- | -------------------------------------------------------------------------------- |
