@@ -271,7 +271,14 @@ describe('Monitoring', () => {
     const operations = errorStats.map(
       (m) => m.Metric.Dimensions?.find((d) => d.Name === 'Operation')?.Value,
     );
-    expect(operations.sort()).toEqual(['DeleteItem', 'GetItem', 'PutItem', 'Query', 'UpdateItem']);
+    expect(operations.sort()).toEqual([
+      'DeleteItem',
+      'GetItem',
+      'PutItem',
+      'Query',
+      'TransactWriteItems',
+      'UpdateItem',
+    ]);
   });
 
   it('subscribes the alarm email to one topic that only accepts TLS', () => {

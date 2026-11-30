@@ -443,7 +443,7 @@ DynamoDB throttled a read or write in the last 10 minutes. The table is on-deman
 
 Diagnose with aggregate numbers only (no tool that records keys, such as Contributor Insights, because keys include post ids and user ids):
 
-1. Dashboard, "DynamoDB: throttled requests by operation": which operation (GetItem, PutItem, UpdateItem, DeleteItem, Query) is throttled, and since when.
+1. Dashboard, "DynamoDB: throttled requests by operation": which operation (GetItem, PutItem, UpdateItem, DeleteItem, Query, TransactWriteItems) is throttled, and since when.
 2. Dashboard, "Writes: API requests, 4xx, 5xx", and this Logs Insights query, to see which API route the load comes from:
 
    ```

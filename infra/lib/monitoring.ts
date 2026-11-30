@@ -40,9 +40,10 @@ export const CLOUDFRONT_METRICS_REGION = 'us-east-1';
 export const RUNBOOK_URL = 'https://github.com/ricokahler/longtweet.io/blob/master/docs/runbook.md';
 
 /**
- * The DynamoDB operations the app uses (the same five its IAM policy allows).
- * DynamoDB reports SystemErrors per operation, and every metric in an alarm
- * is billed, so the alarm sums only these.
+ * The DynamoDB operations the app calls: single-item reads and writes, Query,
+ * and TransactWriteItems (session creation and other all-or-nothing writes).
+ * DynamoDB reports SystemErrors and ThrottledRequests per operation, and
+ * every metric in an alarm is billed, so the alarm sums only these.
  */
 export const DYNAMODB_OPERATIONS: readonly dynamodb.Operation[] = [
   dynamodb.Operation.GET_ITEM,
@@ -50,6 +51,7 @@ export const DYNAMODB_OPERATIONS: readonly dynamodb.Operation[] = [
   dynamodb.Operation.UPDATE_ITEM,
   dynamodb.Operation.DELETE_ITEM,
   dynamodb.Operation.QUERY,
+  dynamodb.Operation.TRANSACT_WRITE_ITEMS,
 ];
 
 /**
