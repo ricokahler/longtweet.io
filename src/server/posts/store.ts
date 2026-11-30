@@ -50,9 +50,15 @@ export interface PublishingMarker {
 /** A publish still "publishing" after this long has died: the sweep withdraws it. */
 export const STALE_PUBLISH_MS = 5 * 60_000;
 
-/** What stays at posts/{id} after a post is deleted. Holds nothing about the post. */
+/**
+ * What stays at posts/{id} after a post is deleted. Holds nothing about the
+ * post. One written by account deletion carries an opaque tag of that
+ * account generation (a hash, never the user id), so a later run of the
+ * same deletion can tell its own reservations from anyone else's.
+ */
 export interface PostTombstone {
   deleted: true;
+  reservedBy?: string;
 }
 
 type StoredPost = PostRecord | PostTombstone;
@@ -220,6 +226,35 @@ export async function readOwnedPost(
   return { post, version: stored.version };
 }
 
+/** What is stored under a post id right now. */
+export type PostRecordState =
+  | { kind: 'claim'; claim: OwnedPost }
+  | { kind: 'tombstone'; reservedBy?: string }
+  | { kind: 'none' };
+
+export async function readPostRecord(kv: KeyValueStore, postId: string): Promise<PostRecordState> {
+  const stored = await kv.getVersioned<StoredPost>(postRecordKey(postId));
+  if (!stored) return { kind: 'none' };
+  if (isClaim(stored.value)) {
+    return { kind: 'claim', claim: { post: stored.value, version: stored.version } };
+  }
+  const { reservedBy } = stored.value;
+  return reservedBy === undefined ? { kind: 'tombstone' } : { kind: 'tombstone', reservedBy };
+}
+
+/**
+ * Takes an id that has no record yet out of circulation, for the account
+ * generation `reservedBy`: a tombstone created only if nothing is there.
+ * False when someone claimed (or retired) the id first: then it is theirs.
+ */
+export async function reservePostId(
+  kv: KeyValueStore,
+  postId: string,
+  reservedBy: string,
+): Promise<boolean> {
+  return kv.setIfAbsent<StoredPost>(postRecordKey(postId), { deleted: true, reservedBy });
+}
+
 /** The post's record if it is claimed (live or publishing), by whoever; null for a tombstone or nothing. */
 export async function readClaim(kv: KeyValueStore, postId: string): Promise<OwnedPost | null> {
   const stored = await kv.getVersioned<StoredPost>(postRecordKey(postId));
@@ -243,8 +278,14 @@ export async function retirePost(kv: KeyValueStore, owned: OwnedPost): Promise<v
  * a publisher still at work sees its switch to live fail and removes what it
  * writes. False when the record changed meanwhile.
  */
-export async function withdrawPost(kv: KeyValueStore, owned: OwnedPost): Promise<boolean> {
-  return kv.setIfVersion<StoredPost>(postRecordKey(owned.post.id), TOMBSTONE, owned.version);
+export async function withdrawPost(
+  kv: KeyValueStore,
+  owned: OwnedPost,
+  reservedBy?: string,
+): Promise<boolean> {
+  const tombstone: PostTombstone =
+    reservedBy === undefined ? TOMBSTONE : { deleted: true, reservedBy };
+  return kv.setIfVersion<StoredPost>(postRecordKey(owned.post.id), tombstone, owned.version);
 }
 
 /**

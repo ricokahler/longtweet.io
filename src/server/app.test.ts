@@ -1825,7 +1825,13 @@ describe('cleanup entries and session generations', () => {
       await remove(key);
     });
     expect((await call('DELETE', '/api/me', { token })).status).toBe(500);
-    expect(await storage.kv.get(`posts/${id}`)).toEqual({ deleted: true });
+    // Withdrawn: a tombstone tagged by this deletion, with no user id in it.
+    const tombstone = await storage.kv.get<{ deleted?: boolean; reservedBy?: string }>(
+      `posts/${id}`,
+    );
+    expect(tombstone?.deleted).toBe(true);
+    expect(typeof tombstone?.reservedBy).toBe('string');
+    expect(JSON.stringify(tombstone)).not.toContain(user.id);
     expect(await storage.blobs.get(`posts/${id}`)).not.toBeNull();
     // The tombstone did not take the cleanup entry with it.
     expect(await storage.kv.list(`user-posts/${user.id}/`)).toEqual([entry]);
@@ -1840,6 +1846,92 @@ describe('cleanup entries and session generations', () => {
     expect(await storage.kv.list(`user-posts/${user.id}/`)).toEqual([]);
     expect(await storage.kv.list('publishing/')).toEqual([]);
     expect(await storage.kv.get(`users/${user.id}`)).toBeNull();
+  });
+
+  it("an in-flight id with no record is reserved first, so another author's later claim is never touched", async () => {
+    const ids = forcedPostId();
+    const { call, signUp, publish, storage, clock } = setup({}, { random: ids.random });
+    const a = await signUp('author_a');
+    const b = await signUp('author_b');
+    const contested = 'Contest99';
+
+    // A's publish registers the id, then dies before claiming the record.
+    ids.force(contested);
+    const setIfAbsent = storage.kv.setIfAbsent.bind(storage.kv);
+    let claims = 0;
+    vi.spyOn(storage.kv, 'setIfAbsent').mockImplementation((key, value, options) => {
+      if (key === `posts/${contested}` && claims++ === 0) return new Promise(() => undefined);
+      return setIfAbsent(key, value, options);
+    });
+    void publish(a.token);
+    await vi.waitFor(async () => {
+      const record = await storage.kv.get<UserRecord>(`users/${a.user.id}`);
+      expect(Object.keys(record?.publishing ?? {})).toEqual([contested]);
+    });
+
+    // A's deletion reads the id (no record yet), and right then B claims it
+    // and publishes.
+    expect((await call('DELETE', '/api/me', { token: a.token })).status).toBe(202);
+    clock.advance(31_000);
+    const getVersioned = storage.kv.getVersioned.bind(storage.kv);
+    let planned = false;
+    vi.spyOn(storage.kv, 'getVersioned').mockImplementation(async (key) => {
+      const result = await getVersioned(key);
+      if (key === `posts/${contested}` && !planned) {
+        planned = true;
+        ids.force(contested);
+        expect((await publish(b.token, { title: 'Mine now' })).status).toBe(201);
+      }
+      return result;
+    });
+    expect((await call('DELETE', '/api/me', { token: a.token })).status).toBe(204);
+    expect(planned).toBe(true);
+
+    // B's post is whole: record, page, body, and its place in B's list.
+    expect(await storage.kv.get<PostRecord>(`posts/${contested}`)).toMatchObject({
+      authorId: b.user.id,
+      title: 'Mine now',
+      state: 'live',
+    });
+    expect(await storage.blobs.get(`posts/${contested}`)).not.toBeNull();
+    expect(await storage.blobs.get(`content/${contested}.json`)).not.toBeNull();
+    expect(await storage.kv.list(`user-posts/${b.user.id}/`)).toEqual([
+      `user-posts/${b.user.id}/${contested}`,
+    ]);
+    expect(await storage.kv.get(`users/${a.user.id}`)).toBeNull();
+  });
+
+  it('an in-flight id with no record is reserved, so nobody can claim it afterwards', async () => {
+    const ids = forcedPostId();
+    const { call, signUp, publish, storage, clock } = setup({}, { random: ids.random });
+    const a = await signUp('author_a');
+    const b = await signUp('author_b');
+    const contested = 'Contest77';
+    ids.force(contested);
+    const setIfAbsent = storage.kv.setIfAbsent.bind(storage.kv);
+    let claims = 0;
+    vi.spyOn(storage.kv, 'setIfAbsent').mockImplementation((key, value, options) => {
+      if (key === `posts/${contested}` && claims++ === 0) return new Promise(() => undefined);
+      return setIfAbsent(key, value, options);
+    });
+    void publish(a.token);
+    await vi.waitFor(async () => {
+      const record = await storage.kv.get<UserRecord>(`users/${a.user.id}`);
+      expect(Object.keys(record?.publishing ?? {})).toEqual([contested]);
+    });
+    expect((await call('DELETE', '/api/me', { token: a.token })).status).toBe(202);
+    clock.advance(31_000);
+    expect((await call('DELETE', '/api/me', { token: a.token })).status).toBe(204);
+    const reserved = await storage.kv.get<{ deleted?: boolean; reservedBy?: string }>(
+      `posts/${contested}`,
+    );
+    expect(reserved?.deleted).toBe(true);
+    expect(typeof reserved?.reservedBy).toBe('string');
+    // B draws the same id later: it is taken, so B's post gets another one.
+    ids.force(contested);
+    const response = await publish(b.token);
+    expect(response.status).toBe(201);
+    expect(((await response.json()) as { id: string }).id).not.toBe(contested);
   });
 
   it('a live post whose page failed to delete stays on the list until it is gone', async () => {
@@ -2059,7 +2151,7 @@ describe('publishing state', () => {
     expect((await call('DELETE', '/api/me', { token })).status).toBe(202);
     clock.advance(31_000);
     expect((await call('DELETE', '/api/me', { token })).status).toBe(204);
-    expect(await storage.kv.get(`posts/${id}`)).toEqual({ deleted: true });
+    expect(await storage.kv.get(`posts/${id}`)).toMatchObject({ deleted: true });
 
     // The publisher then writes its page, finds the post withdrawn, and
     // takes the page and body down again.
@@ -2069,7 +2161,7 @@ describe('publishing state', () => {
     expect(response.status).toBe(409);
     expect(put.mock.calls.map(([key]) => key)).toEqual([`posts/${id}`]);
     expect(storage.blobs.keys()).toEqual([]);
-    expect(await storage.kv.get(`posts/${id}`)).toEqual({ deleted: true });
+    expect(await storage.kv.get(`posts/${id}`)).toMatchObject({ deleted: true });
     expect(await storage.kv.list('publishing/')).toEqual([]);
   });
 });

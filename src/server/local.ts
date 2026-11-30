@@ -10,6 +10,7 @@ import { noopInvalidator } from './cdn';
 import { baseConfigFromEnv, type AppConfig } from './config';
 import { createJsonLogger } from './logger';
 import { MemoryRateLimiter } from './rate-limit';
+import { createShutdown, Drain } from './lifecycle';
 import { claimServerPid } from './server-pid';
 import { runDeletionSweep } from './sweeper';
 import { POST_CACHE_CONTROL, RESPONSE_SECURITY_HEADERS, ROBOTS_NOINDEX } from '../shared/constants';
@@ -146,6 +147,18 @@ async function readClientFile(relative: string): Promise<Uint8Array | null> {
 type ViteServer = Awaited<ReturnType<typeof import('vite').createServer>>;
 
 async function main() {
+  // The data directory lock comes first: nothing is written to the
+  // directory before this process holds it.
+  let releasePid: () => void;
+  try {
+    releasePid = await claimServerPid(dataDir, port);
+  } catch (error) {
+    console.error(error instanceof Error ? error.message : error);
+    process.exit(1);
+  }
+  process.on('exit', () => releasePid());
+  const drain = new Drain();
+
   // What the deploy's custom resource does on AWS: write the uptime fixture
   // to posts/healthchk, where /healthchk reads it like any post. Only when
   // it changed, so restarts do not pile up versions of the same page.
@@ -172,6 +185,8 @@ async function main() {
   }
 
   const server = http.createServer((req, res) => {
+    // In flight until the response is done (or the client went away).
+    void drain.track(new Promise<void>((resolve) => res.on('close', resolve)));
     void (async () => {
       // Route the raw path, exactly as CloudFront sees it: URL parsing would
       // resolve "/assets/../content/x" to "/content/x" before routing.
@@ -246,40 +261,42 @@ async function main() {
     });
   });
 
-  // Tells tools that write to the data directory (the migration) that a
-  // server is using it. Removed on SIGINT, SIGTERM and a normal exit.
-  let releasePid: () => void = () => undefined;
-  process.on('exit', () => releasePid());
   server.listen(port, host, () => {
-    try {
-      releasePid = claimServerPid(dataDir, port);
-    } catch (error) {
-      console.error(error instanceof Error ? error.message : error);
-      server.close();
-      process.exitCode = 1;
-      return;
-    }
     console.log(
       `Long Tweet (${dev ? 'dev' : 'local'}) on http://${host === '0.0.0.0' ? 'localhost' : host}:${port}`,
     );
     console.log(`Data directory: ${dataDir}`);
   });
+  server.on('error', (error) => {
+    console.error(error.message);
+    releasePid();
+    process.exit(1);
+  });
 
   // Like the EventBridge schedule on AWS: finishes account deletions whose
   // owner did not come back. Errors are already in the sweep's log line.
   const sweeper = setInterval(() => {
-    runDeletionSweep({ ...storage, cdn: noopInvalidator }, logger, 'local').catch(() => undefined);
+    void drain
+      .track(runDeletionSweep({ ...storage, cdn: noopInvalidator }, logger, 'local'))
+      .catch(() => undefined);
   }, SWEEP_INTERVAL_MS);
   sweeper.unref();
 
-  const shutdown = () => {
-    releasePid();
-    clearInterval(sweeper);
-    server.close();
-    void vite?.close();
-  };
-  process.on('SIGINT', shutdown);
-  process.on('SIGTERM', shutdown);
+  // Stop taking work, let what is in flight finish, then release the lock last.
+  const shutdown = createShutdown({
+    stopNewWork: () => {
+      clearInterval(sweeper);
+      server.close();
+      server.closeIdleConnections();
+    },
+    drain,
+    closeRest: () => vite?.close(),
+    release: () => releasePid(),
+    exit: (code) => process.exit(code),
+    log: (message) => console.log(message),
+  });
+  process.on('SIGINT', () => void shutdown());
+  process.on('SIGTERM', () => void shutdown());
 }
 
 void main();
