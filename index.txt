@@ -37,8 +37,11 @@ DARK MODE AND THE TOGGLE (all three)
 - light-dark() needs Chrome 123, Safari 17.5 or Firefox 120. Older browsers fall back to their
   own default colors (black on white, or white on black), so text stays readable.
 - Share cards: X shows the same og:image in light and dark timelines, so a post gets one image.
-  The dark card is an alternative, not an automatic switch: pick one per direction site-wide, or
-  render the card in the theme the author had on when they published.
+  Decided: one fixed card per direction, rendered at publish time, never tied to the author's or
+  reader's theme (migrated posts have none, and a re-render must give the same image). Default
+  variant: Signal uses card.dark.png, Notebook and Broadside use card.png (light). Both variants
+  stay here so Rico can change this when he picks. The x-preview files pair each card with the
+  matching X theme; in practice the chosen card shows in both.
 
 PALETTES
 Only the base colors are picked. Every other value is computed at build time with color2k
