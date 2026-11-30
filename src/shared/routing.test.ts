@@ -8,6 +8,7 @@ import {
 import { renderNotFoundPage } from './render/not-found-page';
 import {
   APP_ROUTE_PATTERN,
+  ADMIN_INDEX_KEY,
   HEALTH_FIXTURE_KEY,
   isPostId,
   redirectLocation,
@@ -28,6 +29,12 @@ describe('routeRequest', () => {
     '/index.html',
   ])('sends the app route %s to app/index.html', (uri) => {
     expect(routeRequest(uri)).toEqual({ kind: 'app', key: 'app/index.html' });
+  });
+
+  it.each(['/admin', '/admin/enroll'])('uses the private app shell at %s', (uri) => {
+    expect(routeRequest(uri)).toEqual({ kind: 'app', key: ADMIN_INDEX_KEY });
+    expect(APP_ROUTE_PATTERN.test(uri)).toBe(true);
+    expect(routeRequest(uri + '/')).toEqual({ kind: 'redirect', location: uri });
   });
 
   it('maps assets and root files into app/', () => {
@@ -110,6 +117,7 @@ describe('routeRequest', () => {
     '/posts/3hiz8afxa',
     '/posts/3hiz8afxa/',
     '/app/index.html',
+    '/app/admin.html',
     '/app/assets/index.js',
     '/app/404.html',
     '/3hiz8afxa.json',
@@ -196,6 +204,7 @@ describe('CloudFront viewer-request function', () => {
     '/content/abc.json',
     '/posts/3hiz8afxa',
     '/app/index.html',
+    '/app/admin.html',
     '/app/404.html',
     '/legacy/x.png',
     '/exports/a.zip',

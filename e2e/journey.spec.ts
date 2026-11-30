@@ -102,9 +102,7 @@ test('sign up, write with preview, publish, read the post, use the author contro
   await expect(page.locator('.by a')).toHaveCount(0);
   const controls = page.getByRole('complementary', { name: 'This is your post' });
   await expect(controls).toBeVisible();
-  await expect(
-    controls.getByText(`127.0.0.1:${new URL(E2E_BASE_URL).port}/${postId}`),
-  ).toBeVisible();
+  await expect(controls.getByText(`${new URL(E2E_BASE_URL).host}/${postId}`)).toBeVisible();
   await expect(controls.getByRole('link', { name: 'Share on X' })).toHaveAttribute(
     'href',
     `https://x.com/intent/post?url=${E2E_BASE_URL}/${postId}`,

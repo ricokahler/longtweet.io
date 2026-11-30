@@ -88,7 +88,7 @@ function handler(event) {
   var response = event.response;
   var uri = event.request.uri;
   var isPost = uri.indexOf('/' + POSTS_PREFIX) === 0 || routeRequest(uri).kind === 'post';
-  if (isPost) {
+  if (isPost || isAdminPath(uri) || uri === '/' + ADMIN_INDEX_KEY) {
     response.headers['x-robots-tag'] = { value: 'noindex, nofollow' };
   }
   return response;

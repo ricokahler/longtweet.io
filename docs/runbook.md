@@ -302,6 +302,42 @@ The Lambda reads the X consumer key and secret from SSM Parameter Store (SecureS
 
 4. Sign in with X on that stage to check.
 
+## Owner dashboard
+
+### Enroll and add a passkey
+
+1. In the stage's CloudFormation outputs, find `AdminEnrollmentSecretArn`. Open that secret in Secrets Manager and retrieve its current plaintext token. The secret is tagged with the stage. Keep the token out of chat, logs, shell history and the repository.
+2. Open `/admin/enroll` on the stage's configured site origin. This is its custom site domain or its CloudFront domain when it has no custom domain. Paste the token, choose **Create passkey** and verify on your device. Successful enrollment consumes the token.
+3. Open `/admin` and choose **Sign in with a passkey**. The admin session is separate from the writer account. It expires after one idle hour and at most eight hours after sign-in. The bearer token stays in the tab's session storage.
+4. Under **Passkeys**, choose **Add a passkey**. Use a registered passkey to verify. Select **Create new passkey** and choose the device or security key to register. Keep a backup passkey on a second device. The dashboard accepts up to five.
+
+For local development, set a random `ADMIN_ENROLLMENT_TOKEN` of at least 24 characters in your local environment and open the matching `SITE_URL`. Use `http://localhost:<port>` for local WebAuthn. Keep the local token separate from any stage token.
+
+### Rotate the enrollment token and recover access
+
+In Secrets Manager, create a new current version (`AWSCURRENT`) of the stage's enrollment secret with a fresh random plaintext value. Use a password generator and at least 32 random characters. The API checks the current secret during enrollment, so a Lambda restart is unnecessary. Visit `/admin/enroll` and complete enrollment with the new value. Finishing recovery replaces the previous passkey set and revokes its sessions. Add backup passkeys again after signing in.
+
+Enrollment and sign-in audit records live in the stage's KV store for 90 days. They contain the action, UTC time, credential ID when available, and outcome. The existing rate limiter uses a hash of the source IP for a short-lived bucket.
+
+### Analytics and backfill
+
+- **Content.** Totals cover live posts and current accounts by provider. Activity counts currently published posts and distinct authors by publication date in UTC. Weeks start on Monday. Deletions count successful retirements after the dashboard code starts recording them. Older tombstones carry no deletion date or history. Test fixtures served outside the post database are excluded.
+- **Traffic.** CloudWatch supplies request totals, bytes downloaded and average 4xx and 5xx rates for the stage's CloudFront distribution. The 15-month view covers up to 455 days of CloudWatch retention. The API caches each range for five minutes per warm Lambda instance. The health panel shows CloudWatch metric alarm states for the stage.
+- **Cost.** `adminCostExplorer` in `infra/config.ts` enables the panel. Activate the `longtweet:stage` cost allocation tag in Billing first. Estimates group the tagged month-to-date unblended costs by service. Untagged or unsupported charges are outside the estimate. `adminCostBillingViewArn` can restrict reads to a specific billing view. The default is the stage account's primary view. Cost Explorer charges $0.01 per request, including additional pages. The API caches results for six hours per warm Lambda instance.
+- **Reader privacy and page speed.** CloudFront access logging stays off. The dashboard receives distribution-wide metrics, including non-post traffic. It has no individual visitor history, per-post views or rankings. Public pages add no trackers, scripts or requests for the dashboard. Each post still comes from the CDN as static HTML.
+
+After copying existing posts or completing the legacy migration, run the backfill once against the new stage's table. Use the `TableName` CloudFormation output and an operator role with `GetItem`, `Query`, `PutItem` and `ConditionCheckItem` on that table. The command prints its completion without printing data. It is safe to rerun after interruption. Run it again if migration rollback restores older records.
+
+```sh
+npm run backfill:analytics -- --table <new-stack-table> --region us-east-1
+```
+
+For a local data directory, stop the local server and run:
+
+```sh
+npm run backfill:analytics -- --data-dir ./data
+```
+
 ## Alarms
 
 Every alarm emails `LongTweet-<stage>-alarms` when it fires and again when it clears. For the traffic alarms, missing data (no traffic) never fires an alarm; for the two health checks (stages with `healthChecks` on, production by default), missing data counts as failing.

@@ -15,6 +15,8 @@ import { Terms } from './pages/terms';
 // The compose page carries the Markdown renderer, so it loads on demand.
 const Compose = lazy(() => import('./pages/compose').then((m) => m.Compose));
 
+const Admin = lazy(() => import('./admin/page').then((m) => m.Admin));
+
 function Pages() {
   const { path } = useLocation();
   return (
@@ -30,6 +32,8 @@ function Pages() {
           <Route path="/about" component={About} />
           <Route path="/privacy" component={Privacy} />
           <Route path="/terms" component={Terms} />
+          <Route path="/admin" component={Admin} />
+          <Route path="/admin/enroll" component={Admin} />
           <Route default component={NotFound} />
         </Router>
       </ErrorBoundary>

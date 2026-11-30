@@ -1,5 +1,11 @@
 import { defineConfig, devices } from '@playwright/test';
-import { chromiumExecutable, E2E_BASE_URL, E2E_PORT, e2eDataDir } from './e2e/env';
+import {
+  ADMIN_TEST_TOKEN,
+  chromiumExecutable,
+  E2E_BASE_URL,
+  E2E_PORT,
+  e2eDataDir,
+} from './e2e/env';
 
 // End-to-end tests against the real local server (built app + API + fs
 // storage in a temporary data directory). Run `npm run build` first.
@@ -42,6 +48,7 @@ export default defineConfig({
       HOST: '127.0.0.1',
       SITE_URL: E2E_BASE_URL,
       SIGNUPS: 'open',
+      ADMIN_ENROLLMENT_TOKEN: ADMIN_TEST_TOKEN,
       AUTH_ATTEMPTS_PER_WINDOW: '200',
       // One post per export part, so the journey exercises multi-part downloads.
       EXPORT_PART_MAX_POSTS: '1',

@@ -17,6 +17,7 @@ import { POST_CACHE_CONTROL, RESPONSE_SECURITY_HEADERS, ROBOTS_NOINDEX } from '.
 import { renderNotFoundPage } from '../shared/render/not-found-page';
 import { renderHealthFixture } from '../shared/render/health-fixture';
 import {
+  ADMIN_INDEX_KEY,
   HEALTH_FIXTURE_KEY,
   LEGACY_PREFIX,
   redirectLocation,
@@ -79,9 +80,18 @@ function localRequestInfo(c: RequestLike): RequestInfo {
 
 const storage = createFsStorage(dataDir);
 const logger = createJsonLogger({ stage: 'local' });
+const enrollmentToken = process.env.ADMIN_ENROLLMENT_TOKEN;
 const app = createApp({
   ...storage,
   config,
+  ...(enrollmentToken
+    ? {
+        admin: {
+          origin: config.siteUrl ?? `http://localhost:${port}`,
+          enrollmentToken: () => Promise.resolve(enrollmentToken),
+        },
+      }
+    : {}),
   rateLimiter: new MemoryRateLimiter(),
   cdn: noopInvalidator,
   logger,
@@ -209,11 +219,13 @@ async function main() {
           const template = await fs.readFile(path.join(ROOT, 'src/web/index.html'), 'utf8');
           html = await vite.transformIndexHtml(url.pathname + url.search, template);
         } else {
-          html = new TextDecoder().decode((await readClientFile('index.html')) ?? new Uint8Array());
+          const file = route.key.slice('app/'.length);
+          html = new TextDecoder().decode((await readClientFile(file)) ?? new Uint8Array());
         }
         return send(res, 200, html, {
           'Content-Type': 'text/html; charset=utf-8',
           'Cache-Control': 'no-cache',
+          ...(route.key === ADMIN_INDEX_KEY ? { 'X-Robots-Tag': ROBOTS_NOINDEX } : {}),
         });
       }
 

@@ -1,6 +1,6 @@
 # Long Tweet
 
-Long Tweet is a free place to publish posts that are too long for X or Bluesky and share the link. No ads, no trackers, no analytics, no cookies. Every post is unlisted: the only way to reach it is its link. It runs at [longtweet.io](https://longtweet.io) and the code is MIT licensed, so you can run your own copy on your own AWS account with one command.
+Long Tweet is a free place to publish posts that are too long for X or Bluesky and share the link. No ads, no reader tracking, no cookies. Every post is unlisted: the only way to reach it is its link. It runs at [longtweet.io](https://longtweet.io) and the code is MIT licensed, so you can run your own copy on your own AWS account with one command.
 
 > **Status:** longtweet.io still runs the 2020 code in [`legacy/`](legacy/) until production moves to this code. Everything at the repository root is the new version.
 
@@ -92,6 +92,12 @@ The function reads them at cold start; X sign-in turns on when both exist. Local
 - **Operations:** alarms, dashboards, deploys and incident steps: `docs/runbook.md` (added in the ops PR). Uptime checks can use `GET /api/health` (no auth, one cheap read, reports the stage), `GET /api/health?deep=1` (one table read and one check of the fixture page in the bucket, cached 10 seconds per instance; `{"ok":true,"deep":"ok"}` only when both pass, otherwise 503) and `/healthchk`, a fixed post page from the real renderer. It contains the string `longtweet-health-fixture` and is written to `posts/healthchk` at deploy time by a custom resource that may put that one key and nothing else (it cannot delete it, and an update never replaces it), so it is served exactly like any post.
 - **Cost:** the cost model: `docs/cost.md` (added in the ops PR). The main drivers are CloudFront requests and data transfer for readers; Lambda, API Gateway and DynamoDB only see writers.
 - **Load testing:** how capacity was measured: `docs/load-test.md` (added in the ops PR).
+
+## Owner dashboard
+
+Open `/admin/enroll` on your stage's site to register the first passkey with its one-time enrollment token. Then open `/admin` and sign in with the passkey. In **Passkeys**, use **Add a passkey** and verify with an existing passkey first. The owner can register up to five.
+
+The dashboard shows aggregate content counts, distribution traffic and errors, stage alarms, and optional month-to-date AWS cost. Readers' browsers load no analytics code, and post pages stay static. See the [owner dashboard runbook](docs/runbook.md#owner-dashboard) for the token, recovery and analytics backfill.
 
 ## Develop locally
 
