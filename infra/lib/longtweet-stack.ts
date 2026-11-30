@@ -222,11 +222,14 @@ export class LongTweetStack extends Stack {
     this.fn.addToRolePolicy(
       new iam.PolicyStatement({
         sid: 'Table',
+        // TransactWriteItems is authorized item by item: PutItem, DeleteItem
+        // and, for its condition checks, ConditionCheckItem.
         actions: [
           'dynamodb:GetItem',
           'dynamodb:PutItem',
           'dynamodb:UpdateItem',
           'dynamodb:DeleteItem',
+          'dynamodb:ConditionCheckItem',
           'dynamodb:Query',
         ],
         resources: [this.table.tableArn],

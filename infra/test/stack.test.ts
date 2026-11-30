@@ -582,6 +582,7 @@ describe('API Lambda', () => {
     expect(actions).toEqual(
       [
         'cloudfront:CreateInvalidation',
+        'dynamodb:ConditionCheckItem',
         'dynamodb:DeleteItem',
         'dynamodb:GetItem',
         'dynamodb:PutItem',
@@ -608,6 +609,11 @@ describe('API Lambda', () => {
       statements.find((s) => (Array.isArray(s.Action) ? s.Action : [s.Action]).includes(action));
     expect(json(byAction('dynamodb:Query')?.Resource)).toContain(
       stack.getLogicalId(stack.table.node.defaultChild as never),
+    );
+    // Sessions are created in a transaction with a condition check: without
+    // ConditionCheckItem on this table, every sign-in fails on AWS.
+    expect(byAction('dynamodb:ConditionCheckItem')?.Resource).toEqual(
+      byAction('dynamodb:Query')?.Resource,
     );
     expect(statements.find((s) => s.Sid === 'TellMissingFromForbidden')?.Condition).toEqual({
       StringLike: { 's3:prefix': ['posts/*', 'content/*', 'exports/*'] },
