@@ -1,6 +1,6 @@
 import { mkdirSync } from 'node:fs';
 import { expect, test, type Browser, type Page } from '@playwright/test';
-import { DRAFT_EN, DRAFT_ES, RICO_POST_ID, seedRico, signIn } from './fixtures';
+import { DRAFT_EN, DRAFT_ES, fixtureSession, RICO_POST_ID, signIn } from './fixtures';
 
 // npm run screenshots: the main screens at phone (390x844, 2x) and desktop
 // (1440x900) sizes, light and dark, plus home and compose in Spanish. Saved
@@ -17,7 +17,7 @@ const SCHEMES = ['light', 'dark'] as const;
 test('capture screenshots', async ({ browser }) => {
   test.setTimeout(240_000);
   mkdirSync('screenshots', { recursive: true });
-  const session = await seedRico();
+  const session = fixtureSession();
 
   for (const size of VIEWPORTS) {
     for (const scheme of SCHEMES) {

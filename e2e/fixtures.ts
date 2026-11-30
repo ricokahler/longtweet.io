@@ -1,30 +1,40 @@
+import { readFileSync } from 'node:fs';
+import path from 'node:path';
 import type { Page } from '@playwright/test';
 import { SAMPLE_POSTS } from '../scripts/seed-posts';
-import { createFsStorage } from '../src/server/adapters/fs';
 import type { Storage } from '../src/server/adapters/types';
 import { createSession } from '../src/server/auth/sessions';
 import { publishPost } from '../src/server/posts/store';
 import { renderMarkdown } from '../src/shared/render/markdown';
 import { excerptFromHtml } from '../src/shared/render/text';
 import type { PostRecord, SessionResponse, UserRecord } from '../src/shared/types';
-import { E2E_BASE_URL, e2eDataDir } from './env';
+import { e2eDataDir } from './env';
 
-// Data for the screenshots and the accessibility checks, written straight
-// into the local server's storage so it can look like the design mockups:
-// an X account, posts with fixed dates and ids, and a saved draft.
+// Data the e2e server starts with. It is written by the server's own
+// process (e2e/serve.ts) while it holds the data directory's lock: one
+// process per data directory, so the tests never write there themselves.
+// Besides a migrated 2020 post, it is shaped like the design mockups, for
+// the screenshots and the accessibility checks: Rico's X account, posts
+// with fixed dates and ids, and a session for that account, which the
+// server leaves in its data directory for the tests to read.
 
+/**
+ * Rico's X account. Its id is a fixture id, not his real one, so the
+ * migrated post (LEGACY_POST, which carries the real one) is not on his list.
+ */
 export const RICO: UserRecord = {
-  id: 'x-987520772',
+  id: 'x-100000001',
   provider: 'x',
-  providerId: '987520772',
+  providerId: '100000001',
   handle: 'ricokahler',
   createdAt: '2020-07-15T05:00:00.000Z',
 };
 
-/** The id of Rico's 2020 post, the sample post on the home page. */
-export const RICO_POST_ID = '3hiz8afxa';
+/** Rico's long 2020 post: the post page of the screenshots and the axe checks. */
+export const RICO_POST_ID = 'r7d4kq2vn';
 
-const site = { siteUrl: E2E_BASE_URL, siteName: 'Long Tweet' };
+/** Where the e2e server leaves Rico's session, in its own data directory. */
+export const FIXTURE_SESSION_FILE = '.e2e-session.json';
 
 const MY_POSTS: { id: string; title: string; lang: string; createdAt: string; markdown: string }[] =
   [
@@ -59,20 +69,16 @@ const MY_POSTS: { id: string; title: string; lang: string; createdAt: string; ma
     },
   ];
 
-/**
- * Creates Rico's X account with his posts, and returns a session for it.
- * The 2020 post gets its real id unless another is asked for (the journey
- * test publishes its own copy at the real id in the same data directory).
- */
-export async function seedRico(samplePostId = RICO_POST_ID): Promise<SessionResponse> {
-  const storage = createFsStorage(e2eDataDir());
+/** Creates Rico's X account with his posts, and returns a session for it. */
+async function seedRico(storage: Storage, siteUrl: string): Promise<SessionResponse> {
+  const site = { siteUrl, siteName: 'Long Tweet' };
   await storage.kv.set(`users/${RICO.id}`, RICO);
   await storage.kv.set(`handles/x:${RICO.handle}`, { userId: RICO.id });
   const english = SAMPLE_POSTS.find((post) => post.lang === 'en');
   const posts = [
     ...MY_POSTS,
     {
-      id: samplePostId,
+      id: RICO_POST_ID,
       title: english?.title ?? 'longtweet.io: a use case for on-demand static site generation',
       lang: 'en',
       createdAt: '2020-07-15T05:16:50.753Z',
@@ -162,10 +168,6 @@ export async function signIn(
   );
 }
 
-// Data the e2e server starts with. It is written by the server's own
-// process (e2e/serve.ts) while it holds the data directory's lock: one
-// process per data directory, so the tests never write there themselves.
-
 /** A post shaped like a migrated 2020 post, at the id of a real old link. */
 export const LEGACY_POST: PostRecord = {
   id: '3hiz8afxa',
@@ -183,9 +185,20 @@ export const LEGACY_POST: PostRecord = {
 
 export const LEGACY_BODY_HTML = '<p>On-demand static site generation.</p>';
 
-export async function seedE2eFixtures(storage: Storage, siteUrl: string): Promise<void> {
+/**
+ * Writes all of the above; returns Rico's session. Only e2e/serve.ts calls
+ * it, from the server's process, holding the data directory's lock.
+ */
+export async function seedE2eFixtures(storage: Storage, siteUrl: string): Promise<SessionResponse> {
   await publishPost(storage, { siteUrl, siteName: 'Long Tweet' }, LEGACY_POST, {
     markdown: '',
     bodyHtml: LEGACY_BODY_HTML,
   });
+  return seedRico(storage, siteUrl);
+}
+
+/** Rico's session, as the e2e server left it in its data directory (read only). */
+export function fixtureSession(): SessionResponse {
+  const file = path.join(e2eDataDir(), FIXTURE_SESSION_FILE);
+  return JSON.parse(readFileSync(file, 'utf8')) as SessionResponse;
 }

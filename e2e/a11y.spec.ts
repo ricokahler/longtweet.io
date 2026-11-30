@@ -1,13 +1,12 @@
 import AxeBuilder from '@axe-core/playwright';
 import { expect, test, type Page } from '@playwright/test';
 import type { SessionResponse } from '../src/shared/types';
-import { DRAFT_EN, seedRico, signIn } from './fixtures';
+import { DRAFT_EN, fixtureSession, RICO_POST_ID, signIn } from './fixtures';
 
 // Accessibility (design/DESIGN.md, "Focus and accessibility"): every page and
 // state is checked with axe against WCAG 2.2 AA in light and dark, and for
 // sideways scrolling at 320px wide and touch targets under 44px.
 
-const SAMPLE_ID = 'a11ysampl';
 const WCAG = ['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa', 'wcag22aa'];
 
 let session: SessionResponse;
@@ -15,8 +14,8 @@ let session: SessionResponse;
 // Each check runs axe twice (light and dark) and resizes the page.
 test.describe.configure({ timeout: 120_000 });
 
-test.beforeAll(async () => {
-  session = await seedRico(SAMPLE_ID);
+test.beforeAll(() => {
+  session = fixtureSession();
 });
 
 /**
@@ -148,12 +147,12 @@ test('a post page as a reader and as its author, the 404 page, and the toast', a
   context,
 }) => {
   await context.grantPermissions(['clipboard-read', 'clipboard-write']);
-  await page.goto(`/${SAMPLE_ID}`);
+  await page.goto(`/${RICO_POST_ID}`);
   await expect(page.locator('h1')).toBeVisible();
   await check(page, 'post, reader');
 
   await signIn(page, session);
-  await page.goto(`/${SAMPLE_ID}`);
+  await page.goto(`/${RICO_POST_ID}`);
   const controls = page.getByRole('complementary', { name: 'This is your post' });
   await expect(controls).toBeVisible();
   await check(page, 'post, author');
