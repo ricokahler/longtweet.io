@@ -1,6 +1,13 @@
 import { writeFile } from 'node:fs/promises';
 import { CloudFormationClient, DescribeStacksCommand } from '@aws-sdk/client-cloudformation';
-import { PutObjectCommand, type GetObjectCommandInput, type S3Client } from '@aws-sdk/client-s3';
+import {
+  GetObjectCommand,
+  HeadObjectCommand,
+  ListObjectVersionsCommand,
+  PutObjectCommand,
+  type GetObjectCommandInput,
+  type S3Client,
+} from '@aws-sdk/client-s3';
 import { DynamoDBClient, DescribeBackupCommand } from '@aws-sdk/client-dynamodb';
 import { RDSClient, DescribeDBClusterSnapshotsCommand } from '@aws-sdk/client-rds';
 import { mockClient } from 'aws-sdk-client-mock';
@@ -14,6 +21,7 @@ import { rollbackCli } from '../cli/rollback';
 import { verifyBackups, type ApplyWindow } from '../load/backups';
 import { PUT_SETTLE_MS } from '../load/ledger';
 import { MigrationLock } from '../load/lock';
+import { S3_REQUEST_TIMEOUT_MS } from '../load/s3-deadline';
 import { awsStore, kvWriteId } from '../load/store';
 import { userPostKey } from '../target/model';
 import { LocalSnapshot, publishSnapshot } from '../snapshot/store';
@@ -516,7 +524,7 @@ it('a resumed runner sends no S3 PUT after a successor takes its lock', async ()
 
 function probePuts(
   client: S3Client,
-  beforePut: (key: string, signal?: AbortSignal) => Promise<void>,
+  beforePut: (key: string, signal: AbortSignal | undefined, put: PutObjectCommand) => Promise<void>,
 ) {
   return new Proxy(client, {
     get(target, prop) {
@@ -526,7 +534,7 @@ function probePuts(
           options?: { abortSignal?: AbortSignal },
         ) => {
           if (command instanceof PutObjectCommand && command.input.Key) {
-            await beforePut(command.input.Key, options?.abortSignal);
+            await beforePut(command.input.Key, options?.abortSignal, command);
           }
           return target.send(command, options);
         };
@@ -597,14 +605,16 @@ it('two successive takeovers share one pending PUT and the third runner waits', 
   }
 });
 
-it('checks for a missing version after the settle window on the database clock', async () => {
+it('checks again after the database-clock settle window and keeps the gate closed on absence', async () => {
   const t = await target('pending-put-expiry');
   const snapshot = await t.snapshot('source', 'First', [first]);
   const submitted: string[] = [];
-  const client = probePuts(t.s3.client, (key, signal) => {
+  let delayed: PutObjectCommand | undefined;
+  const client = probePuts(t.s3.client, (key, signal, put) => {
     submitted.push(key);
     expect(signal).toBeInstanceOf(AbortSignal);
     if (submitted.length === 1) {
+      delayed = put;
       return Promise.reject(Object.assign(new Error('PUT timed out'), { name: 'TimeoutError' }));
     }
     return Promise.resolve();
@@ -629,24 +639,226 @@ it('checks for a missing version after the settle window on the database clock',
 
     databaseTime++;
     const before = t.s3.calls().length;
-    expect(await t.run(snapshot, '--resume', id)).toBe(0);
+    expect(await t.run(snapshot, '--resume', id)).toBe(2);
     expect((await ledger.entries(id)).find((e) => e.seq === entry.seq)).toMatchObject({
-      status: 'not-applied',
-      putSettled: true,
+      status: 'ambiguous',
     });
+    expect((await ledger.entries(id)).find((e) => e.seq === entry.seq)?.putSettled).toBeUndefined();
     const calls = t.s3.calls().slice(before);
     const check = calls.findIndex(
       ({ command, input }) =>
         command === 'ListObjectVersionsCommand' && (input as { Prefix?: string }).Prefix === key,
     );
     expect(check).toBeGreaterThanOrEqual(0);
-    expect(check).toBeLessThan(calls.findIndex(({ command }) => command === 'PutObjectCommand'));
+    expect(submitted).toEqual([key]);
+    expect(await t.store.blobVersions(key)).toHaveLength(0);
+    expect(await t.store.kvGet(MIGRATION_LOCK_KEY)).toBeNull();
+    expect(errors).toHaveBeenLastCalledWith(expect.stringContaining('still unsettled'));
+
+    await t.s3.client.send(new PutObjectCommand(must(delayed).input));
+    expect(await t.run(snapshot, '--resume', id)).toBe(0);
+    expect(submitted.filter((submittedKey) => submittedKey === key)).toEqual([key]);
     expect(await t.store.blobVersions(key)).toHaveLength(1);
   } finally {
     databaseTime = applyAt;
     errors.mockRestore();
   }
 });
+
+it('rejects a displaced PUT after a successor replaces the recorded ETag', async () => {
+  const t = await target('pending-put-successor-first');
+  const key = `posts/${first}`;
+  const snapshot = await t.snapshot('source', 'Revised', [first]);
+  const seed = await t.snapshot('seed', 'First', [first]);
+  expect(await t.run(seed, ...t.backup)).toBe(0);
+  const base = must(await t.store.blobGet(key));
+  let release!: () => void;
+  const allowLanding = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  let sent!: (put: PutObjectCommand) => void;
+  const submitted = new Promise<PutObjectCommand>((resolve) => {
+    sent = resolve;
+  });
+  t.deps.aws.s3 = () =>
+    probePuts(t.s3.client, async (putKey, _signal, put) => {
+      if (putKey !== key) return;
+      sent(put);
+      await allowLanding;
+    });
+
+  const old = t.run(snapshot, ...t.backup);
+  const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+  let successor: MigrationLock | undefined;
+  try {
+    const put = await submitted;
+    const id = t.runId();
+    const ledger = postgres.ledger();
+    const entry = must((await ledger.entries(id)).find((e) => e.key === key && e.store === 'blob'));
+    expect(put.input.IfMatch).toBe(base.etag);
+    expect(entry.previous).toMatchObject({ etag: base.etag, versionId: base.versionId });
+    const oldLock = await t.store.kvGet(MIGRATION_LOCK_KEY);
+    expect(await t.store.kvDeleteIf(MIGRATION_LOCK_KEY, oldLock)).toBe(true);
+    successor = await MigrationLock.acquire(t.store, {
+      runId: 'successor',
+      owner: 'migration',
+      settleMs: 0,
+    });
+    await ledger.resumeApply(id, successor.token);
+    const latest = await t.s3.client.send(
+      new PutObjectCommand({
+        Bucket: put.input.Bucket,
+        Key: key,
+        Body: 'Successor wrote this post.',
+        IfMatch: base.etag,
+      }),
+    );
+    release();
+    expect(await old).toBe(2);
+    expect((await ledger.entries(id)).find((e) => e.seq === entry.seq)).toMatchObject({
+      status: 'ambiguous',
+      putRefused: true,
+    });
+    expect(await t.store.blobGet(key)).toMatchObject({ versionId: latest.VersionId });
+    expect((await t.store.blobVersions(key)).map((version) => version.versionId)).toEqual([
+      latest.VersionId,
+      base.versionId,
+    ]);
+  } finally {
+    release();
+    await old;
+    await successor?.release();
+    errors.mockRestore();
+  }
+});
+
+it('reconciles a 412 when the displaced PUT landed first with the planned bytes', async () => {
+  const t = await target('pending-put-displaced-first');
+  const key = `posts/${first}`;
+  const snapshot = await t.snapshot('source', 'First', [first]);
+  let versionId: string | undefined;
+  t.deps.aws.s3 = () =>
+    probePuts(t.s3.client, async (putKey, _signal, put) => {
+      if (putKey !== key) return;
+      expect(put.input.IfNoneMatch).toBe('*');
+      // Deliver the original request before the second conditional PUT reaches S3.
+      versionId = (await t.s3.client.send(new PutObjectCommand(put.input))).VersionId;
+    });
+  expect(await t.run(snapshot, ...t.backup)).toBe(0);
+  const entry = must(
+    (await postgres.ledger().entries(t.runId())).find((e) => e.key === key && e.store === 'blob'),
+  );
+  expect(entry).toMatchObject({ status: 'done', versionId });
+  expect(await t.store.blobVersions(key)).toEqual([
+    { versionId, current: true, writeId: entry.writeId },
+  ]);
+  expect(
+    t.s3
+      .calls()
+      .filter(
+        ({ command, input }) =>
+          command === 'PutObjectCommand' && (input as { Key?: string }).Key === key,
+      ),
+  ).toHaveLength(2);
+});
+
+it('keeps a 412 outcome uncertain when the current write ID has different bytes', async () => {
+  const t = await target('pending-put-displaced-wrong-bytes');
+  const key = `posts/${first}`;
+  const snapshot = await t.snapshot('source', 'First', [first]);
+  t.deps.aws.s3 = () =>
+    probePuts(t.s3.client, async (putKey, _signal, put) => {
+      if (putKey !== key) return;
+      await t.s3.client.send(new PutObjectCommand({ ...put.input, Body: 'Different bytes' }));
+    });
+  const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+  try {
+    expect(await t.run(snapshot, ...t.backup)).toBe(2);
+    const entry = must(
+      (await postgres.ledger().entries(t.runId())).find((e) => e.key === key && e.store === 'blob'),
+    );
+    expect(entry).toMatchObject({ status: 'ambiguous', putRefused: true });
+    expect(await t.store.blobVersions(key)).toHaveLength(1);
+    expect(errors).toHaveBeenLastCalledWith(expect.stringContaining('different bytes'));
+  } finally {
+    errors.mockRestore();
+  }
+});
+
+it.each([
+  ['listing', ListObjectVersionsCommand],
+  ['HEAD', HeadObjectCommand],
+  ['GET', GetObjectCommand],
+] as const)(
+  'releases the migration lock when a settlement %s reaches its deadline',
+  async (read, ReadCommand) => {
+    const t = await target(`pending-put-read-deadline-${read.toLowerCase()}`);
+    const snapshot = await t.snapshot('source', 'First', [first]);
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const timeout = AbortSignal.timeout.bind(AbortSignal);
+    const controller = new AbortController();
+    let stallReads = false;
+    const deadline = vi
+      .spyOn(AbortSignal, 'timeout')
+      .mockImplementation((ms) =>
+        stallReads && ms === S3_REQUEST_TIMEOUT_MS ? controller.signal : timeout(ms),
+      );
+    let displaced: PutObjectCommand | undefined;
+    t.deps.aws.s3 = () =>
+      probePuts(t.s3.client, (_key, _signal, put) => {
+        displaced = put;
+        return Promise.reject(Object.assign(new Error('PUT timed out'), { name: 'TimeoutError' }));
+      });
+    try {
+      expect(await t.run(snapshot, ...t.backup)).toBe(2);
+      const id = t.runId();
+      const put = must(displaced);
+      const key = put.input.Key;
+      await t.s3.client.send(new PutObjectCommand(put.input));
+      let stalled = false;
+      t.deps.aws.s3 = () =>
+        new Proxy(t.s3.client, {
+          get(client, prop) {
+            if (prop !== 'send') return Reflect.get(client, prop, client) as unknown;
+            return async (
+              command: Parameters<S3Client['send']>[0],
+              options?: { abortSignal?: AbortSignal },
+            ) => {
+              if (command instanceof ReadCommand) {
+                const readKey =
+                  command instanceof ListObjectVersionsCommand
+                    ? command.input.Prefix
+                    : command.input.Key;
+                if (readKey === key) {
+                  stalled = true;
+                  expect(options?.abortSignal).toBe(controller.signal);
+                  controller.abort();
+                  // The wrapper also has to release the lock if the SDK ignores the signal.
+                  return new Promise(() => {});
+                }
+              }
+              return client.send(command, options);
+            };
+          },
+        });
+      stallReads = true;
+      expect(await t.run(snapshot, '--resume', id)).toBe(2);
+      expect(stalled).toBe(true);
+      expect(errors).toHaveBeenLastCalledWith(
+        expect.stringContaining('read deadline. Retry with --resume'),
+      );
+      expect(await t.store.kvGet(MIGRATION_LOCK_KEY)).toBeNull();
+      const pending = must(
+        (await postgres.ledger().entries(id)).find((e) => e.key === key && e.store === 'blob'),
+      );
+      expect(pending.status).toBe('ambiguous');
+      expect(pending.putSettled).toBeUndefined();
+    } finally {
+      deadline.mockRestore();
+      errors.mockRestore();
+    }
+  },
+);
 
 it('a late fence-loss handler cannot undo a successor’s confirmed outcome or completed run', async () => {
   const t = await target('late-fence-outcome');

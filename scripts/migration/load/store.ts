@@ -121,7 +121,7 @@ export interface MigrationStore {
   ): Promise<boolean>;
   /** All or nothing: see KeyValueStore.transact. */
   kvTransact(ops: KvTransactOp[], conditions?: KvCondition[]): Promise<KvTransactResult>;
-  blobGet(key: string, versionId?: string): Promise<StoredBlob | null>;
+  blobGet(key: string, versionId?: string, abortSignal?: AbortSignal): Promise<StoredBlob | null>;
   /** Writes a new version only if the blob is absent; null when it is not. */
   blobCreate(key: string, body: Uint8Array, options: BlobWriteOptions): Promise<BlobVersion | null>;
   /** Writes a new version only if the blob's ETag is still `etag`; null otherwise. */
@@ -139,7 +139,7 @@ export interface MigrationStore {
    */
   blobDeleteVersion(key: string, versionId: string): Promise<void>;
   /** Every stored version of a blob, newest first; [] when there is none. */
-  blobVersions(key: string): Promise<BlobVersionInfo[]>;
+  blobVersions(key: string, abortSignal?: AbortSignal): Promise<BlobVersionInfo[]>;
   /** Releases anything held (the folder lock). */
   close(): Promise<void>;
 }
@@ -149,15 +149,6 @@ export class MissingVersionId extends Error {}
 
 /** The target is not fit to migrate into; nothing has been written. */
 export class PreflightError extends Error {}
-
-/** The version of `key` that carries `writeId`, if any: current or under later writes. */
-export async function findVersionByWriteId(
-  store: MigrationStore,
-  key: string,
-  writeId: string,
-): Promise<BlobVersionInfo | null> {
-  return (await store.blobVersions(key)).find((v) => v.writeId === writeId) ?? null;
-}
 
 /** The write id inside a KV value, if the migration wrote it. */
 export function kvWriteId(value: unknown): string | null {
@@ -249,8 +240,12 @@ export class AdapterMigrationStore implements MigrationStore {
     }
     return false;
   }
-  async blobGet(key: string, versionId?: string): Promise<StoredBlob | null> {
-    const b = await this.storage.blobs.read(key, versionId);
+  async blobGet(
+    key: string,
+    versionId?: string,
+    abortSignal?: AbortSignal,
+  ): Promise<StoredBlob | null> {
+    const b = await this.storage.blobs.read(key, versionId, abortSignal);
     return b
       ? {
           body: b.body,
@@ -292,8 +287,8 @@ export class AdapterMigrationStore implements MigrationStore {
     }
     return this.storage.blobs.deleteVersion(key, versionId);
   }
-  async blobVersions(key: string): Promise<BlobVersionInfo[]> {
-    const versions = await this.storage.blobs.listVersions(key);
+  async blobVersions(key: string, abortSignal?: AbortSignal): Promise<BlobVersionInfo[]> {
+    const versions = await this.storage.blobs.listVersions(key, abortSignal);
     return versions.map((v) => ({
       versionId: v.versionId,
       current: v.current,
@@ -317,8 +312,8 @@ export function readOnly(store: MigrationStore): MigrationStore {
     kvGet: (k) => store.kvGet(k),
     kvList: (p) => store.kvList(p),
     postPageCount: () => store.postPageCount(),
-    blobGet: (key, versionId) => store.blobGet(key, versionId),
-    blobVersions: (k) => store.blobVersions(k),
+    blobGet: (key, versionId, signal) => store.blobGet(key, versionId, signal),
+    blobVersions: (key, signal) => store.blobVersions(key, signal),
     preflight: () => store.preflight(),
     kvCreate: refuse,
     kvReplace: refuse,
@@ -483,8 +478,8 @@ export function s3ClientsFor(
 function splitBlobStore(reads: BlobStore, writes: BlobStore): BlobStore {
   return {
     get: (key) => reads.get(key),
-    read: (key, versionId) => reads.read(key, versionId),
-    listVersions: (key) => reads.listVersions(key),
+    read: (key, versionId, signal) => reads.read(key, versionId, signal),
+    listVersions: (key, signal) => reads.listVersions(key, signal),
     put: (key, body, options) => writes.put(key, body, options),
     delete: (key) => writes.delete(key),
     write: (key, body, options) => writes.write(key, body, options),

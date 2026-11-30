@@ -2,6 +2,7 @@ import { sha256 } from '../util/common';
 import { StopRun, type JournalEntry, type WriteJournal } from './journal';
 import { PUT_SETTLE_MS, type MigrationLedger } from './ledger';
 import type { RunLock } from './lock';
+import { readForSettlement } from './s3-deadline';
 import { isAddressableVersion, kvContentHash, kvWriteId, type MigrationStore } from './store';
 
 // Settle in-flight PUTs before any unit is allowed to write again.
@@ -35,7 +36,7 @@ export async function reconcilePending(
       const pending = !entry.putSettled;
       if (pending && !entry.putStartedAt) {
         await lock.verify();
-        await run.db.settlePut(run.runId, entry.seq, run.fence, 'absent');
+        await run.db.settlePut(run.runId, entry.seq, run.fence, 'unstarted');
         reconciled.push({
           ...entry,
           putSettled: true,
@@ -47,52 +48,71 @@ export async function reconcilePending(
         pending && entry.putStartedAt ? Date.parse(entry.putStartedAt) + PUT_SETTLE_MS : null;
       // Read the clock before listing so an expired window gets a final S3 check.
       const dbTime = retryAt === null ? null : Date.parse(await run.db.databaseNow());
-      const versions = await target.blobVersions(entry.key);
+      const versions = await readForSettlement(entry.key, (signal) =>
+        target.blobVersions(entry.key, signal),
+      );
       const matches = versions.filter((version) => version.writeId === entry.writeId);
-      if (pending) {
-        if (matches.length === 0 && retryAt !== null && dbTime !== null && dbTime < retryAt) {
+      if (pending && !matches.length && !entry.putRefused) {
+        if (retryAt !== null && dbTime !== null && dbTime < retryAt) {
           throw new StopRun(
             `The S3 PUT for ${entry.key} may still land. Retry at or after ${new Date(retryAt).toISOString()} (database time)`,
           );
         }
-        await lock.verify();
-        await run.db.settlePut(
-          run.runId,
-          entry.seq,
-          run.fence,
-          matches.length ? 'visible' : 'absent',
+        throw new StopRun(
+          `The S3 PUT for ${entry.key} is still unsettled after the 15-minute window. Retry with --resume when S3 shows the write or its refusal is recorded`,
         );
-        if (matches.length === 0 && !entry.versionId) {
-          reconciled.push({ ...entry, putSettled: true, status: 'not-applied' });
-          continue;
-        }
       }
       const version = matches.length === 1 ? matches[0] : undefined;
+      let confirmed: { versionId: string; predecessorVersionId?: string } | undefined;
       if (
         version &&
         isAddressableVersion(version.versionId) &&
         (entry.versionId === undefined || entry.versionId === version.versionId)
       ) {
         const predecessor = versions[versions.indexOf(version) + 1]?.versionId;
-        const blob = await target.blobGet(entry.key, version.versionId);
+        const blob = await readForSettlement(entry.key, (signal) =>
+          target.blobGet(entry.key, version.versionId, signal),
+        );
         if (
           blob?.versionId === version.versionId &&
           blob.writeId === entry.writeId &&
           sha256(blob.body) === entry.sha256 &&
           version.current &&
           (!entry.previous || predecessor === entry.previous.versionId) &&
-          (await target.blobGet(entry.key))?.versionId === version.versionId
+          (
+            await readForSettlement(entry.key, (signal) =>
+              target.blobGet(entry.key, undefined, signal),
+            )
+          )?.versionId === version.versionId
         ) {
-          const outcome = {
+          confirmed = {
             versionId: version.versionId,
             ...(entry.previous && predecessor ? { predecessorVersionId: predecessor } : {}),
           };
-          await lock.verify();
-          await journal.outcome(entry.seq, 'done', outcome);
-          reconciled.push({ ...entry, ...outcome, status: 'done' });
+        }
+      }
+      // Keep the pending gate in place until all settlement reads have finished.
+      if (pending) {
+        await lock.verify();
+        await run.db.settlePut(
+          run.runId,
+          entry.seq,
+          run.fence,
+          matches.length ? 'visible' : 'refused',
+        );
+        if (!matches.length && !entry.versionId) {
+          reconciled.push({ ...entry, putSettled: true, status: 'not-applied' });
           continue;
         }
       }
+      if (confirmed) {
+        await lock.verify();
+        await journal.outcome(entry.seq, 'done', confirmed);
+        reconciled.push({ ...entry, ...confirmed, status: 'done' });
+        continue;
+      }
+      reconciled.push({ ...entry, putSettled: true });
+      continue;
     }
     reconciled.push(entry);
   }

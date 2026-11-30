@@ -1,3 +1,4 @@
+import { addAbortSignal, Readable } from 'node:stream';
 import {
   DeleteObjectCommand,
   GetObjectCommand,
@@ -88,17 +89,18 @@ export class S3BlobStore implements BlobStore {
    * Whether the key exists right now, by listing exactly that key. Keys that
    * merely start with it sort after it, so the first result is enough.
    */
-  async #exists(key: string): Promise<boolean> {
+  async #exists(key: string, abortSignal?: AbortSignal): Promise<boolean> {
     const page = await this.#client.send(
       new ListObjectsV2Command({ Bucket: this.#bucket, Prefix: key, MaxKeys: 1 }),
+      abortSignal ? { abortSignal } : undefined,
     );
     return page.Contents?.[0]?.Key === key;
   }
 
   /** True when `error` means the key is missing: a 404, or a 403 for a key that is not there. */
-  async #isMissingKey(key: string, error: unknown): Promise<boolean> {
+  async #isMissingKey(key: string, error: unknown, abortSignal?: AbortSignal): Promise<boolean> {
     if (isMissing(error)) return true;
-    return isDenied(error) && !(await this.#exists(key));
+    return isDenied(error) && !(await this.#exists(key, abortSignal));
   }
 
   #putCommand(
@@ -137,7 +139,11 @@ export class S3BlobStore implements BlobStore {
     } catch (error) {
       // If-Match on a missing object answers 404 (or 403): also "not your version".
       if (isConditionFailure(error)) return null;
-      if (options.ifMatch !== undefined && (await this.#isMissingKey(key, error))) return null;
+      if (
+        options.ifMatch !== undefined &&
+        (await this.#isMissingKey(key, error, options.abortSignal))
+      )
+        return null;
       throw error;
     }
   }
@@ -177,7 +183,11 @@ export class S3BlobStore implements BlobStore {
     return this.write(key, body, { ...options, ifNoneMatch: '*' });
   }
 
-  async read(key: string, versionId?: string): Promise<BlobObject | null> {
+  async read(
+    key: string,
+    versionId?: string,
+    abortSignal?: AbortSignal,
+  ): Promise<BlobObject | null> {
     assertValidKey(key);
     try {
       const result = await this.#client.send(
@@ -186,7 +196,9 @@ export class S3BlobStore implements BlobStore {
           Key: key,
           ...(versionId === undefined ? {} : { VersionId: versionId }),
         }),
+        abortSignal ? { abortSignal } : undefined,
       );
+      if (abortSignal && result.Body instanceof Readable) addAbortSignal(abortSignal, result.Body);
       const body = result.Body ? await result.Body.transformToByteArray() : new Uint8Array();
       return {
         body,
@@ -197,7 +209,11 @@ export class S3BlobStore implements BlobStore {
         ...(result.CacheControl ? { cacheControl: result.CacheControl } : {}),
       };
     } catch (error) {
-      if (versionId === undefined ? await this.#isMissingKey(key, error) : isMissing(error))
+      if (
+        versionId === undefined
+          ? await this.#isMissingKey(key, error, abortSignal)
+          : isMissing(error)
+      )
         return null;
       throw error;
     }
@@ -225,7 +241,7 @@ export class S3BlobStore implements BlobStore {
     }
   }
 
-  async listVersions(key: string): Promise<BlobVersionInfo[]> {
+  async listVersions(key: string, abortSignal?: AbortSignal): Promise<BlobVersionInfo[]> {
     assertValidKey(key);
     const found: Array<{ versionId: string; current: boolean }> = [];
     let keyMarker: string | undefined;
@@ -238,6 +254,7 @@ export class S3BlobStore implements BlobStore {
           KeyMarker: keyMarker,
           VersionIdMarker: versionIdMarker,
         }),
+        abortSignal ? { abortSignal } : undefined,
       );
       // Prefix also matches longer keys (posts/abc and posts/abcd): keep this key only.
       for (const version of page.Versions ?? []) {
@@ -259,6 +276,7 @@ export class S3BlobStore implements BlobStore {
       try {
         const head = await this.#client.send(
           new HeadObjectCommand({ Bucket: this.#bucket, Key: key, VersionId: versionId }),
+          abortSignal ? { abortSignal } : undefined,
         );
         versions.push({ versionId, current, metadata: { ...head.Metadata } });
       } catch (error) {

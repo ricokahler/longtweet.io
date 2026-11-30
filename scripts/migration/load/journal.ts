@@ -36,6 +36,8 @@ export interface PreviousValue {
   backup?: string;
   /** Blobs: the version that was current before this write. */
   versionId?: string;
+  /** S3 precondition on the object observed before a replacement. */
+  etag?: string;
   /** Write id the previous value carried (an earlier run's), or null. */
   writeId: string | null;
 }
@@ -92,6 +94,7 @@ export interface JournalEntry extends Omit<IntentLine, 'type'> {
   status: EntryStatus;
   putStartedAt?: string;
   putSettled?: boolean;
+  putRefused?: boolean;
   reason?: string;
   versionId?: string;
   predecessorVersionId?: string;
@@ -107,8 +110,8 @@ export class LedgerUnavailable extends StopRun {}
 
 export type WriteJournal = Pick<RunJournal, 'runId' | 'intent' | 'outcome' | 'backup'> & {
   assertAvailable?: () => void;
-  /** Persist the database time of a PUT attempt before it can be sent. */
-  beginPut?: (seq: number) => Promise<void>;
+  /** Arm one PUT and return the receipt writer for a definitive refusal of that attempt. */
+  beginPut?: (seq: number) => Promise<() => Promise<void>>;
 };
 
 /** The run's lock is no longer its own (expired, or a successor took it): stop at once. */

@@ -338,6 +338,7 @@ export function fakeS3(bucket: string, options: FakeS3Options = {}): FakeS3 {
     else if (body instanceof Uint8Array) bytes = body.slice();
     else throw new Error('Fake S3 only accepts string or Uint8Array bodies');
     const key = input.Key ?? '';
+    // Evaluate the condition against the current version when the PUT lands.
     const existing = objects.get(key);
     if (input.IfNoneMatch === '*' && existing) throw preconditionFailed();
     if (input.IfMatch !== undefined) {

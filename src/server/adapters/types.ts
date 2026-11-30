@@ -22,7 +22,7 @@ export interface BlobStore {
   /** Deleting a missing key is not an error. */
   delete(key: string): Promise<void>;
   /** The body with its ETag and metadata. If specified, reads exactly this version. */
-  read(key: string, versionId?: string): Promise<BlobObject | null>;
+  read(key: string, versionId?: string, abortSignal?: AbortSignal): Promise<BlobObject | null>;
   /**
    * A conditional put. With ifNoneMatch '*' it writes only if the key does
    * not exist; with ifMatch only if the object still has that ETag
@@ -59,7 +59,7 @@ export interface BlobStore {
    * (S3: a delete marker is the latest). S3: ListObjectVersions, then a
    * HeadObject per version for its metadata.
    */
-  listVersions(key: string): Promise<BlobVersionInfo[]>;
+  listVersions(key: string, abortSignal?: AbortSignal): Promise<BlobVersionInfo[]>;
 }
 
 export interface BlobVersionInfo {

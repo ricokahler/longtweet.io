@@ -52,8 +52,8 @@ import {
   type WriteJournal,
 } from './journal';
 import type { RunLock } from './lock';
+import { readForSettlement, S3_REQUEST_TIMEOUT_MS } from './s3-deadline';
 import {
-  findVersionByWriteId,
   isAddressableVersion,
   kvContentHash,
   kvWriteId,
@@ -349,11 +349,15 @@ async function applyUnit(u: Unit, ctx: LoadContext): Promise<UnitOutcome> {
       if (op.store === 'blob') {
         // Read the key again right before the PUT: the version current now is
         // the one this write replaces, and what the journal records.
-        const now = await ctx.target.blobGet(op.key);
-        const was = cur?.store === 'blob' ? cur.etag : null;
-        if ((now?.etag ?? null) !== was) {
+        await ctx.lock?.verify();
+        const now = await readForSettlement(op.key, (signal) =>
+          ctx.target.blobGet(op.key, undefined, signal),
+        );
+        const was = cur?.store === 'blob' ? cur : null;
+        if (now?.etag !== was?.etag || now?.versionId !== was?.versionId) {
           throw new ConcurrentChange(`${op.key} changed while migrating; not overwritten`);
         }
+        if (now && !now.etag) throw new StopRun(`S3 returned no ETag for ${op.key}`);
         cur = now ? { store: 'blob', ...now } : null;
       }
       const value = op.store === 'kv' ? (step.value ?? op.value) : undefined;
@@ -364,7 +368,7 @@ async function applyUnit(u: Unit, ctx: LoadContext): Promise<UnitOutcome> {
             sha256: contentHash(cur),
             ...(cur.store === 'kv'
               ? { backup: await journal.backup(storedBytes(cur)) }
-              : { versionId: cur.versionId }),
+              : { versionId: cur.versionId, etag: cur.etag }),
             writeId: writeIdOf(cur),
           }
         : null;
@@ -538,7 +542,7 @@ async function versionBelow(
   key: string,
   versionId: string,
 ): Promise<string | undefined> {
-  const versions = await target.blobVersions(key);
+  const versions = await readForSettlement(key, (signal) => target.blobVersions(key, signal));
   const at = versions.findIndex((v) => v.versionId === versionId);
   return at === -1 ? undefined : versions[at + 1]?.versionId;
 }
@@ -686,31 +690,42 @@ const errorName = (err: unknown) => {
 
 /** True only for an S3 error answer that proves nothing was written. */
 function refusedByS3(err: unknown): boolean {
-  const e = err as { name?: unknown; Code?: unknown; $metadata?: { httpStatusCode?: unknown } };
-  const status = e.$metadata?.httpStatusCode;
+  const e = err as {
+    name?: unknown;
+    Code?: unknown;
+    $metadata?: { httpStatusCode?: unknown };
+  } | null;
+  const status = e?.$metadata?.httpStatusCode;
+  if (status === 412) return true;
   if (typeof status !== 'number') return false;
-  return [e.name, e.Code].some(
+  return [e?.name, e?.Code].some(
     (code) => typeof code === 'string' && REFUSED_BEFORE_STORING.has(code),
   );
 }
 
-/** The version carrying this write's id, if any; an error here leaves the write uncertain. */
-async function lookUp(
+/** A refusal can only confirm the write if the planned bytes and write ID are current. */
+async function lookUpCurrent(
   target: MigrationStore,
-  key: string,
+  op: Extract<PlannedOp, { store: 'blob' }>,
   writeId: string,
-  why: string,
 ): Promise<BlobVersion | null> {
-  let found;
+  let current;
   try {
-    found = await findVersionByWriteId(target, key, writeId);
+    current = await readForSettlement(op.key, (signal) =>
+      target.blobGet(op.key, undefined, signal),
+    );
   } catch (err) {
+    if (err instanceof StopRun) throw err;
     throw new StopRun(
-      `${key}: ${why}, and looking for it failed too (${(err as Error).message}); its outcome is unknown. Stopping all PUTs`,
+      `${op.key}: Could not read the current S3 version after the PUT was refused. Retry with --resume`,
       { cause: err },
     );
   }
-  return found ? addressable(key, found.versionId) : null;
+  if (current?.writeId !== writeId) return null;
+  if (sha256(current.body) !== sha256(op.body)) {
+    throw new StopRun(`${op.key}: Current S3 version has this write ID but different bytes`);
+  }
+  return addressable(op.key, current.versionId);
 }
 
 interface BlobAttempt {
@@ -753,16 +768,20 @@ async function writeBlob(
   lock: RunLock | undefined,
   checkpoint: BlobAttempt,
 ): Promise<BlobVersion | null> {
-  let version: BlobVersion | null;
   // The SDK does not retry S3 writes (store.ts): a retry would skip the lease
   // check and could create a second version.
   for (let attempt = 1; ; attempt++) {
-    await checkpoint.journal.beginPut?.(checkpoint.seq);
-    const options = { ...op.options, writeId, abortSignal: AbortSignal.timeout(S3_PUT_TIMEOUT_MS) };
+    const recordRefusal = await checkpoint.journal.beginPut?.(checkpoint.seq);
+    const options = {
+      ...op.options,
+      writeId,
+      abortSignal: AbortSignal.timeout(S3_REQUEST_TIMEOUT_MS),
+    };
     // The fence read and lease check precede each PUT, including retries.
     await verifyPutFence(lock, checkpoint);
     checkpoint.journal.assertAvailable?.();
     lock?.assertHeld();
+    let version: BlobVersion | null;
     try {
       version =
         cur === null
@@ -774,30 +793,41 @@ async function writeBlob(
               options,
             );
     } catch (err) {
+      const refused = refusedByS3(err);
+      if (refused) await recordRefusal?.();
       await verifyPutFence(lock, checkpoint, {});
       // No version id at all cannot be undone exactly: a hard stop.
       if (err instanceof MissingVersionId) throw new StopRun(err.message, { cause: err });
       const message = (err as Error).message;
-      if (!refusedByS3(err)) {
+      if (!refused) {
         const reason = `${op.key}: the PUT failed with ${errorName(err)} (${message}); its outcome is unknown and it may still land. Stopping all PUTs`;
         await checkpoint.journal.outcome(checkpoint.seq, 'ambiguous', { reason });
         throw new StopRun(reason, { cause: err });
       }
-      const found = await lookUp(target, op.key, writeId, `the PUT failed (${message})`);
-      if (found) return found;
+      const found = await lookUpCurrent(target, op, writeId);
+      const error = err as {
+        name?: string;
+        Code?: string;
+        $metadata?: { httpStatusCode?: number };
+      };
+      if (
+        found ||
+        error.name === 'PreconditionFailed' ||
+        error.Code === 'PreconditionFailed' ||
+        error.$metadata?.httpStatusCode === 412
+      )
+        return found;
       if (attempt >= BLOB_REQUEST_ATTEMPTS) throw err;
       continue;
     }
+    if (!version) await recordRefusal?.();
     await verifyPutFence(lock, checkpoint, version ?? {});
-    break;
+    return version ? addressable(op.key, version.versionId) : lookUpCurrent(target, op, writeId);
   }
-  if (version === null) return lookUp(target, op.key, writeId, 'the PUT was refused (412)');
-  return addressable(op.key, version.versionId);
 }
 
 /** How often the run sends one S3 PUT or DELETE before it gives up on it. */
 export const BLOB_REQUEST_ATTEMPTS = 3;
-const S3_PUT_TIMEOUT_MS = 60_000;
 
 /**
  * Deletes exactly one version, never with a stale lease: the lease and the
