@@ -141,6 +141,28 @@ test('owner enrolls and signs in with WebAuthn, then verifies to add another pas
       },
     }),
   );
+  await page.route('**/api/admin/migration', (route) =>
+    route.fulfill({
+      json: [
+        {
+          id: 'run-fixture',
+          mode: 'apply',
+          status: 'running',
+          operator: 'fixture-operator',
+          startedAt: new Date(start).toISOString(),
+          finishedAt: null,
+          expected: 2,
+          imported: 0,
+          skipped: 0,
+          failed: 0,
+          uncertain: 0,
+          mismatch: false,
+          dynamodb: null,
+          s3: null,
+        },
+      ],
+    }),
+  );
   await page.route('**/api/admin/health', (route) =>
     route.fulfill({
       json: [{ name: 'example-alarm', state: 'OK', updatedAt: new Date(start).toISOString() }],
@@ -154,6 +176,10 @@ test('owner enrolls and signs in with WebAuthn, then verifies to add another pas
   await expect(page.getByText('Example AWS service')).toBeVisible();
   await expect(page.getByText('example-alarm')).toBeVisible();
   await page.getByText('View traffic data').click();
+  await page.getByText('apply · running', { exact: false }).click();
+  await expect(
+    page.getByText('Last finalized counts. Writes in progress may be missing.'),
+  ).toBeVisible();
 
   await page.setViewportSize({ width: 320, height: 740 });
   for (const colorScheme of ['light', 'dark'] as const) {

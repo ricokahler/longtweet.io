@@ -1,7 +1,7 @@
 import { mkdir, readdir, writeFile } from 'node:fs/promises';
 import { userInfo } from 'node:os';
 import path from 'node:path';
-import { verifyBackups } from '../load/backups';
+import { verifyBackups, type ApplyWindow } from '../load/backups';
 import { LedgerUnavailable, RUN_FORMAT, StopRun } from '../load/journal';
 import { openLedger, type BackupProof, type LedgerRun, type MigrationLedger } from '../load/ledger';
 import { LockHeldError, MigrationLock, settleMsFor } from '../load/lock';
@@ -47,8 +47,9 @@ async function isEmptyOrMissing(dir: string): Promise<boolean> {
 export interface CliDeps extends TargetDeps {
   log?: (line: string) => void;
   lockSettleMs?: number;
+  now?: () => number;
   ledger?: (spec?: TargetSpec) => MigrationLedger;
-  verifyBackups?: (spec: TargetSpec, proof: BackupProof) => Promise<void>;
+  verifyBackups?: (spec: TargetSpec, proof: BackupProof, window: ApplyWindow) => Promise<void>;
 }
 
 async function main(argv: string[], deps: CliDeps): Promise<number> {
@@ -91,8 +92,9 @@ async function main(argv: string[], deps: CliDeps): Promise<number> {
   const db = (deps.ledger ?? openLedger)(spec);
   await db.ping();
   const reader = openSnapshot(a.snapshot, a['snapshot-region']);
-  const { hash } = await reader.readVerifiedManifest();
-  const runId = a.resume ?? `run-${newSnapshotId(new Date().toISOString())}`;
+  const { manifest, hash } = await reader.readVerifiedManifest();
+  const startedAt = new Date((deps.now ?? Date.now)()).toISOString();
+  const runId = a.resume ?? `run-${newSnapshotId(startedAt)}`;
   const previous = a.resume ? await db.run(a.resume) : null;
   const site = {
     siteUrl: a['site-url'] ?? previous?.site.siteUrl ?? DEFAULT_SITE.siteUrl,
@@ -122,11 +124,15 @@ async function main(argv: string[], deps: CliDeps): Promise<number> {
     targetSpec: spec,
     site,
     operator: a.operator?.trim() || userInfo().username,
+    startedAt,
     ...(!dryRun && backups ? { backups } : {}),
   };
   if (!dryRun) {
     if (!backups?.dynamodb || !backups.aurora) fail('Apply requires both recorded backups', 2);
-    await (deps.verifyBackups ?? verifyBackups)(spec, backups);
+    await (deps.verifyBackups ?? verifyBackups)(spec, backups, {
+      exportedAt: manifest.completedAt,
+      startedAt: previous?.startedAt ?? startedAt,
+    });
   }
 
   const opened = await openTarget(spec, { ...deps, owner: runId, readOnly: dryRun, log });
@@ -160,7 +166,7 @@ async function main(argv: string[], deps: CliDeps): Promise<number> {
       targetDescription: opened.description,
       site,
       journal: dryRun ? null : await db.journal(runId),
-      ledger: { db, runId, snapshotHash: hash },
+      ledger: { db, runId, snapshotHash: hash, resume: Boolean(a.resume) },
       ...(lock ? { lock } : {}),
       batchSize,
       concurrency,

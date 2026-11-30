@@ -52,6 +52,7 @@ export interface IntentLine {
   writeId: string;
   /** Content hash of the new value (KV: without the migration marker). */
   sha256: string;
+  commit?: true;
   /** What the key held before, or null when the write creates it. */
   previous: PreviousValue | null;
   /** Put options to restore a previous blob with. */
@@ -226,6 +227,7 @@ export async function readJournal(
         writeId: line.writeId,
         sha256: line.sha256,
         previous: line.previous,
+        ...(line.commit ? { commit: true as const } : {}),
         ...(line.options ? { options: line.options } : {}),
         ...(line.uncertain ? { predecessorUnconfirmed: true } : {}),
         status: 'ambiguous',

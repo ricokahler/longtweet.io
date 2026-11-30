@@ -401,6 +401,9 @@ function MigrationRuns({ runs }: { runs: MigrationRunSummary[] }) {
             <p>
               {run.id} · {run.operator}
             </p>
+            {(run.status === 'running' || run.status === 'interrupted') && (
+              <p class="admin-note">Last finalized counts. Writes in progress may be missing.</p>
+            )}
             <dl class="admin-list">
               <dt>Expected</dt>
               <dd>{run.expected}</dd>

@@ -419,7 +419,7 @@ describe('migration end to end on the fixture bucket', () => {
     const result = await rollback(await manifestOf(runA.journalDir), { target: t });
     // The record is run B's now, and every key of a post follows its record:
     // the index entry too, although it still carries run A's write id.
-    assert.deepEqual(result.notThisRun.map((r) => `${r.store}:${r.key}`).sort(), [
+    assert.deepEqual(result.changedSinceRun.map((r) => `${r.store}:${r.key}`).sort(), [
       'blob:content/bNoTitle7.json',
       'blob:posts/bNoTitle7',
       'kv:posts/bNoTitle7',
@@ -453,7 +453,7 @@ describe('migration end to end on the fixture bucket', () => {
     assert.ok(await t.storage.kv.get('posts/oEmoji123'), "the later run's record is kept");
   });
 
-  it("--include-changed never recreates a deleted key and never touches someone else's write", async () => {
+  it('rollback keeps a post deletion and a later index edit', async () => {
     const snap = await legacyBucketSnapshot();
     const t = countingStorage();
     await migrate(snap, t);
@@ -467,9 +467,8 @@ describe('migration end to end on the fixture bucket', () => {
     });
     const result = await rollback(await manifestOf(repair.journalDir), {
       target: t,
-      includeChanged: true,
     });
-    assert.deepEqual(result.alreadyGone, [{ store: 'kv', key: 'posts/bNoTitle7' }]);
+    assert.ok(result.changedSinceRun.some((r) => r.store === 'kv' && r.key === 'posts/bNoTitle7'));
     assert.equal(await t.storage.kv.get('posts/bNoTitle7'), null, 'stays deleted');
     assert.deepEqual(await t.storage.kv.get('user-posts/x-9100000000000000001/bNoTitle7'), {
       createdAt: 'by the app',
@@ -905,17 +904,15 @@ describe('migration end to end on the fixture bucket', () => {
     const result = await rollback(manifest, { target: t });
     // Every key of a post follows its record: the app's post keeps its page,
     // content and index entry, and so does the edited one.
-    assert.deepEqual(names(result.notThisRun), [
-      'blob:content/qpJncGe8b.json',
-      'blob:posts/qpJncGe8b',
-      'kv:posts/qpJncGe8b',
-      `kv:user-posts/${rico}/qpJncGe8b`,
-    ]);
     assert.deepEqual(names(result.changedSinceRun), [
       'blob:content/3hiz8afxa.json',
+      'blob:content/qpJncGe8b.json',
       'blob:posts/3hiz8afxa',
+      'blob:posts/qpJncGe8b',
       'kv:posts/3hiz8afxa',
+      'kv:posts/qpJncGe8b',
       `kv:user-posts/${rico}/3hiz8afxa`,
+      `kv:user-posts/${rico}/qpJncGe8b`,
     ]);
     // Their author keeps the user record and handle.
     assert.deepEqual(names(result.stillUsed), [`kv:${handle}`, `kv:users/${rico}`]);
@@ -943,32 +940,13 @@ describe('migration end to end on the fixture bucket', () => {
       'posts/qpJncGe8b',
     ]);
 
-    // --include-changed takes the edited post too, but never the app's own.
-    const again = await rollback(manifest, { target: t, includeChanged: true });
-    assert.deepEqual(names(again.deleted), [
-      'blob:content/3hiz8afxa.json',
-      'blob:posts/3hiz8afxa',
-      'kv:posts/3hiz8afxa',
-      `kv:user-posts/${rico}/3hiz8afxa`,
-    ]);
-    // The app's post at qpJncGe8b still lists under the author: they stay.
+    const again = await rollback(manifest, { target: t });
+    assert.deepEqual(again.deleted, []);
+    assert.deepEqual(names(again.changedSinceRun), names(result.changedSinceRun));
     assert.deepEqual(names(again.stillUsed), [`kv:${handle}`, `kv:users/${rico}`]);
-    assert.deepEqual([...t.kvKeys].sort(), [
-      handle,
-      'posts/qpJncGe8b',
-      `user-posts/${rico}/qpJncGe8b`,
-      'users/local-someone',
-      `users/${rico}`,
-    ]);
-    assert.deepEqual([...t.blobKeys].sort(), [
-      'app/index.html',
-      'content/qpJncGe8b.json',
-      ...legacy.sort(),
-      'posts/qpJncGe8b',
-    ]);
   });
 
-  it('rollback deletes only its own blob version: an identical later write by the app survives', async () => {
+  it('rollback keeps the entire post after an identical later S3 write', async () => {
     const snap = await legacyBucketSnapshot();
     const t = countingStorage();
     const { journalDir } = await migrate(snap, t);
@@ -980,7 +958,7 @@ describe('migration end to end on the fixture bucket', () => {
     const theirs = must(await t.blobGet('posts/bNoTitle7'));
     assert.notEqual(theirs.versionId, ours.versionId);
     const result = await rollback(await manifestOf(journalDir), { target: t });
-    assert.ok(result.notThisRun.some((r) => r.key === 'posts/bNoTitle7'));
+    assert.ok(result.changedSinceRun.some((r) => r.key === 'posts/bNoTitle7'));
     const after = must(await t.blobGet('posts/bNoTitle7'));
     assert.equal(after.versionId, theirs.versionId, "the app's version is still current");
   });

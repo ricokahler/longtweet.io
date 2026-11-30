@@ -26,6 +26,7 @@ import {
   type Unit,
   type UnitOutcome,
 } from './load/load';
+import { confirmedPosts, reconcilePending } from './load/resume';
 import { kvContentHash, kvWriteId, type MigrationStore } from './load/store';
 import type { SnapshotEntry } from './snapshot/layout';
 import type { SnapshotReader } from './snapshot/store';
@@ -57,7 +58,7 @@ export interface RunOptions {
   targetDescription: string;
   /** Required for a real run; null or absent means a dry run. */
   journal: WriteJournal | null;
-  ledger?: { db: MigrationLedger; runId: string; snapshotHash: string };
+  ledger?: { db: MigrationLedger; runId: string; snapshotHash: string; resume?: boolean };
   /** The migration lock the run holds: checked before every write, and every KV write is fenced on it. */
   lock?: RunLock;
   site?: SiteInfo;
@@ -178,10 +179,30 @@ export async function runMigration(opts: RunOptions): Promise<RunResult> {
   const batchSize = opts.batchSize ?? 50;
   const startedAt = new Date().toISOString();
   const ledger = opts.ledger;
+  const resumed =
+    ledger?.resume && opts.journal && opts.lock
+      ? await reconcilePending(
+          await ledger.db.entries(ledger.runId),
+          opts.target,
+          opts.journal,
+          opts.lock,
+        )
+      : null;
   const blocked = await ledger?.db.uncertainUnits(opts.targetDescription);
+  const sources = new Map<string, SourcePost>();
   const ctx: LoadContext = {
     target: opts.target,
     journal: opts.journal,
+    ...(resumed ? { resumePosts: confirmedPosts(resumed) } : {}),
+    ...(ledger
+      ? {
+          recordedPostVersions: (id: string, writeId: string) => {
+            const post = sources.get(id);
+            if (!post) throw new Error(`No source hash for ${id}`);
+            return ledger.db.recordedPostVersions(opts.targetDescription, post, writeId);
+          },
+        }
+      : {}),
     ...(blocked ? { blocked: (u: Unit) => blocked.has(unitKey(u.kind, u.unit)) } : {}),
     ...(opts.lock ? { lock: opts.lock } : {}),
   };
@@ -223,9 +244,13 @@ export async function runMigration(opts: RunOptions): Promise<RunResult> {
     author: m.authorXUserId,
     created: m.createdAt,
   });
+  for (const meta of metas) {
+    if (sources.has(meta.id)) throw new Error('The snapshot contains duplicate post IDs');
+    sources.set(meta.id, sourcePost(meta));
+  }
   if (ledger && !dryRun) {
     const posts = [
-      ...metas.map(sourcePost),
+      ...sources.values(),
       ...malformed.map(({ key }) => {
         const entry = byKey.get(key);
         if (!entry) throw new Error(`Missing manifest entry for ${key}`);
@@ -281,7 +306,6 @@ export async function runMigration(opts: RunOptions): Promise<RunResult> {
     const batch = metas.slice(start, start + batchSize);
     log(`Posts ${start + 1} to ${start + batch.length} of ${metas.length}`);
     const units: Unit[] = [];
-    const ledgerSkips: UnitOutcome[] = [];
     const pending = new Map<
       string,
       {
@@ -348,23 +372,9 @@ export async function runMigration(opts: RunOptions): Promise<RunResult> {
         authorId: t.record.authorId,
         createdAt: t.record.createdAt,
       });
-      if (
-        !blocked?.has(unitKey('post', t.id)) &&
-        (await ledger?.db.succeeded(opts.targetDescription, sourcePost(meta)))
-      ) {
-        ledgerSkips.push({
-          unit: t.id,
-          kind: 'post',
-          status: 'skipped',
-          notes: [],
-          plan: [],
-          reason: 'the ledger already recorded a successful import of this source hash',
-        });
-      } else {
-        units.push({ unit: t.id, kind: 'post', ops: t.ops });
-      }
+      units.push({ unit: t.id, kind: 'post', ops: t.ops });
     }
-    const outcomes = [...ledgerSkips, ...(await applyUnits(units, ctx, concurrency))];
+    const outcomes = await applyUnits(units, ctx, concurrency);
     for (const o of outcomes) {
       const p = pending.get(o.unit);
       if (!p) continue;
@@ -384,7 +394,7 @@ export async function runMigration(opts: RunOptions): Promise<RunResult> {
       let reason = o.reason;
       let versionId: string | undefined;
       let writeId: string | undefined;
-      if ((!dryRun || ledgerSkips.includes(o)) && o.status !== 'failed') {
+      if (!dryRun && o.status !== 'failed') {
         // Read back: the record and the page in the target are the ones rebuilt here.
         const record = await opts.target.kvGet(postRecordKey(o.unit));
         const page = await opts.target.blobGet(pageKey(o.unit));
@@ -403,10 +413,7 @@ export async function runMigration(opts: RunOptions): Promise<RunResult> {
           reason = `read back from the target: the ${bad} does not match what was rebuilt`;
         }
       }
-      const status =
-        (!dryRun || ledgerSkips.includes(o)) && o.status !== 'failed' && !verified
-          ? 'failed'
-          : o.status;
+      const status = !dryRun && o.status !== 'failed' && !verified ? 'failed' : o.status;
       if (ledger && !dryRun) {
         await ledger.db.recordPost(ledger.runId, o.unit, {
           status: blocked?.has(unitKey('post', o.unit))

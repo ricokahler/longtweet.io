@@ -25,20 +25,31 @@ import { backupFlags, testLedgerDeps } from './ledger-db';
 import { LocalSnapshot, publishSnapshot } from '../snapshot/store';
 import { legacyPostHtml } from './fixtures/legacy-template';
 
-const cfn = new CloudFormationClient({ region: 'us-east-1' });
+const region = 'us-east-1';
+const account = '123456789012';
+const ledger = {
+  cluster: `arn:aws:rds:${region}:${account}:cluster:staging-fixture`,
+  secret: `arn:aws:secretsmanager:${region}:${account}:secret:staging-fixture`,
+};
+const tableArn = (table: string) => `arn:aws:dynamodb:${region}:${account}:table/${table}`;
+const cfn = new CloudFormationClient({ region });
 const cfnMock = mockClient(cfn);
 
-function outputs(table: string, bucket: string) {
+function outputs(table: string, bucket: string, cluster = ledger.cluster) {
   cfnMock.reset();
   cfnMock.on(DescribeStacksCommand, { StackName: 'LongTweet-staging' }).resolves({
     Stacks: [
       {
         StackName: 'LongTweet-staging',
+        StackId: `arn:aws:cloudformation:${region}:${account}:stack/LongTweet-staging/fixture`,
         CreationTime: new Date(),
         StackStatus: 'UPDATE_COMPLETE',
         Outputs: [
           { OutputKey: 'TableName', OutputValue: table },
           { OutputKey: 'BucketName', OutputValue: bucket },
+          { OutputKey: 'TableArn', OutputValue: tableArn(table) },
+          { OutputKey: 'OwnerMigrationClusterArn', OutputValue: cluster },
+          { OutputKey: 'OwnerMigrationSecretArn', OutputValue: ledger.secret },
         ],
       },
     ],
@@ -56,6 +67,8 @@ describe('target allowlist', () => {
       from: 'stack-outputs',
       stage: 'staging',
       table: 'LongTweet-staging-Table123',
+      tableArn: tableArn('LongTweet-staging-Table123'),
+      ledger,
       bucket: 'longtweet-staging-sitebucket-abc123',
       region: 'us-east-1',
     });
@@ -88,23 +101,28 @@ describe('target allowlist', () => {
     await assert.rejects(resolveTarget('stage:staging', deps), /alias/);
   });
 
-  it('accepts an explicit config, checked the same way', async () => {
-    const dir = await tempDir('cfg');
-    const file = path.join(dir, 'target.json');
+  it('resolves config from one stage and rejects mixed resources before contacting AWS', async () => {
+    const file = path.join(await tempDir('cfg'), 'target.json');
+    outputs('staging-table', 'staging-bucket');
+    await writeFile(file, JSON.stringify({ stage: 'staging', region }));
+    assert.deepEqual(
+      await resolveTarget(`config:${file}`, deps),
+      await resolveTarget('stage:staging', deps),
+    );
+    cfnMock.resetHistory();
     await writeFile(
       file,
-      JSON.stringify({ table: 'NewTable', bucket: 'new-site-bucket', region: 'us-west-2' }),
+      JSON.stringify({
+        stage: 'staging',
+        table: 'production-table',
+        bucket: 'production-bucket',
+        ledger,
+      }),
     );
-    const spec = await resolveTarget(`config:${file}`);
-    assert.deepEqual(spec, {
-      kind: 'aws',
-      from: 'config',
-      table: 'NewTable',
-      bucket: 'new-site-bucket',
-      region: 'us-west-2',
-    });
-    await writeFile(file, JSON.stringify({ table: 'NewTable', bucket: 'longtweet.io' }));
-    await assert.rejects(resolveTarget(`config:${file}`), /legacy stack/);
+    await assert.rejects(resolveTarget(`config:${file}`, deps), /accepts only a stage/);
+    assert.equal(cfnMock.calls().length, 0);
+    outputs('staging-table', 'staging-bucket', `arn:aws:rds:${region}:999999999999:cluster:other`);
+    await assert.rejects(resolveTarget('stage:staging', deps), /outside its account/);
   });
 
   it('refuses any other kind of target', async () => {

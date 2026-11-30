@@ -815,6 +815,7 @@ export class LongTweetStack extends Stack {
       value: this.distribution.distributionDomainName,
     });
     new CfnOutput(this, 'BucketName', { value: this.bucket.bucketName });
+    new CfnOutput(this, 'TableArn', { value: this.table.tableArn });
     new CfnOutput(this, 'TableName', { value: this.table.tableName });
     new CfnOutput(this, 'FunctionName', { value: this.fn.functionName });
     new CfnOutput(this, 'ApiId', { value: this.api.apiId });

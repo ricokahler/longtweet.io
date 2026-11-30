@@ -26,15 +26,18 @@ export async function ledgerDb() {
     secretArn: 'example-secret',
     database: OWNER_DATABASE,
   });
-  let fault: (sql: string) => boolean = () => false;
+  let fault: (
+    sql: string,
+    values: Map<string | undefined, string | number | null>,
+  ) => boolean = () => false;
   sdk.on(ExecuteStatementCommand).callsFake(async (input: ExecuteStatementCommand['input']) => {
-    if (!input.sql || fault(input.sql)) throw new Error('Test database unavailable');
     const values = new Map(
       input.parameters?.map(({ name, value }) => [
         name,
         value?.stringValue ?? value?.longValue ?? null,
       ]),
     );
+    if (!input.sql || fault(input.sql, values)) throw new Error('Test database unavailable');
     const names: string[] = [];
     const sql = input.sql.replace(/(?<!:):([a-z_][a-z_0-9]*)/g, (match, name: string) => {
       if (!values.has(name)) return match;

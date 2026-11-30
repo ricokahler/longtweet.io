@@ -1,15 +1,5 @@
-// The stack the migration writes to. Only two kinds are accepted:
-//
-//   folder:<dir>       a local copy of the new stack (the dev server's data folder),
-//                      locked by the migration while it writes
-//   stage:<stage>      the new stack's table and bucket, by exact name, read
-//                      from the CloudFormation outputs of LongTweet-<stage>
-//   config:<file>      the same two names from an explicit JSON file
-//
-// Anything else is refused. Names must be plain DynamoDB table and S3 bucket
-// names: ARNs, access point aliases and other indirect identifiers are
-// rejected, and so is every name the legacy stack uses, so the old bucket
-// and tables can never be written to or deleted from.
+// Resolve AWS migration destinations and credentials from one stage stack.
+// Folder targets are also available for local planning.
 
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
@@ -66,13 +56,13 @@ export type TargetSpec =
   | { kind: 'folder'; dir: string }
   | {
       kind: 'aws';
-      /** Where the names came from. */
-      from: 'stack-outputs' | 'config';
-      stage?: string;
+      from: 'stack-outputs';
+      stage: string;
       table: string;
+      tableArn: string;
       bucket: string;
       region: string;
-      ledger?: { cluster: string; secret: string };
+      ledger: { cluster: string; secret: string };
     };
 
 export interface OpenedTarget {
@@ -94,11 +84,24 @@ async function stackOutputs(stage: string, region: string, deps: TargetDeps) {
   const outputs = result.Stacks?.[0]?.Outputs ?? [];
   const get = (key: string) => outputs.find((o) => o.OutputKey === key)?.OutputValue;
   const table = get('TableName');
+  const tableArn = get('TableArn');
   const bucket = get('BucketName');
-  if (!table || !bucket) throw new Error(`stack ${name} has no TableName and BucketName outputs`);
   const cluster = get('OwnerMigrationClusterArn');
   const secret = get('OwnerMigrationSecretArn');
-  return { table, bucket, ...(cluster && secret ? { ledger: { cluster, secret } } : {}) };
+  if (!table || !tableArn || !bucket || !cluster || !secret)
+    throw new Error(`Stack ${name} must provide the table, bucket and migration ledger outputs`);
+  const stackArn = result.Stacks?.[0]?.StackId;
+  const match = stackArn?.match(/^arn:([^:]+):cloudformation:([^:]+):(\d+):stack\/([^/]+)\/[^/]+$/);
+  if (!match || match[2] !== region || match[4] !== name)
+    throw new Error(`Could not verify the identity of stack ${name}`);
+  const [, partition, , account] = match;
+  if (
+    tableArn !== `arn:${partition}:dynamodb:${region}:${account}:table/${table}` ||
+    !cluster.startsWith(`arn:${partition}:rds:${region}:${account}:cluster:`) ||
+    !secret.startsWith(`arn:${partition}:secretsmanager:${region}:${account}:secret:`)
+  )
+    throw new Error(`Stack ${name} has migration outputs outside its account or region`);
+  return { table, tableArn, bucket, ledger: { cluster, secret } };
 }
 
 /** Turns a --target argument into a checked target spec. */
@@ -107,50 +110,48 @@ export async function resolveTarget(
   opts: { region?: string; resolvePath?: (p: string) => string } & TargetDeps = {},
 ): Promise<TargetSpec> {
   const resolvePath = opts.resolvePath ?? ((p: string) => path.resolve(p));
-  const region = opts.region ?? 'us-east-1';
+  let region = opts.region ?? 'us-east-1';
   if (arg.startsWith('folder:')) return { kind: 'folder', dir: resolvePath(arg.slice(7)) };
+  let stage: string;
   if (arg.startsWith('stage:')) {
-    const stage = arg.slice(6);
-    if (!/^[a-z0-9-]{1,40}$/.test(stage)) throw new Error(`invalid stage ${JSON.stringify(stage)}`);
-    const outputs = await stackOutputs(stage, region, opts);
-    const spec: TargetSpec = { kind: 'aws', from: 'stack-outputs', stage, region, ...outputs };
-    checkSpec(spec);
-    return spec;
-  }
-  if (arg.startsWith('config:')) {
+    stage = arg.slice(6);
+  } else if (arg.startsWith('config:')) {
     const raw = JSON.parse(await readFile(resolvePath(arg.slice(7)), 'utf8')) as Record<
       string,
       unknown
     >;
-    const { table, bucket } = raw;
-    const ledger = raw.ledger as { cluster?: unknown; secret?: unknown } | undefined;
-    if (typeof table !== 'string' || typeof bucket !== 'string') {
-      throw new Error('target config needs "table" and "bucket" (the new stack\'s exact names)');
-    }
-    const spec: TargetSpec = {
-      kind: 'aws',
-      from: 'config',
-      table,
-      bucket,
-      region: typeof raw.region === 'string' ? raw.region : region,
-      ...(typeof raw.stage === 'string' ? { stage: raw.stage } : {}),
-      ...(typeof ledger?.cluster === 'string' && typeof ledger.secret === 'string'
-        ? { ledger: { cluster: ledger.cluster, secret: ledger.secret } }
-        : {}),
-    };
-    checkSpec(spec);
-    return spec;
+    if (
+      !raw ||
+      typeof raw.stage !== 'string' ||
+      Object.keys(raw).some((key) => key !== 'stage' && key !== 'region') ||
+      (raw.region !== undefined && typeof raw.region !== 'string')
+    )
+      throw new Error(
+        'Target config accepts only a stage and optional region. The stack supplies all resources',
+      );
+    stage = raw.stage;
+    if (typeof raw.region === 'string') region = raw.region;
+  } else {
+    throw new Error(`unknown --target ${arg}; use folder:<dir>, stage:<stage> or config:<file>`);
   }
-  throw new Error(`unknown --target ${arg}; use folder:<dir>, stage:<stage> or config:<file>`);
+  checkStage(stage, region);
+  const outputs = await stackOutputs(stage, region, opts);
+  const spec: TargetSpec = { kind: 'aws', from: 'stack-outputs', stage, region, ...outputs };
+  checkSpec(spec);
+  return spec;
+}
+
+function checkStage(stage: string, region: string) {
+  if (!/^[a-z0-9-]{1,40}$/.test(stage)) throw new Error(`invalid stage ${JSON.stringify(stage)}`);
+  if (!/^[a-z]{2}(-[a-z]+)+-\d$/.test(region))
+    throw new Error(`invalid region ${JSON.stringify(region)}`);
 }
 
 function checkSpec(spec: TargetSpec): void {
   if (spec.kind !== 'aws') return;
   assertPlainTableName(spec.table);
   assertPlainBucketName(spec.bucket);
-  if (!/^[a-z]{2}(-[a-z]+)+-\d$/.test(spec.region)) {
-    throw new Error(`invalid region ${JSON.stringify(spec.region)}`);
-  }
+  checkStage(spec.stage, spec.region);
 }
 
 export function describeTarget(spec: TargetSpec): string {
@@ -167,23 +168,13 @@ export function describeTarget(spec: TargetSpec): string {
 export async function checkTarget(spec: TargetSpec, deps: TargetDeps = {}): Promise<void> {
   if (spec.kind === 'folder') return;
   checkSpec(spec);
-  if (spec.from === 'stack-outputs') {
-    if (!spec.stage) throw new Error('a stack-outputs target needs its stage');
-    const now = await stackOutputs(spec.stage, spec.region, deps);
-    if (
-      spec.ledger &&
-      (now.ledger?.cluster !== spec.ledger.cluster || now.ledger.secret !== spec.ledger.secret)
-    ) {
-      throw new Error(
-        `stack ${stackName(spec.stage)} no longer points at the recorded migration ledger`,
-      );
-    }
-    if (now.table !== spec.table || now.bucket !== spec.bucket) {
-      throw new Error(
-        `stack ${stackName(spec.stage)} now outputs ${now.table} and ${now.bucket}, not ${spec.table} and ${spec.bucket}`,
-      );
-    }
-  }
+  if (spec.from !== 'stack-outputs' || !spec.ledger)
+    throw new Error('Resolve the migration target from its stage stack');
+  const now = await stackOutputs(spec.stage, spec.region, deps);
+  if (now.table !== spec.table || now.tableArn !== spec.tableArn || now.bucket !== spec.bucket)
+    throw new Error(`Stack ${stackName(spec.stage)} now outputs a different table or bucket`);
+  if (now.ledger.cluster !== spec.ledger.cluster || now.ledger.secret !== spec.ledger.secret)
+    throw new Error(`Stack ${stackName(spec.stage)} now outputs a different migration ledger`);
 }
 
 /** Opens the store for a checked spec. A folder target is locked until `store.close()`. */

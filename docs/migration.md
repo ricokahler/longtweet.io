@@ -14,9 +14,7 @@ bucket is the snapshot exporter, run by hand with a narrow read-only role
 
 - It never writes to, deletes from or changes the old bucket (`longtweet.io`)
   or the old tables (`longtweet-posts`, `longtweet-users`, `longtweet-login`).
-  It only writes to the new stack's table and bucket, by exact name from
-  that stack's outputs (or an explicit config file); ARNs, access point
-  aliases and the legacy names are refused.
+  It only writes to the new stack’s table and bucket, taken from the same stack outputs as the migration ledger connection. Legacy resource names and S3 access point aliases are refused.
 - It never reads the legacy DynamoDB tables. The source data comes from the exported public post pages.
 - It never touches CloudFront or DNS. Moving `longtweet.io` to the new stack
   is a separate, manual step that Rico does.
@@ -145,7 +143,7 @@ Run the production import before cutover. New posts or deletions after cutover m
   A rollback runs under the migration lock, like a run, and its key-value
   writes are fenced the same way. Roll runs back newest first.
 
-  Before undoing a post, rollback checks its recorded writes and S3 predecessors. Its record, index entry, content and page follow the record. Rollback proceeds only while the record carries one of this run’s write IDs or the post is already gone.
+  Before undoing a post, rollback checks the current DynamoDB items, S3 page and content, and S3 predecessors. A newer write to any component leaves the whole post in place and fails the rollback.
   A blob version is deleted only if its `lt-write-id` is this run's own,
   with the lease and the fenced lock checked immediately before the
   DELETE. Legacy site files are never deleted.
@@ -210,15 +208,13 @@ Run the production import before cutover. New posts or deletions after cutover m
   - a key deleted since stays deleted (rollback never recreates one);
   - a key the run did not change was never written or journaled, so it is
     never touched;
-  - a key that still has the run's write id but different content (the app
-    edited it and kept the field) is kept and listed, unless you add
-    `--include-changed`.
+  - an edit that preserves a write ID also keeps the entire post and is listed for review.
 
   Add `--dry-run` to see the list first.
 
   The Postgres ledger records each write intent before the target write and its outcome afterward. Rollback reads these entries and previous DynamoDB values from Postgres. An optional local report can provide the run ID. A post with any uncertain write is listed for manual review and left alone. Rollback exits 3 when it encounters such a post.
 
-  If the process loses its lock or the ledger becomes unavailable, it stops writing. Resume with the same apply run ID, export and target. Writes that had a recorded outcome can be reconciled using their write IDs. An intent with no recorded outcome may still have reached S3 or DynamoDB. Resume and rollback both leave it untouched.
+  If the process loses its lock or the ledger becomes unavailable, it stops writing. Resume with the same apply run ID, export and target. Resume verifies pending outcomes against fenced DynamoDB markers or exact S3 versions and reuses the confirmed steps. A write whose outcome still cannot be proved stays untouched and requires manual review.
 
 ## Residual risk
 
@@ -309,7 +305,7 @@ traffic and cost come from the metrics in policy 1 of
 
 See the [runbook](runbook.md#rehearsing-the-legacy-post-migration) for staging and production commands, backup requirements, verification and rollback. Use `--report-dir` with apply to save a local copy of the report and write entries. The Postgres ledger is authoritative. `--batch-size` and `--concurrency` bound import work. `--site-url` and `--site-name` control the rebuilt page metadata.
 
-A `stage:` target reads the table, bucket and ledger ARNs from its stack outputs. An explicit `config:` target supplies the destination table, bucket and region. Set `MIGRATION_CLUSTER_ARN` and `MIGRATION_SECRET_ARN` if the config omits its `ledger.cluster` and `ledger.secret` ARNs. `folder:` supports read-only planning with a configured ledger. Actual apply requires verified AWS backup identifiers.
+A `stage:` target reads the table, bucket, cluster and migration secret from the same stack outputs. A `config:` file selects the stack with `{"stage":"staging","region":"us-east-1"}`. The region is optional. `folder:` supports read-only planning with `MIGRATION_CLUSTER_ARN` and `MIGRATION_SECRET_ARN`. AWS apply checks both backup timestamps against the verified export and the original apply window.
 
 The operator needs these permissions on the destination stage.
 
@@ -319,7 +315,7 @@ The operator needs these permissions on the destination stage.
 - `s3:ListBucket`, `GetBucketVersioning` and `ListBucketVersions` on the site bucket. Use `s3:GetObject` and `GetObjectVersion` for the required objects. Apply and rollback need `s3:PutObject` and `DeleteObjectVersion` on the affected prefixes.
 - `dynamodb:DescribeBackup` and `rds:DescribeDBClusterSnapshots` to verify the backup identifiers supplied to apply.
 
-The tool checks bucket versioning and can read back post records and pages. Successful imports with the same source hash are skipped. Apply checks the source count against ledger successes plus skips, live DynamoDB posts and current S3 post pages. Exit 0 means all checks passed. Exit 1 means a migration check failed. Exit 2 means the command stopped or failed preflight. Exit 64 indicates bad arguments. Rollback exits 3 if it found uncertain or conflicting writes it had to leave for review.
+The tool checks bucket versioning and can read back post records and pages. A post is skipped when its current record and page match a confirmed import of the same source hash. Apply checks the source count against ledger successes plus skips, live DynamoDB posts and current S3 post pages. Exit 0 means all checks passed. Exit 1 means a migration check failed. Exit 2 means the command stopped or failed preflight. Exit 64 indicates bad arguments. Rollback exits 3 if it found uncertain or conflicting writes it had to leave for review.
 
 ## How a post maps to the new model
 

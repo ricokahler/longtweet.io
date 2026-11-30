@@ -1,4 +1,5 @@
 import { writeFile } from 'node:fs/promises';
+import { CloudFormationClient, DescribeStacksCommand } from '@aws-sdk/client-cloudformation';
 import { DynamoDBClient, DescribeBackupCommand } from '@aws-sdk/client-dynamodb';
 import { RDSClient, DescribeDBClusterSnapshotsCommand } from '@aws-sdk/client-rds';
 import { mockClient } from 'aws-sdk-client-mock';
@@ -8,8 +9,9 @@ import { readMigrationRuns } from '../../../src/server/owner-db/migration-runs';
 import { fakeDynamo, fakeS3 } from '../../../tests/aws-fakes';
 import { migrateCli } from '../cli/migrate';
 import { rollbackCli } from '../cli/rollback';
-import { verifyBackups } from '../load/backups';
-import { awsStore } from '../load/store';
+import { verifyBackups, type ApplyWindow } from '../load/backups';
+import { awsStore, kvWriteId } from '../load/store';
+import { userPostKey } from '../target/model';
 import { LocalSnapshot } from '../snapshot/store';
 import { must } from '../util/common';
 import { legacyPostHtml } from './fixtures/legacy-template';
@@ -20,6 +22,8 @@ import { ledgerDb } from './ledger-db';
 const region = 'us-east-1';
 const account = '123456789012';
 const cluster = `arn:aws:rds:${region}:${account}:cluster:fixture-owner`;
+const backupDate = new Date('2026-11-01T23:50:00.000Z');
+const applyAt = Date.parse('2026-11-02T00:00:00.000Z');
 const snapshotDate = '2020-07-20T00:00:00.000Z';
 const first = 'AaLedger1';
 const second = 'BbLedger2';
@@ -27,7 +31,7 @@ let postgres: Awaited<ReturnType<typeof ledgerDb>>;
 
 beforeAll(async () => {
   postgres = await ledgerDb();
-}, 15_000);
+}, 30_000);
 
 async function target(label: string) {
   const table = `fixture-${label}-table`;
@@ -41,53 +45,83 @@ async function target(label: string) {
   const rds = new RDSClient({ region });
   const ddbStub = mockClient(backupClient);
   const rdsStub = mockClient(rds);
-  ddbStub.on(DescribeBackupCommand, { BackupArn: proof.dynamodb }).resolves({
-    BackupDescription: {
-      BackupDetails: {
-        BackupArn: proof.dynamodb,
-        BackupName: 'fixture-ddb-backup',
-        BackupCreationDateTime: new Date(),
-        BackupStatus: 'AVAILABLE',
-        BackupType: 'USER',
+  const stubDynamo = (created: Date = backupDate) =>
+    ddbStub.on(DescribeBackupCommand, { BackupArn: proof.dynamodb }).resolves({
+      BackupDescription: {
+        BackupDetails: {
+          BackupArn: proof.dynamodb,
+          BackupName: 'fixture-ddb-backup',
+          BackupCreationDateTime: created,
+          BackupStatus: 'AVAILABLE',
+          BackupType: 'USER',
+        },
+        SourceTableDetails: {
+          TableArn: tableArn,
+          KeySchema: [],
+          TableName: table,
+          TableId: 'fixture',
+          TableCreationDateTime: new Date(),
+          ProvisionedThroughput: undefined,
+        },
       },
-      SourceTableDetails: {
-        TableArn: tableArn,
-        KeySchema: [],
-        TableName: table,
-        TableId: 'fixture',
-        TableCreationDateTime: new Date(),
-        ProvisionedThroughput: undefined,
-      },
-    },
-  });
-  rdsStub
-    .on(DescribeDBClusterSnapshotsCommand, { DBClusterSnapshotIdentifier: proof.aurora })
+    });
+  const stubAurora = (created: Date = backupDate) =>
+    rdsStub
+      .on(DescribeDBClusterSnapshotsCommand, { DBClusterSnapshotIdentifier: proof.aurora })
+      .resolves({
+        DBClusterSnapshots: [
+          {
+            DBClusterSnapshotIdentifier: proof.aurora,
+            DBClusterSnapshotArn: `arn:aws:rds:${region}:${account}:cluster-snapshot:${proof.aurora}`,
+            DBClusterIdentifier: 'fixture-owner',
+            SnapshotType: 'manual',
+            SnapshotCreateTime: created,
+            Status: 'available',
+          },
+        ],
+      });
+  stubDynamo();
+  stubAurora();
+  const cfn = new CloudFormationClient({ region });
+  mockClient(cfn)
+    .on(DescribeStacksCommand, { StackName: 'LongTweet-staging' })
     .resolves({
-      DBClusterSnapshots: [
+      Stacks: [
         {
-          DBClusterSnapshotIdentifier: proof.aurora,
-          DBClusterSnapshotArn: `arn:aws:rds:${region}:${account}:cluster-snapshot:${proof.aurora}`,
-          DBClusterIdentifier: 'fixture-owner',
-          SnapshotType: 'manual',
-          Status: 'available',
+          StackName: 'LongTweet-staging',
+          StackId: `arn:aws:cloudformation:${region}:${account}:stack/LongTweet-staging/fixture`,
+          CreationTime: new Date(0),
+          StackStatus: 'UPDATE_COMPLETE',
+          Outputs: [
+            { OutputKey: 'TableName', OutputValue: table },
+            { OutputKey: 'TableArn', OutputValue: tableArn },
+            { OutputKey: 'BucketName', OutputValue: bucket },
+            { OutputKey: 'OwnerMigrationClusterArn', OutputValue: cluster },
+            {
+              OutputKey: 'OwnerMigrationSecretArn',
+              OutputValue: `arn:aws:secretsmanager:${region}:${account}:secret:fixture`,
+            },
+          ],
         },
       ],
     });
   const config = path.join(dir, 'target.json');
-  await writeFile(
-    config,
-    JSON.stringify({ table, bucket, region, ledger: { cluster, secret: 'fixture' } }),
-  );
+  await writeFile(config, JSON.stringify({ stage: 'staging' }));
   const targetArgs = ['--target', `config:${config}`];
   const aws = { dynamo: () => dynamo.client, s3: () => s3.client };
   const lines: string[] = [];
   const deps = {
     aws,
+    cloudFormation: () => cfn,
     ledger: postgres.ledger,
+    now: () => applyAt,
     lockSettleMs: 0,
     log: (line: string) => lines.push(line),
-    verifyBackups: (spec: Parameters<typeof verifyBackups>[0], supplied: typeof proof) =>
-      verifyBackups(spec, supplied, { dynamo: backupClient, rds }),
+    verifyBackups: (
+      spec: Parameters<typeof verifyBackups>[0],
+      supplied: typeof proof,
+      window: ApplyWindow,
+    ) => verifyBackups(spec, supplied, window, { dynamo: backupClient, rds }),
   };
   const snapshot = async (suffix: string, revision = 'First', ids = [first, second]) => {
     const dirName = path.join(dir, suffix);
@@ -123,6 +157,8 @@ async function target(label: string) {
     s3,
     ddbStub,
     rdsStub,
+    stubDynamo,
+    stubAurora,
     proof,
     backup,
     deps,
@@ -190,6 +226,33 @@ it('refuses missing or unusable backups and refuses to begin when the ledger is 
   }
 });
 
+it('refuses stale and future timestamps for both required backups', async () => {
+  const t = await target('backup-window');
+  const snapshot = await t.snapshot('source');
+  const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+  try {
+    const { manifest } = await new LocalSnapshot(snapshot).readVerifiedManifest();
+    for (const date of [new Date(Date.parse(manifest.completedAt) - 1000), new Date(applyAt + 1)]) {
+      t.stubDynamo(date);
+      expect(await t.run(snapshot, ...t.backup)).toBe(2);
+      expect(errors).toHaveBeenLastCalledWith(
+        expect.stringContaining('The DynamoDB backup must be after the export'),
+      );
+      t.stubDynamo();
+      t.stubAurora(date);
+      expect(await t.run(snapshot, ...t.backup)).toBe(2);
+      expect(errors).toHaveBeenLastCalledWith(
+        expect.stringContaining('The Aurora snapshot must be after the export'),
+      );
+      t.stubAurora();
+    }
+    expect(t.dynamo.calls()).toEqual([]);
+    expect(t.s3.calls()).toEqual([]);
+  } finally {
+    errors.mockRestore();
+  }
+});
+
 it('records backups and write IDs, skips matching hashes and rolls back exact earlier versions', async () => {
   const t = await target('roundtrip');
   const original = await t.snapshot('before');
@@ -248,6 +311,163 @@ it('records count mismatches even when the imported posts themselves are sound',
   expect(t.lines.join('\n')).toContain('FAIL source, ledger and destination post counts match');
 });
 
+it.each(['DynamoDB claim', 'S3 page', 'superseded S3 page'] as const)(
+  'reconciles a landed %s after its outcome was lost',
+  async (kind) => {
+    const t = await target(`resume-${kind.toLowerCase().replaceAll(' ', '-')}`);
+    const superseded = kind === 'superseded S3 page';
+    const snapshot = await t.snapshot('source', 'First', [first]);
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      let pageSeq: number | null = null;
+      postgres.failQueries((sql, values) => {
+        const intent = values.get('intent');
+        if (typeof intent === 'string' && intent.includes(`"store":"blob","key":"posts/${first}"`))
+          pageSeq = Number(values.get('seq'));
+        return (
+          sql.includes('UPDATE migration_writes') &&
+          (kind === 'DynamoDB claim' || pageSeq === values.get('seq'))
+        );
+      });
+      expect(await t.run(snapshot, ...t.backup)).toBe(2);
+      const id = t.runId();
+      const key = `posts/${first}`;
+      const claim = await t.store.kvGet(key);
+      const page = await t.store.blobGet(key);
+      expect(claim).toMatchObject({ state: 'publishing' });
+      expect(page !== null).toBe(kind !== 'DynamoDB claim');
+      if (superseded && page)
+        expect(await t.store.blobReplace(key, page.etag, page.body, {})).not.toBeNull();
+      const versionsBefore = await t.store.blobVersions(key);
+      postgres.failQueries(() => false);
+      expect(await t.run(snapshot, '--resume', id)).toBe(superseded ? 1 : 0);
+      const entries = await postgres.ledger().entries(id);
+      expect(entries.find((entry) => entry.writeId === kvWriteId(claim))?.status).toBe('done');
+      const versions = await t.store.blobVersions(key);
+      expect(versions).toHaveLength(superseded ? 2 : 1);
+      if (page) {
+        expect(entries.find((entry) => entry.store === 'blob' && entry.key === key)).toMatchObject({
+          status: 'done',
+          versionId: page.versionId,
+        });
+        expect(versions).toEqual(versionsBefore);
+      }
+      if (superseded) expect(await t.store.kvGet(key)).toEqual(claim);
+      expect(await postgres.ledger().counts(id)).toMatchObject({
+        imported: superseded ? 0 : 1,
+        uncertain: 0,
+      });
+    } finally {
+      postgres.failQueries(() => false);
+      errors.mockRestore();
+    }
+  },
+);
+
+it('resumes after the page outcome but before the final commit intent with no new S3 versions', async () => {
+  const t = await target('resume-commit');
+  const snapshot = await t.snapshot('source', 'First', [first]);
+  const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+  try {
+    postgres.failQueries(
+      (sql, values) =>
+        sql.includes('INSERT INTO migration_writes') &&
+        String(values.get('intent')).includes('"commit":true'),
+    );
+    expect(await t.run(snapshot, ...t.backup)).toBe(2);
+    const id = t.runId();
+    const pageKey = `posts/${first}`;
+    const contentKey = `content/${first}.json`;
+    const pageBefore = await t.store.blobVersions(pageKey);
+    const contentBefore = await t.store.blobVersions(contentKey);
+    const written = (await postgres.ledger().entries(id)).filter(
+      (entry) => entry.unitKind === 'post',
+    );
+    expect(written.find((entry) => entry.key === pageKey)).toMatchObject({ status: 'done' });
+    expect(written.some((entry) => entry.commit)).toBe(false);
+    postgres.failQueries(() => false);
+    expect(await t.run(snapshot, '--resume', id)).toBe(0);
+    expect(await t.store.blobVersions(pageKey)).toEqual(pageBefore);
+    expect(await t.store.blobVersions(contentKey)).toEqual(contentBefore);
+    expect(await t.store.kvGet(pageKey)).toMatchObject({ state: 'live' });
+    expect(
+      (await postgres.ledger().entries(id)).filter((entry) => entry.unitKind === 'post'),
+    ).toHaveLength(written.length + 1);
+  } finally {
+    postgres.failQueries(() => false);
+    errors.mockRestore();
+  }
+});
+
+it('imports A, B, then A and skips only the currently confirmed source hash', async () => {
+  const t = await target('current-hash');
+  const a = await t.snapshot('a', 'First', [first]);
+  const b = await t.snapshot('b', 'Second', [first]);
+  const key = `posts/${first}`;
+  expect(await t.run(a, ...t.backup)).toBe(0);
+  const initial = must(await t.store.blobGet(key));
+  expect(await t.run(b, ...t.backup)).toBe(0);
+  expect(must(await t.store.blobGet(key)).body).not.toEqual(initial.body);
+  expect(await t.run(a, ...t.backup)).toBe(0);
+  const current = must(await t.store.blobGet(key));
+  expect(current.body).toEqual(initial.body);
+  expect(current.versionId).not.toBe(initial.versionId);
+  expect(await t.run(a, ...t.backup)).toBe(0);
+  expect(await postgres.ledger().counts(t.runId())).toMatchObject({ skipped: 1, imported: 0 });
+  expect(await t.store.blobGet(key)).toEqual(current);
+  expect(await t.store.blobReplace(key, current.etag, current.body, {})).not.toBeNull();
+  const edited = await t.store.blobGet(key);
+  expect(await t.run(a, ...t.backup)).toBe(1);
+  expect(await t.store.blobGet(key)).toEqual(edited);
+});
+
+it.each(['author edit', 'page version', 'content version', 'index edit'] as const)(
+  'rollback keeps the whole post after a later %s',
+  async (edit) => {
+    const name = `undo-${edit.replaceAll(' ', '-')}`;
+    const t = await target(name);
+    const before = await t.snapshot('a', 'First', [first]);
+    const after = await t.snapshot('b', 'Second', [first]);
+    expect(await t.run(before, ...t.backup)).toBe(0);
+    expect(await t.run(after, ...t.backup)).toBe(0);
+    const id = t.runId();
+    const key = `posts/${first}`;
+    const content = `content/${first}.json`;
+    const index = userPostKey('x-100100', first);
+    const value = (await t.store.kvGet(key)) as Record<string, unknown>;
+    if (edit === 'author edit') {
+      expect(await t.store.kvReplace(key, value, { ...value, title: 'A later author edit' })).toBe(
+        true,
+      );
+      const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+      try {
+        expect(await t.undo('--run', id, '--include-changed')).toBe(64);
+      } finally {
+        errors.mockRestore();
+      }
+    } else if (edit === 'index edit') {
+      const entry = (await t.store.kvGet(index)) as Record<string, unknown>;
+      expect(
+        await t.store.kvReplace(index, entry, { ...entry, createdAt: '2020-07-21T00:00:00Z' }),
+      ).toBe(true);
+    } else {
+      const changed = edit === 'page version' ? key : content;
+      const blob = must(await t.store.blobGet(changed));
+      expect(await t.store.blobReplace(changed, blob.etag, blob.body, {})).not.toBeNull();
+    }
+    const record = await t.store.kvGet(key);
+    const pageVersions = await t.store.blobVersions(key);
+    const contentVersions = await t.store.blobVersions(content);
+    const indexBefore = await t.store.kvGet(index);
+    expect(await t.undo('--run', id)).toBe(3);
+    expect(t.lines).toContain(`  kept kv ${key}`);
+    expect(await t.store.kvGet(key)).toEqual(record);
+    expect(await t.store.blobVersions(key)).toEqual(pageVersions);
+    expect(await t.store.blobVersions(content)).toEqual(contentVersions);
+    expect(await t.store.kvGet(index)).toEqual(indexBefore);
+  },
+);
+
 it('resumes after an uncertain write without overwriting or rolling back the uncertain post', async () => {
   const t = await target('resume');
   const snapshot = await t.snapshot('source');
@@ -258,12 +478,15 @@ it('resumes after an uncertain write without overwriting or rolling back the unc
     expect(await t.run(snapshot, ...t.backup)).toBe(2);
     const id = t.runId();
     expect(errors).toHaveBeenLastCalledWith(expect.stringContaining('No further target writes'));
-    const claimed = await t.store.kvGet(`posts/${first}`);
+    const key = `posts/${first}`;
+    const claimed = (await t.store.kvGet(key)) as Record<string, unknown>;
     expect(claimed).toMatchObject({ state: 'publishing' });
+    const edited = { ...claimed, title: 'A later edit obscures the original outcome' };
+    expect(await t.store.kvReplace(key, claimed, edited)).toBe(true);
     expect(await t.store.kvGet(`posts/${second}`)).toBeNull();
     postgres.failQueries(() => false);
     expect(await t.run(snapshot, '--resume', id)).toBe(1);
-    expect(await t.store.kvGet(`posts/${first}`)).toEqual(claimed);
+    expect(await t.store.kvGet(`posts/${first}`)).toEqual(edited);
     expect(await t.store.kvGet(`posts/${second}`)).toMatchObject({ state: 'live' });
     expect(await postgres.ledger().counts(id)).toMatchObject({
       expected: 2,
@@ -272,7 +495,7 @@ it('resumes after an uncertain write without overwriting or rolling back the unc
     });
     expect(await t.undo('--run', id)).toBe(3);
     expect(t.lines).toContain(`  manual review required for post ${first}`);
-    expect(await t.store.kvGet(`posts/${first}`)).toEqual(claimed);
+    expect(await t.store.kvGet(`posts/${first}`)).toEqual(edited);
     expect(await t.store.kvGet(`posts/${second}`)).toBeNull();
     expect(await t.store.blobGet(`posts/${second}`)).toBeNull();
   } finally {

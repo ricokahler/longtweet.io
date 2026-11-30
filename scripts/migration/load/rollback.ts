@@ -8,21 +8,16 @@
 // own migration lock. A key another run or the app wrote since is kept; a
 // key deleted since stays deleted (rollback never recreates one); a key that
 // still has this run's id but different content (the app edited it and kept
-// the field) is kept unless `includeChanged`.
+// the field) is kept.
 //
-// Blobs: the bucket is versioned and every write's version id is journaled,
-// so rollback deletes exactly that version. The previous version becomes
-// current again; a later write by anyone else, even with the same bytes, is
-// its own version and stays current. For a write whose outcome was never
-// journaled (or was journaled as not applied), the key's versions are
-// searched for this write's id, so a write that did land is still found,
-// even under a later one. A "null" version id is never deleted.
+// Blobs: the bucket is versioned. Rollback deletes the recorded version
+// only if it carries this run's write ID. A missing outcome blocks rollback
+// of the unit. A "null" version id is never deleted.
+//
 //
 // A post is one unit. Every key of it (record, index entry, body, page)
-// follows its record: the unit is undone only while the record still
-// carries one of this run's write ids (or the post is gone). If a later run
-// re-claimed the post, the whole post is that run's: roll that run back
-// first.
+// is checked before undoing any of it. A later edit to any component keeps
+// the entire post in place.
 //
 // Old versions expire 30 days after they stop being current. Before it
 // changes anything in a post, rollback checks every blob this run replaced,
@@ -65,7 +60,7 @@ export interface RollbackResult {
   alreadyGone: KeyRef[];
   /** Keys whose current value is someone else's (or whose post another run claimed since). Kept. */
   notThisRun: KeyRef[];
-  /** Keys with this run's write id but other content (edited since). Kept unless includeChanged. */
+  /** Keys of posts with a component edited since the run. */
   changedSinceRun: KeyRef[];
   /** Keys that changed while rolling back. Kept. */
   conflicts: KeyRef[];
@@ -80,7 +75,6 @@ export interface RollbackResult {
 export interface RollbackOptions {
   target: MigrationStore;
   dryRun?: boolean;
-  includeChanged?: boolean;
   readBackup?: (name: string) => Promise<Buffer>;
   beforeWrite?: () => Promise<void>;
   afterPost?: (id: string, status: 'restored' | 'skipped' | 'failed') => Promise<void>;
@@ -235,33 +229,16 @@ async function rollbackUnit(u: UnitEntries, pass: Pass): Promise<void> {
     result.refused.push(...unitKeys(u.entries).map((ref) => ({ ...ref, reason })));
     return;
   }
-  if (u.kind === 'post') {
-    // Every key of the post follows its record (the claim on the id).
-    const recordKey = postRecordKey(u.unit);
-    const record = await read(pass, recordKey);
-    if (record !== null && !isTombstone(record)) {
-      const ours = u.entries.find(
-        (e) => e.store === 'kv' && e.key === recordKey && e.writeId === kvWriteId(record),
-      );
-      if (!ours) {
-        // A later run claimed the post, or the app owns the id: all of it is theirs.
-        result.notThisRun.push(...unitKeys(u.entries));
-        return;
-      }
-      if (kvContentHash(record) !== ours.sha256 && !opts.includeChanged) {
-        result.changedSinceRun.push(...unitKeys(u.entries));
-        return;
-      }
-    }
-  }
-
   // Before changing anything: can every blob of the unit be undone exactly?
   const versions = new Map<string, BlobVersionInfo[]>();
   const problems: string[] = [];
   for (const e of u.entries) {
     if (e.store !== 'blob') continue;
-    const listed = await opts.target.blobVersions(e.key);
-    versions.set(e.key, listed);
+    let listed = versions.get(e.key);
+    if (!listed) {
+      listed = await opts.target.blobVersions(e.key);
+      versions.set(e.key, listed);
+    }
     if (e.versionId !== undefined && !isAddressableVersion(e.versionId)) {
       problems.push(
         `${e.key} was journaled with version id "${e.versionId}", which names no single version`,
@@ -299,11 +276,57 @@ async function rollbackUnit(u: UnitEntries, pass: Pass): Promise<void> {
     return;
   }
 
+  if (u.kind === 'post' && (await postChanged(u, pass, versions))) {
+    result.changedSinceRun.push(...unitKeys(u.entries));
+    return;
+  }
+
   for (const e of u.entries) {
     opts.lock?.assertHeld();
     if (e.store === 'kv') await rollbackKv(e, pass);
     else await rollbackBlob(e, versions.get(e.key) ?? [], pass);
   }
+}
+
+/** Permit recorded current writes or the exact state already restored by a rollback. */
+async function postChanged(
+  unit: UnitEntries,
+  pass: Pass,
+  versions: Map<string, BlobVersionInfo[]>,
+) {
+  const components = new Map<string, JournalEntry[]>();
+  for (const entry of unit.entries) {
+    if (entry.status !== 'done') continue;
+    const key = `${entry.store}:${entry.key}`;
+    const changes = components.get(key) ?? [];
+    changes.push(entry);
+    components.set(key, changes);
+  }
+  for (const changes of components.values()) {
+    const original = changes.at(-1);
+    if (!original) continue;
+    if (original.store === 'kv') {
+      const value = await read(pass, original.key);
+      if (value === null) {
+        if (original.previous) return true;
+        continue;
+      }
+      const marker = kvWriteId(value);
+      const hash = kvContentHash(value);
+      if (changes.some((entry) => entry.writeId === marker && entry.sha256 === hash)) continue;
+      if (original.previous?.writeId === marker && original.previous.sha256 === hash) continue;
+      return true;
+    }
+    const listed = versions.get(original.key) ?? [];
+    const current = listed.find((version) => version.current);
+    if (current && changes.some((entry) => isOurs(entry, current))) continue;
+    if (
+      current?.versionId !== original.previous?.versionId ||
+      listed.some((version) => changes.some((entry) => isOurs(entry, version)))
+    )
+      return true;
+  }
+  return false;
 }
 
 /** A user's record and handle: kept while any post still on the stack belongs to them. */
@@ -338,7 +361,7 @@ async function rollbackKv(e: JournalEntry, pass: Pass): Promise<void> {
     (cur === null ? result.alreadyGone : result.notThisRun).push(ref);
     return;
   }
-  if (kvContentHash(cur) !== e.sha256 && !opts.includeChanged) {
+  if (kvContentHash(cur) !== e.sha256) {
     result.changedSinceRun.push(ref);
     pass.settled.add(settled);
     return;

@@ -1,6 +1,7 @@
 import { RDSDataClient, type SqlParameter } from '@aws-sdk/client-rds-data';
 import { DataApi, OWNER_DATABASE, parameter } from '../../../src/server/owner-db/data';
 import type { SiteInfo } from '../../../src/server/posts/store';
+import { contentKey } from '../target/model';
 import { sha256 } from '../util/common';
 import {
   LedgerUnavailable,
@@ -26,6 +27,7 @@ export interface LedgerRun {
   targetSpec: TargetSpec;
   site: SiteInfo;
   operator: string;
+  startedAt?: string;
   backups?: BackupProof;
   rollbackOf?: string;
 }
@@ -116,9 +118,9 @@ export class MigrationLedger {
     await this.#execute(
       `INSERT INTO migration_runs
         (run_id, mode, snapshot_hash, snapshot_location, target, target_spec, site, operator,
-         dynamodb_backup_arn, aurora_snapshot_id, rollback_of)
+         dynamodb_backup_arn, aurora_snapshot_id, rollback_of, started_at)
        VALUES (:id, :mode, :hash, :location, :target, CAST(:spec AS jsonb), CAST(:site AS jsonb),
-        :operator, :dynamo, :aurora, :rollback)`,
+        :operator, :dynamo, :aurora, :rollback, COALESCE(CAST(:started AS timestamptz), now()))`,
       {
         id: run.id,
         mode: run.mode,
@@ -128,6 +130,7 @@ export class MigrationLedger {
         spec: JSON.stringify(run.targetSpec),
         site: JSON.stringify(run.site),
         operator: run.operator,
+        started: run.startedAt,
         dynamo: run.backups?.dynamodb,
         aurora: run.backups?.aurora,
         rollback: run.rollbackOf,
@@ -196,14 +199,23 @@ export class MigrationLedger {
     );
   }
 
-  succeeded(target: string, post: SourcePost) {
-    return this.#json<boolean>(
-      `SELECT EXISTS (
-         SELECT 1 FROM migration_ledger AS p JOIN migration_runs AS r USING (run_id)
+  recordedPostVersions(target: string, post: SourcePost, writeId: string) {
+    return this.#json<{ page: string | null; content: string | null } | null>(
+      `SELECT COALESCE((SELECT json_build_object(
+           'page', p.s3_version_id,
+           'content', (SELECT w.outcome->>'versionId'
+             FROM migration_writes AS w
+             WHERE w.run_id = p.run_id AND w.intent->>'unitKind' = 'post'
+               AND w.intent->>'unit' = :post AND w.intent->>'key' = :body
+               AND w.outcome->>'status' = 'done'
+             ORDER BY w.seq DESC LIMIT 1)
+         )
+         FROM migration_ledger AS p JOIN migration_runs AS r USING (run_id)
          WHERE r.target = :target AND r.mode = 'apply' AND p.legacy_post_id = :post AND p.source_hash = :hash
-           AND p.status = 'imported' AND p.rolled_back_at IS NULL
-       )::text`,
-      { target, post: post.id, hash: post.hash },
+           AND p.status = 'imported' AND p.rolled_back_at IS NULL AND p.write_id = :write_id
+         ORDER BY r.started_at DESC LIMIT 1
+       ), 'null'::json)::text`,
+      { target, post: post.id, hash: post.hash, write_id: writeId, body: contentKey(post.id) },
     );
   }
 
@@ -402,8 +414,9 @@ export class MigrationLedger {
 
 export function openLedger(spec?: TargetSpec) {
   const connection = spec?.kind === 'aws' ? spec.ledger : undefined;
-  const resourceArn = connection?.cluster ?? process.env.MIGRATION_CLUSTER_ARN;
-  const secretArn = connection?.secret ?? process.env.MIGRATION_SECRET_ARN;
+  const resourceArn =
+    spec?.kind === 'aws' ? connection?.cluster : process.env.MIGRATION_CLUSTER_ARN;
+  const secretArn = spec?.kind === 'aws' ? connection?.secret : process.env.MIGRATION_SECRET_ARN;
   if (!resourceArn || !secretArn)
     throw new LedgerUnavailable(
       'Migration ledger unavailable. Configure the cluster and migration secret ARNs.',

@@ -5,20 +5,19 @@ import { LockHeldError, MigrationLock, settleMsFor } from '../load/lock';
 import { rollback } from '../load/rollback';
 import { readRunManifest } from '../load/run-manifest';
 import { PreflightError } from '../load/store';
-import { describeTarget, openTarget, resolveTarget } from '../load/target';
+import { checkTarget, describeTarget, openTarget, resolveTarget } from '../load/target';
 import { newSnapshotId } from '../snapshot/layout';
 import type { CliDeps } from './migrate';
 import { args, fail, isMain, runCli, userPath } from './shared';
 
 const USAGE = `Usage: npm run migrate:rollback -- --run <apply-run-id> [--target <target>] [options]
 
-  --target <target>    Stage or target config used for apply. Defaults to the ledger environment
+  --target <target>    Stage or target config used for apply
   --manifest <file>    Optional local report used to find the original run ID and stage
   --region <region>    Target stack region (default us-east-1)
   --operator <name>    Operator recorded in the ledger (default OS username)
   --resume <run-id>   Resume an interrupted rollback
-  --dry-run           Plan the rollback without changing the target
-  --include-changed   Also undo owned keys whose content changed after the run`;
+  --dry-run           Plan the rollback without changing the target`;
 
 async function main(argv: string[], deps: CliDeps): Promise<number> {
   const log = deps.log ?? ((line: string) => console.log(line));
@@ -31,7 +30,6 @@ async function main(argv: string[], deps: CliDeps): Promise<number> {
       operator: { type: 'string' },
       resume: { type: 'string' },
       'dry-run': { type: 'boolean' },
-      'include-changed': { type: 'boolean' },
     },
     USAGE,
     argv,
@@ -45,10 +43,12 @@ async function main(argv: string[], deps: CliDeps): Promise<number> {
   const spec = a.target
     ? await resolveTarget(a.target, { ...deps, region: a.region, resolvePath: userPath })
     : mirror?.targetSpec;
+  if (!spec) fail('A target or manifest is required to locate the migration ledger', 64);
+  if (!a.target) await checkTarget(spec, deps);
   const db = (deps.ledger ?? openLedger)(spec);
   await db.ping();
   const original = await db.run(id);
-  if (original?.mode !== 'apply' || (spec && describeTarget(spec) !== original.target))
+  if (original?.mode !== 'apply' || describeTarget(spec) !== original.target)
     fail('The migration ledger has no matching apply run', 2);
 
   const runId = a.resume ?? `run-${newSnapshotId(new Date().toISOString())}`;
@@ -134,7 +134,6 @@ async function main(argv: string[], deps: CliDeps): Promise<number> {
       {
         target: opened.store,
         dryRun,
-        includeChanged: Boolean(a['include-changed']),
         ...(lock ? { lock, beforeWrite: () => db.ping() } : {}),
         readBackup: (name) => db.readBackup(id, name),
         afterPost: async (post, status) => {

@@ -33,8 +33,10 @@
 import type { BlobPutOptions } from '../../../src/server/adapters/types';
 import { mapPool, sha256 } from '../util/common';
 import {
+  contentKey,
   handleKey,
   LEGACY_SOURCE,
+  pageKey,
   postRecordKey,
   userKey,
   type HandleRecord,
@@ -45,6 +47,7 @@ import {
   LedgerUnavailable,
   LockLost,
   StopRun,
+  type JournalEntry,
   type PreviousValue,
   type WriteJournal,
 } from './journal';
@@ -96,6 +99,11 @@ export interface LoadContext {
   /** Null for a dry run: nothing is written. */
   journal: WriteJournal | null;
   blocked?(unit: Unit): boolean;
+  resumePosts?: Map<string, Map<string, JournalEntry>>;
+  recordedPostVersions?(
+    post: string,
+    writeId: string,
+  ): Promise<{ page: string | null; content: string | null } | null>;
   /** The migration lock: checked before every write, and every KV write is fenced on it. */
   lock?: RunLock;
 }
@@ -187,6 +195,34 @@ export async function applyUnit(u: Unit, ctx: LoadContext): Promise<UnitOutcome>
     }
   }
 
+  const history = ctx.resumePosts?.get(u.unit);
+  const recordOp = u.ops[recordIndex];
+  const record = current[recordIndex];
+  let resumedClaim: { writeId: string; written: unknown } | null = null;
+  if (history && recordOp?.store === 'kv' && record?.store === 'kv') {
+    for (const entry of history.values()) {
+      const index = u.ops.findIndex((op) => op.store === entry.store && op.key === entry.key);
+      const value = current[index];
+      if (
+        !value ||
+        writeIdOf(value) !== entry.writeId ||
+        contentHash(value) !== entry.sha256 ||
+        (value.store === 'blob' && value.versionId !== entry.versionId)
+      ) {
+        return failed(u.unit, u.kind, `confirmed write for ${entry.key} changed since the run`);
+      }
+    }
+    const checkpoint = history.get(`kv:${recordOp.key}`);
+    const publishing = { ...(recordOp.value as Record<string, unknown>), state: 'publishing' };
+    if (checkpoint?.sha256 === kvContentHash(publishing)) {
+      resumedClaim = { writeId: checkpoint.writeId, written: record.value };
+    } else if (checkpoint?.sha256 !== hashOp(recordOp)) {
+      return failed(u.unit, u.kind, 'the recorded post does not match the resume plan');
+    }
+  } else if (history) {
+    return failed(u.unit, u.kind, 'the recorded post is no longer present');
+  }
+
   const notes: string[] = [];
   const plan: UnitOutcome['plan'] = [];
   let todo: number[] = [];
@@ -219,27 +255,57 @@ export async function applyUnit(u: Unit, ctx: LoadContext): Promise<UnitOutcome>
     plan.push({ store: op.store, key: op.key, action: 'update' });
     todo.push(i);
   });
+  if (history && !resumedClaim && todo.length > 0)
+    return failed(u.unit, u.kind, 'a committed post component no longer matches the resume plan');
   if (keptUser) {
     // The user exists on the new stack: leave their handle to the app too.
     return { unit: u.unit, kind: u.kind, status: 'kept-existing', notes, plan };
   }
   if (fileTaken) return { ...failed(u.unit, u.kind, fileTaken), plan };
-  if (todo.length === 0) return { unit: u.unit, kind: u.kind, status: 'skipped', notes, plan };
+  if (u.kind === 'post' && !history && ctx.recordedPostVersions) {
+    const writeId = record ? writeIdOf(record) : null;
+    const versions = writeId ? await ctx.recordedPostVersions(u.unit, writeId) : null;
+    if (versions) {
+      const matchesVersion = (key: string, expected: string | null) => {
+        const blob = current[u.ops.findIndex((op) => op.store === 'blob' && op.key === key)];
+        return blob?.store === 'blob' && blob.versionId === expected;
+      };
+      if (
+        todo.length > 0 ||
+        !matchesVersion(pageKey(u.unit), versions.page) ||
+        !matchesVersion(contentKey(u.unit), versions.content)
+      ) {
+        return failed(u.unit, u.kind, 'the post changed after its confirmed import');
+      }
+      return { unit: u.unit, kind: u.kind, status: 'skipped', notes, plan };
+    }
+  } else if (todo.length === 0 && !resumedClaim) {
+    return { unit: u.unit, kind: u.kind, status: 'skipped', notes, plan };
+  }
   if (u.kind === 'post') {
-    // Anything to write for this post: claim the record first, in this run,
-    // even when its content is unchanged. Blobs are only written for ids
-    // whose record carries this run's write id.
-    const claim = plan[recordIndex];
-    if (claim?.action === 'unchanged') claim.action = 'claim';
-    // And every blob of it is written again, as this run's own version.
+    // A fresh ledger claim adopts each post component. A resumed claim keeps the
+    // confirmed steps and writes only the rest, including the final commit.
+    const claimEntry = plan[recordIndex];
+    if (!resumedClaim && claimEntry?.action === 'unchanged') claimEntry.action = 'claim';
     u.ops.forEach((op, i) => {
       const entry = plan[i];
-      if (op.store === 'blob' && entry?.action === 'unchanged') {
+      if (
+        i !== recordIndex &&
+        (op.store === 'blob' || ctx.recordedPostVersions) &&
+        entry?.action === 'unchanged' &&
+        !(resumedClaim && history?.has(`${op.store}:${op.key}`))
+      ) {
         entry.action = 'rewrite';
         todo.push(i);
       }
     });
-    todo = [recordIndex, ...todo.filter((i) => i !== recordIndex).sort((a, b) => a - b)];
+    todo = todo
+      .filter((i) => {
+        const op = u.ops[i];
+        return i !== recordIndex && !(resumedClaim && op && history?.has(`${op.store}:${op.key}`));
+      })
+      .sort((a, b) => a - b);
+    if (!resumedClaim) todo.unshift(recordIndex);
   }
   if (!ctx.journal) return { unit: u.unit, kind: u.kind, status: 'written', notes, plan };
 
@@ -252,15 +318,16 @@ export async function applyUnit(u: Unit, ctx: LoadContext): Promise<UnitOutcome>
   }));
   // A post with blobs to write: claim the record as "publishing", write the
   // blobs, then commit the record as planned.
-  const commits = recordKey !== null && steps.some((step) => step.op.store === 'blob');
-  if (commits) {
+  const commits =
+    resumedClaim !== null || (recordKey !== null && steps.some((step) => step.op.store === 'blob'));
+  if (commits && !resumedClaim) {
     const [record] = steps as [Step, ...Step[]];
     const final = (record.op as KvOp).value as Record<string, unknown>;
     steps[0] = { ...record, value: { ...final, state: 'publishing' } };
-    steps.push({ i: recordIndex, op: record.op, cur: null, commit: true });
   }
+  if (commits && recordOp) steps.push({ i: recordIndex, op: recordOp, cur: null, commit: true });
   const applied: Applied[] = [];
-  let claim: { writeId: string; written: unknown } | null = null;
+  let claim = resumedClaim;
   // False while this post has blob versions its record does not commit yet.
   let committed = !commits;
   try {
@@ -307,6 +374,7 @@ export async function applyUnit(u: Unit, ctx: LoadContext): Promise<UnitOutcome>
         key: op.key,
         unit: u.unit,
         unitKind: u.kind,
+        ...(step.commit ? { commit: true as const } : {}),
         sha256: op.store === 'kv' ? kvContentHash(value) : sha256(op.body),
         previous,
         ...(op.store === 'blob' && op.options ? { options: op.options } : {}),
@@ -391,7 +459,7 @@ export async function applyUnit(u: Unit, ctx: LoadContext): Promise<UnitOutcome>
   } catch (err) {
     // A replaced blob whose predecessor is not confirmed cannot be undone
     // exactly: deleting it could expose older bytes. The post is left as it
-    // is, claimed as "publishing", for a later run to write again.
+    // is, claimed as "publishing", for resume to reconcile.
     const unconfirmed = applied.filter((a) => a.unconfirmed).map((a) => a.op.key);
     if (err instanceof UncertainWrite && !unconfirmed.includes(err.key)) unconfirmed.push(err.key);
     const uncertain = err instanceof UncertainWrite ? ` (${err.message})` : '';
@@ -423,7 +491,7 @@ export async function applyUnit(u: Unit, ctx: LoadContext): Promise<UnitOutcome>
     }
     // Undo this unit's writes so the post is either fully there or not at all.
     // A write that threw and could not be found stays ambiguous in the
-    // journal; rollback searches for it again.
+    // journal for resume to reconcile.
     for (const a of [...applied].reverse()) {
       try {
         journal.assertAvailable?.();
