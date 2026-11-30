@@ -5,6 +5,7 @@ ALTER TABLE migration_writes
   ADD COLUMN put_expired_attempts text[] NOT NULL DEFAULT '{}',
   ADD COLUMN put_expired_receipts text[] NOT NULL DEFAULT '{}';
 
+-- statement
 -- Previous runners did not distinguish an armed attempt from a sent one.
 UPDATE migration_writes
 SET put_sent_at = put_started_at, put_attempt = 'legacy'
