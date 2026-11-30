@@ -301,5 +301,6 @@ export const ptBR: Catalog = {
   'errors.account_deleting': 'Esta conta está sendo excluída. Tente de novo daqui a pouco.',
   'errors.forbidden': 'Esta requisição não é permitida.',
   'errors.account_switched': 'Outra conta entrou, então esta aba parou.',
+  'errors.maintenance': 'O site está sendo atualizado. Tente de novo daqui a alguns minutos.',
   'errors.network': 'Não conseguimos falar com o servidor. Confira sua conexão e tente de novo.',
 };

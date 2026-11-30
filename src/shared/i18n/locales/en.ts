@@ -312,5 +312,6 @@ export const en = {
   'errors.account_deleting': 'This account is being deleted. Try again in a moment.',
   'errors.forbidden': 'This request is not allowed.',
   'errors.account_switched': 'Another account signed in, so this tab stopped.',
+  'errors.maintenance': 'The site is being updated. Try again in a few minutes.',
   'errors.network': 'We could not reach the server. Check your connection and try again.',
 } satisfies Record<string, Message>;

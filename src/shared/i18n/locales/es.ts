@@ -303,5 +303,6 @@ export const es: Catalog = {
   'errors.account_deleting': 'Esta cuenta se está eliminando. Inténtalo de nuevo en un momento.',
   'errors.forbidden': 'Esta petición no está permitida.',
   'errors.account_switched': 'Se inició sesión con otra cuenta, así que esta pestaña se detuvo.',
+  'errors.maintenance': 'El sitio se está actualizando. Inténtalo de nuevo en unos minutos.',
   'errors.network': 'No pudimos conectar con el servidor. Revisa tu conexión e inténtalo de nuevo.',
 };

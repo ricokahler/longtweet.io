@@ -24,6 +24,7 @@ export const ERROR_CODES = [
   'internal',
   'account_deleting',
   'forbidden',
+  'maintenance',
 ] as const;
 
 export type ErrorCode = (typeof ERROR_CODES)[number];

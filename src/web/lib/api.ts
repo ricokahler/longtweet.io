@@ -50,6 +50,7 @@ const KNOWN_ERRORS = new Set([
   'errors.account_deleting',
   'errors.forbidden',
   'errors.account_switched',
+  'errors.maintenance',
 ]);
 
 type TokenGetter = () => string | null;
