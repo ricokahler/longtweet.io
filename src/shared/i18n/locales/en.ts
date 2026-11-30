@@ -17,6 +17,7 @@ export const en = {
   'nav.myPosts': 'My posts:',
   'nav.language': 'Language',
   'nav.site': 'Site',
+  'footer.myPosts': 'My posts',
   'footer.about': 'About',
   'footer.privacy': 'Privacy',
   'footer.terms': 'Terms',

@@ -207,6 +207,7 @@ Common uses: 8px between a label and its input, 12px between buttons in a row, 1
 
 | Width | What changes |
 | --- | --- |
+| Below 420px (26.25rem) | Signed in, the masthead shows only "Write" beside the nameplate (not on compose, which has no Write button). My posts is linked from the footer. |
 | Below 480px (30rem) | Rows of buttons stack full width. The Publish row stacks. The handle in the masthead truncates sooner. |
 | From 640px (40rem) | Gutters grow to 32px. Space above the content grows. The home "What you get" list becomes two columns. Padding inside the editor grows from 16px to 24px. |
 
@@ -232,7 +233,8 @@ Class names below match `app.css`. Sizes are given in px for reading. The CSS us
 | Compose | The handle only. |
 | Post page | A small outlined "Write" button only. The page is static, so it cannot know who is reading. |
 
-- The handle is language-free on purpose, so the masthead is the same width in every language. It truncates with an ellipsis (at 176px, or 120px below 480px). "Write" is a single short verb in all four languages (Write, Escribir, Écrire, Escrever).
+- The handle is language-free on purpose, so the masthead is the same width in every language. It truncates with an ellipsis (at 176px, 120px below 480px, and 104px below 420px). "Write" is a single short verb in all four languages (Write, Escribir, Écrire, Escrever).
+- Below 420px the handle and "Write" do not both fit beside the nameplate in every language, so the handle is left out wherever "Write" is shown, and the masthead stays one line down to 320px. My posts and compose still say who is signed in, and the footer links to My posts for anyone signed in.
 - If the labels still do not fit, the navigation wraps under the nameplate. Nothing is ever cut off.
 
 ### Footer and language switcher
@@ -240,7 +242,7 @@ Class names below match `app.css`. Sizes are given in px for reading. The CSS us
 App pages. A hairline rule, 64px below the content, then three rows in sans 15px, `--ink-2`:
 
 1. **Languages.** Four plain links, each written in its own language: English, Español, Français, Português. Each has `lang` and `hreflang`. The current one is not a link: it is ink, weight 600, has `aria-current="true"` and a small rubric dot before it. No flags, no globe icon, no dropdown: four links are faster than a menu and work without JavaScript. Each is a 44px target and the row wraps.
-2. **Links.** About, Terms, Privacy, Source code. Underlined, 24px apart, 44px targets, wrapping.
+2. **Links.** My posts (signed in only), About, Terms, Privacy, Source code. Underlined, 24px apart, 44px targets, wrapping.
 3. **Colophon.** "Long Tweet is free and open source, with no ads, no cookies and no trackers. Made by @ricokahler." At most 34rem wide.
 
 Keep the chosen language in the URL (for example a `/es/` prefix), not in a cookie. That keeps the "no cookies" promise and makes a language link shareable.

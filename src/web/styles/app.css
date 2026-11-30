@@ -176,6 +176,21 @@ a:hover {
   }
 }
 
+/* Below 420px the handle and Write do not both fit beside the nameplate in
+   every language, so the handle steps aside and the masthead stays one line.
+   My posts and compose still say who is signed in, and My posts is linked
+   from the footer. */
+@media (max-width: 26.24rem) {
+  .nav--write .nav__account {
+    display: none;
+  }
+
+  /* On compose, where it stays, it truncates sooner still. */
+  .nav__handle {
+    max-inline-size: 6.5rem;
+  }
+}
+
 /* ---- Headings and prose on app pages ------------------------------------ */
 
 .title {

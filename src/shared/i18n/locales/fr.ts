@@ -10,6 +10,7 @@ export const fr: Catalog = {
   'nav.myPosts': 'Mes publications :',
   'nav.language': 'Langue',
   'nav.site': 'Site',
+  'footer.myPosts': 'Mes publications',
   'footer.about': 'À propos',
   'footer.privacy': 'Confidentialité',
   'footer.terms': 'Conditions',

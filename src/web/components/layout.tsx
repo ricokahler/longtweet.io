@@ -45,15 +45,21 @@ function Masthead({ path }: { path: string }) {
   const { t, siteName, session } = useApp();
   const signingIn = path === '/sign-in' || path === '/callback';
 
+  // Signed in, every page but compose has a Write button beside the handle.
+  const withWrite = session !== null && path !== '/compose';
   let nav: ComponentChildren = null;
   if (session) {
     nav = (
       <>
-        <a class="nav__link" href="/posts" aria-current={path === '/posts' ? 'page' : undefined}>
+        <a
+          class="nav__link nav__account"
+          href="/posts"
+          aria-current={path === '/posts' ? 'page' : undefined}
+        >
           <span class="visually-hidden">{t('nav.myPosts')} </span>
           <span class="nav__handle">{displayHandle(session.user)}</span>
         </a>
-        {path !== '/compose' && (
+        {withWrite && (
           <a class="btn btn--secondary" href="/compose">
             {t('nav.write')}
           </a>
@@ -77,7 +83,7 @@ function Masthead({ path }: { path: string }) {
         <span>{siteName}</span>
       </a>
       {nav && (
-        <nav class="nav" aria-label={t('nav.account')}>
+        <nav class={withWrite ? 'nav nav--write' : 'nav'} aria-label={t('nav.account')}>
           {nav}
         </nav>
       )}
@@ -92,7 +98,7 @@ function languageHref(path: string, query: Record<string, string>, code: Locale)
 }
 
 function Footer({ path, query }: { path: string; query: Record<string, string> }) {
-  const { t, locale, siteName } = useApp();
+  const { t, locale, siteName, session } = useApp();
   return (
     <footer class="footer">
       <nav aria-label={t('nav.language')}>
@@ -114,6 +120,15 @@ function Footer({ path, query }: { path: string; query: Record<string, string> }
       </nav>
       <nav aria-label={t('nav.site')}>
         <ul class="footer__links">
+          {session && (
+            // On a narrow screen the masthead leaves the handle out, so My
+            // posts is here too, on every page.
+            <li>
+              <a href="/posts" aria-current={path === '/posts' ? 'page' : undefined}>
+                {t('footer.myPosts')}
+              </a>
+            </li>
+          )}
           <li>
             <a href="/about">{t('footer.about')}</a>
           </li>
