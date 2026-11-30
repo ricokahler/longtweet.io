@@ -155,7 +155,43 @@ export interface KeyValueStore {
    * use this instead of list().
    */
   listPage(prefix: string, options: KvPageOptions): Promise<KvPage>;
+  /**
+   * All or nothing: every op is applied, or none is, and nothing is written
+   * for a condition. Fails (with which item) when an op's own condition or a
+   * condition does not hold. At most 25 items (ops plus conditions), each on
+   * a different key. DynamoDB: TransactWriteItems with Put, Delete and
+   * ConditionCheck items. memory and fs: under every involved key's lock,
+   * taken in sorted order; on fs a crash in the middle of applying two or
+   * more writes can leave some of them applied (one write plus conditions
+   * cannot be torn).
+   */
+  transact(ops: KvTransactOp[], conditions?: KvCondition[]): Promise<KvTransactResult>;
 }
+
+/**
+ * One write of a transaction. put: unconditional, or only if the key is
+ * absent (ifAbsent), or only if it holds `ifValue` (as canonical JSON, and
+ * not expired). delete: only if the key holds `ifValue`.
+ */
+export type KvTransactOp =
+  | { put: string; value: unknown; ifAbsent?: true; ifValue?: unknown; expiresAt?: number }
+  | { delete: string; ifValue: unknown };
+
+/** A check only: the key exists, has not expired, and holds `equals` (canonical JSON). */
+export interface KvCondition {
+  key: string;
+  equals: unknown;
+}
+
+/**
+ * ok, or the first item (ops before conditions) whose condition did not
+ * hold. When several fail, which one is reported depends only on the order.
+ */
+export type KvTransactResult =
+  { ok: true } | { ok: false; reason: 'op' | 'condition'; index: number };
+
+/** The most items one transaction may hold (DynamoDB's limit for TransactWriteItems is 100; we keep 25). */
+export const KV_TRANSACT_MAX_ITEMS = 25;
 
 export interface KvPageOptions {
   /** 1 to 1000. */
@@ -196,6 +232,66 @@ export function assertValidPrefix(prefix: string): void {
 /** True when `key` sits directly under `prefix` (no further "/"). */
 export function isDirectChild(key: string, prefix: string): boolean {
   return key.startsWith(prefix) && !key.slice(prefix.length).includes('/');
+}
+
+/** The key an op writes. */
+export function opKey(op: KvTransactOp): string {
+  return 'put' in op ? op.put : op.delete;
+}
+
+/** Checks a transaction's shape: 1 to 25 items, valid and distinct keys, sensible conditions. */
+export function assertValidTransaction(ops: KvTransactOp[], conditions: KvCondition[]): void {
+  if (ops.length === 0) throw new Error('A transaction needs at least one op');
+  if (ops.length + conditions.length > KV_TRANSACT_MAX_ITEMS) {
+    throw new Error(`A transaction holds at most ${KV_TRANSACT_MAX_ITEMS} items`);
+  }
+  const keys = [...ops.map(opKey), ...conditions.map((condition) => condition.key)];
+  for (const key of keys) assertValidKey(key);
+  if (new Set(keys).size !== keys.length) {
+    throw new Error('A transaction may touch each key only once');
+  }
+  for (const op of ops) {
+    if ('put' in op) {
+      if (op.value === undefined) throw new Error(`No value to put at ${op.put}`);
+      if (op.ifAbsent && op.ifValue !== undefined) {
+        throw new Error(`Put at ${op.put}: ifAbsent and ifValue cannot both hold`);
+      }
+    } else if (op.ifValue === undefined) {
+      throw new Error(`Delete at ${op.delete} needs ifValue`);
+    }
+  }
+  for (const condition of conditions) {
+    if (condition.equals === undefined)
+      throw new Error(`Condition on ${condition.key} needs equals`);
+  }
+}
+
+/**
+ * For stores that apply a transaction themselves: given each key's current
+ * value (null when absent or expired), the first item that fails, or null.
+ */
+export function firstFailure(
+  ops: KvTransactOp[],
+  conditions: KvCondition[],
+  current: (key: string) => unknown,
+): KvTransactResult | null {
+  const holds = (key: string, expected: unknown) => {
+    const value = current(key);
+    return value !== null && canonicalJson(value) === canonicalJson(expected);
+  };
+  for (const [index, op] of ops.entries()) {
+    const ok =
+      'put' in op
+        ? op.ifAbsent
+          ? current(op.put) === null
+          : op.ifValue === undefined || holds(op.put, op.ifValue)
+        : holds(op.delete, op.ifValue);
+    if (!ok) return { ok: false, reason: 'op', index };
+  }
+  for (const [index, condition] of conditions.entries()) {
+    if (!holds(condition.key, condition.equals)) return { ok: false, reason: 'condition', index };
+  }
+  return null;
 }
 
 /** Checks listPage arguments; returns the cursor (or null). */

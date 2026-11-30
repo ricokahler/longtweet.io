@@ -5,10 +5,13 @@ import {
   assertValidKey,
   assertValidPage,
   assertValidPrefix,
+  assertValidTransaction,
   canonicalJson,
+  firstFailure,
   isExpired,
   md5Etag,
   newVersion,
+  opKey,
   pageOfKeys,
   toBytes,
   type BlobObject,
@@ -19,8 +22,11 @@ import {
   BLOB_VERSION_ID_PATTERN,
   newBlobVersionId,
   type KeyValueStore,
+  type KvCondition,
   type KvPage,
   type KvPageOptions,
+  type KvTransactOp,
+  type KvTransactResult,
   type KvSetOptions,
   type Storage,
   type Versioned,
@@ -121,6 +127,20 @@ async function withLock<T>(file: string, work: () => Promise<T>): Promise<T> {
   } finally {
     await fs.rm(lock, { recursive: true, force: true });
   }
+}
+
+/**
+ * Runs `work` while holding the lock of every one of `files`, taken one by
+ * one in sorted order: two callers that need overlapping sets of keys always
+ * take them in the same order, so neither can wait for the other forever.
+ */
+async function withLocks<T>(files: readonly string[], work: () => Promise<T>): Promise<T> {
+  const sorted = [...new Set(files)].sort();
+  const take = (index: number): Promise<T> => {
+    const file = sorted[index];
+    return file === undefined ? work() : withLock(file, () => take(index + 1));
+  };
+  return take(0);
 }
 
 interface StoredValue {
@@ -257,6 +277,37 @@ export class FsKeyValueStore implements KeyValueStore {
       if (stored) keys.push(prefix + decodeSegment(name.slice(0, -'.json'.length)));
     }
     return keys.sort();
+  }
+
+  async transact(ops: KvTransactOp[], conditions: KvCondition[] = []): Promise<KvTransactResult> {
+    assertValidTransaction(ops, conditions);
+    const keys = [...ops.map(opKey), ...conditions.map((condition) => condition.key)];
+    return withLocks(
+      keys.map((key) => this.#file(key)),
+      async () => {
+        const values = new Map<string, unknown>();
+        for (const key of keys) values.set(key, (await this.#read(this.#file(key)))?.v ?? null);
+        const failure = firstFailure(ops, conditions, (key) => values.get(key) ?? null);
+        if (failure) return failure;
+        // Every new file is written first, then each takes its place with one
+        // rename (or the key's file is removed): no reader ever sees half a
+        // value, and the locks keep every other writer out until all are done.
+        const staged = await Promise.all(
+          ops.map(async (op) => {
+            if (!('put' in op)) return { op, temp: null };
+            const options = op.expiresAt === undefined ? {} : { expiresAt: op.expiresAt };
+            const file = this.#file(op.put);
+            return { op, temp: await writeTemp(file, this.#serialize(op.value, options)) };
+          }),
+        );
+        for (const { op, temp } of staged) {
+          const file = this.#file(opKey(op));
+          if (temp) await fs.rename(temp, file);
+          else await fs.rm(file, { force: true });
+        }
+        return { ok: true };
+      },
+    );
   }
 
   /** Reads the directory (there is no cheaper way on a file system), then cuts the page. */

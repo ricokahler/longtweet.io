@@ -10,6 +10,7 @@ import {
   type PathLike,
 } from 'node:fs';
 import { createHash } from 'node:crypto';
+import { DynamoDBClient, TransactWriteItemsCommand } from '@aws-sdk/client-dynamodb';
 import { DeleteObjectCommand, S3Client } from '@aws-sdk/client-s3';
 import { mockClient } from 'aws-sdk-client-mock';
 import { tmpdir } from 'node:os';
@@ -113,6 +114,88 @@ describe('DynamoKeyValueStore', () => {
       Limit: 11,
       ExclusiveStartKey: { pk: { S: 'user-posts/u1' }, sk: { S: 'p09' } },
     });
+  });
+
+  it('transact sends one TransactWriteItems with Put, Delete and ConditionCheck items', async () => {
+    const dynamo = fakeDynamo();
+    const kv = new DynamoKeyValueStore({
+      client: dynamo.client,
+      tableName: 'table',
+      now: () => 5000,
+    });
+    await kv.set('users/u1', { n: 1 });
+    await kv.set('locks/migration', { token: 't1' });
+    await kv.set('index/old', 'x');
+    expect(
+      await kv.transact(
+        [
+          { put: 'users/u1', ifValue: { n: 1 }, value: { n: 2 } },
+          { put: 'handles/h', ifAbsent: true, value: 'u1', expiresAt: 90_500 },
+          { delete: 'index/old', ifValue: 'x' },
+        ],
+        [{ key: 'locks/migration', equals: { token: 't1' } }],
+      ),
+    ).toEqual({ ok: true });
+    const call = dynamo.calls().find((c) => c.command === 'TransactWriteItemsCommand');
+    const items = (call?.input as { TransactItems: Array<Record<string, Record<string, unknown>>> })
+      .TransactItems;
+    expect(items.map((item) => Object.keys(item)[0])).toEqual([
+      'Put',
+      'Put',
+      'Delete',
+      'ConditionCheck',
+    ]);
+    expect(items[0]?.Put).toMatchObject({
+      TableName: 'table',
+      ConditionExpression: '#v = :expected AND (attribute_not_exists(#e) OR #e > :now)',
+      ExpressionAttributeValues: { ':expected': { S: '{"n":1}' }, ':now': { N: '5000' } },
+    });
+    expect(items[1]?.Put).toMatchObject({
+      ConditionExpression: 'attribute_not_exists(pk) OR #e <= :now',
+      Item: { pk: { S: 'handles' }, sk: { S: 'h' }, e: { N: '90500' }, ttl: { N: '91' } },
+    });
+    expect(items[3]?.ConditionCheck).toMatchObject({
+      Key: { pk: { S: 'locks' }, sk: { S: 'migration' } },
+      ExpressionAttributeValues: { ':expected': { S: '{"token":"t1"}' } },
+    });
+  });
+
+  it('transact reads which item failed from the cancellation reasons, and retries conflicts', async () => {
+    const client = new DynamoDBClient({ region: 'us-east-1' });
+    const mock = mockClient(client);
+    const cancelled = (codes: string[]) =>
+      Object.assign(new Error('Transaction cancelled'), {
+        name: 'TransactionCanceledException',
+        CancellationReasons: codes.map((Code) => ({ Code })),
+        $metadata: {},
+      });
+    mock
+      .on(TransactWriteItemsCommand)
+      .rejectsOnce(cancelled(['None', 'None', 'ConditionalCheckFailed']))
+      .rejectsOnce(cancelled(['None', 'ConditionalCheckFailed', 'ConditionalCheckFailed']))
+      .rejectsOnce(cancelled(['TransactionConflict', 'None', 'None']))
+      .resolvesOnce({})
+      .rejects(cancelled(['TransactionConflict', 'None', 'None']));
+    const kv = new DynamoKeyValueStore({ client, tableName: 'table' });
+    const ops = [
+      { put: 'a/1', value: 1 },
+      { put: 'a/2', value: 2, ifAbsent: true as const },
+    ];
+    const conditions = [{ key: 'locks/x', equals: 'token' }];
+    expect(await kv.transact(ops, conditions)).toEqual({
+      ok: false,
+      reason: 'condition',
+      index: 0,
+    });
+    expect(await kv.transact(ops, conditions)).toEqual({ ok: false, reason: 'op', index: 1 });
+    // A conflict with another transaction wrote nothing: tried again, then ok.
+    expect(await kv.transact(ops, conditions)).toEqual({ ok: true });
+    // Conflicts that do not go away are an error, not a "condition failed".
+    await expect(kv.transact(ops, conditions)).rejects.toMatchObject({
+      name: 'TransactionCanceledException',
+    });
+    expect(mock.commandCalls(TransactWriteItemsCommand).length).toBe(8);
+    mock.restore();
   });
 
   it('pages through long partitions', async () => {

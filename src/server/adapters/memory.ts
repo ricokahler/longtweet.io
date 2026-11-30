@@ -2,7 +2,9 @@ import {
   assertValidKey,
   assertValidPage,
   assertValidPrefix,
+  assertValidTransaction,
   canonicalJson,
+  firstFailure,
   isDirectChild,
   isExpired,
   md5Etag,
@@ -16,8 +18,11 @@ import {
   type BlobVersionInfo,
   type BlobWriteOptions,
   type KeyValueStore,
+  type KvCondition,
   type KvPage,
   type KvPageOptions,
+  type KvTransactOp,
+  type KvTransactResult,
   type KvSetOptions,
   type Storage,
   type Versioned,
@@ -151,6 +156,31 @@ export class MemoryKeyValueStore implements KeyValueStore {
       return [...this.#items.keys()]
         .filter((key) => isDirectChild(key, prefix) && this.#live(key))
         .sort();
+    });
+  }
+
+  transact(ops: KvTransactOp[], conditions: KvCondition[] = []): Promise<KvTransactResult> {
+    // Checked and applied in one synchronous step: nothing can run in between.
+    return attempt(() => {
+      assertValidTransaction(ops, conditions);
+      const current = (key: string) => {
+        const entry = this.#live(key);
+        return entry ? (JSON.parse(entry.json) as unknown) : null;
+      };
+      const failure = firstFailure(ops, conditions, current);
+      if (failure) return failure;
+      for (const op of ops) {
+        if ('put' in op) {
+          this.#write(
+            op.put,
+            op.value,
+            op.expiresAt === undefined ? {} : { expiresAt: op.expiresAt },
+          );
+        } else {
+          this.#items.delete(op.delete);
+        }
+      }
+      return { ok: true };
     });
   }
 

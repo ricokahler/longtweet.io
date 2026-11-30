@@ -4,19 +4,26 @@ import {
   GetItemCommand,
   PutItemCommand,
   QueryCommand,
+  TransactWriteItemsCommand,
   type AttributeValue,
+  type CancellationReason,
+  type TransactWriteItem,
   type DynamoDBClient,
 } from '@aws-sdk/client-dynamodb';
 import {
   assertValidKey,
   assertValidPage,
   assertValidPrefix,
+  assertValidTransaction,
   canonicalJson,
   isExpired,
   newVersion,
   type KeyValueStore,
+  type KvCondition,
   type KvPage,
   type KvPageOptions,
+  type KvTransactOp,
+  type KvTransactResult,
   type KvSetOptions,
   type Versioned,
 } from './types';
@@ -31,6 +38,16 @@ import {
 // attribute DynamoDB's TTL feature uses to delete them in the background).
 
 export const TTL_ATTRIBUTE = 'ttl';
+
+const VALUE_CONDITION = '#v = :expected AND (attribute_not_exists(#e) OR #e > :now)';
+const ABSENT_CONDITION = 'attribute_not_exists(pk) OR #e <= :now';
+const TRANSACT_ATTEMPTS = 4;
+
+/** A cancelled transaction's per-item reasons, or null for any other error. */
+function cancellationReasons(error: unknown): CancellationReason[] | null {
+  if (!(error instanceof Error) || error.name !== 'TransactionCanceledException') return null;
+  return (error as { CancellationReasons?: CancellationReason[] }).CancellationReasons ?? [];
+}
 
 export function splitKey(key: string): { pk: string; sk: string } {
   const index = key.lastIndexOf('/');
@@ -217,6 +234,75 @@ export class DynamoKeyValueStore implements KeyValueStore {
 
   async delete(key: string): Promise<void> {
     await this.#client.send(new DeleteItemCommand({ TableName: this.#table, Key: this.#key(key) }));
+  }
+
+  async transact(ops: KvTransactOp[], conditions: KvCondition[] = []): Promise<KvTransactResult> {
+    assertValidTransaction(ops, conditions);
+    for (let attempt = 1; ; attempt++) {
+      const now = String(this.#now());
+      const valueCondition = (expected: unknown) => ({
+        ConditionExpression: VALUE_CONDITION,
+        ExpressionAttributeNames: { '#v': 'v', '#e': 'e' },
+        ExpressionAttributeValues: {
+          ':expected': { S: canonicalJson(expected) },
+          ':now': { N: now },
+        },
+      });
+      const items: TransactWriteItem[] = [
+        ...ops.map((op): TransactWriteItem => {
+          if (!('put' in op)) {
+            return {
+              Delete: {
+                TableName: this.#table,
+                Key: this.#key(op.delete),
+                ...valueCondition(op.ifValue),
+              },
+            };
+          }
+          const options = op.expiresAt === undefined ? {} : { expiresAt: op.expiresAt };
+          const put = { TableName: this.#table, Item: this.#item(op.put, op.value, options) };
+          if (op.ifAbsent) {
+            return {
+              Put: {
+                ...put,
+                ConditionExpression: ABSENT_CONDITION,
+                ExpressionAttributeNames: { '#e': 'e' },
+                ExpressionAttributeValues: { ':now': { N: now } },
+              },
+            };
+          }
+          return {
+            Put: op.ifValue === undefined ? put : { ...put, ...valueCondition(op.ifValue) },
+          };
+        }),
+        ...conditions.map((condition): TransactWriteItem => ({
+          ConditionCheck: {
+            TableName: this.#table,
+            Key: this.#key(condition.key),
+            ...valueCondition(condition.equals),
+          },
+        })),
+      ];
+      try {
+        await this.#client.send(new TransactWriteItemsCommand({ TransactItems: items }));
+        return { ok: true };
+      } catch (error) {
+        const reasons = cancellationReasons(error);
+        if (!reasons) throw error;
+        // Which items failed their condition, in item order (ops first).
+        const failed = reasons.findIndex((reason) => reason.Code === 'ConditionalCheckFailed');
+        if (failed !== -1) {
+          return failed < ops.length
+            ? { ok: false, reason: 'op', index: failed }
+            : { ok: false, reason: 'condition', index: failed - ops.length };
+        }
+        // Cancelled for another reason, typically a conflict with another
+        // transaction on one of the items. Nothing was written: try again.
+        const conflict = reasons.some((reason) => reason.Code === 'TransactionConflict');
+        if (!conflict || attempt >= TRANSACT_ATTEMPTS) throw error;
+        await new Promise((resolve) => setTimeout(resolve, 20 * attempt));
+      }
+    }
   }
 
   async list(prefix: string): Promise<string[]> {

@@ -289,6 +289,217 @@ export function kvContract(
       ).rejects.toThrow();
     });
 
+    it('transact: applies every op together', async () => {
+      const { kv, clock } = await setup();
+      await kv.set('users/u1', { n: 1, tags: ['a'] });
+      await kv.set('index/old', { userId: 'u1' });
+      expect(
+        await kv.transact([
+          // Expected values compare as canonical JSON: key order does not matter.
+          { put: 'users/u1', ifValue: { tags: ['a'], n: 1 }, value: { n: 2, tags: ['a'] } },
+          { put: 'handles/new', ifAbsent: true, value: { userId: 'u1' } },
+          { put: 'sessions/s1', value: { userId: 'u1' }, expiresAt: clock.now() + 1000 },
+          { delete: 'index/old', ifValue: { userId: 'u1' } },
+        ]),
+      ).toEqual({ ok: true });
+      expect(await kv.get('users/u1')).toEqual({ n: 2, tags: ['a'] });
+      expect(await kv.get('handles/new')).toEqual({ userId: 'u1' });
+      expect(await kv.get('index/old')).toBeNull();
+      expect(await kv.get('sessions/s1')).toEqual({ userId: 'u1' });
+      clock.advance(1001);
+      expect(await kv.get('sessions/s1')).toBeNull();
+      // A plain put also replaces, and a new version comes with it.
+      const before = await kv.getVersioned('users/u1');
+      expect(await kv.transact([{ put: 'users/u1', value: { n: 3 } }])).toEqual({ ok: true });
+      expect((await kv.getVersioned('users/u1'))?.version).not.toBe(before?.version);
+    });
+
+    it('transact: writes nothing when any op or condition fails, and says which', async () => {
+      const { kv, clock } = await setup();
+      await kv.set('users/u1', { n: 1 });
+      await kv.set('handles/taken', { userId: 'other' });
+      await kv.set('locks/run', { token: 't1' });
+      await kv.set('locks/old', { token: 't0' }, { expiresAt: clock.now() + 10 });
+      clock.advance(11);
+      const snapshot = async () =>
+        Promise.all(
+          ['users/u1', 'handles/taken', 'handles/free', 'locks/run', 'data/x'].map((key) =>
+            kv.get(key),
+          ),
+        );
+      const before = await snapshot();
+      const fails: Array<[Parameters<KeyValueStore['transact']>, unknown]> = [
+        // A taken key for ifAbsent.
+        [
+          [
+            [
+              { put: 'handles/free', ifAbsent: true, value: { userId: 'u1' } },
+              { put: 'handles/taken', ifAbsent: true, value: { userId: 'u1' } },
+            ],
+          ],
+          { ok: false, reason: 'op', index: 1 },
+        ],
+        // A value that is not the expected one.
+        [
+          [[{ put: 'users/u1', ifValue: { n: 2 }, value: { n: 3 } }]],
+          { ok: false, reason: 'op', index: 0 },
+        ],
+        // A delete of a missing key.
+        [
+          [
+            [
+              { put: 'data/x', value: { a: 1 } },
+              { delete: 'handles/free', ifValue: { userId: 'u1' } },
+            ],
+          ],
+          { ok: false, reason: 'op', index: 1 },
+        ],
+        // A condition on another token, on a missing key, on an expired key.
+        [
+          [[{ put: 'data/x', value: { a: 1 } }], [{ key: 'locks/run', equals: { token: 't2' } }]],
+          { ok: false, reason: 'condition', index: 0 },
+        ],
+        [
+          [
+            [{ put: 'data/x', value: { a: 1 } }],
+            [
+              { key: 'locks/run', equals: { token: 't1' } },
+              { key: 'locks/none', equals: { token: 't1' } },
+            ],
+          ],
+          { ok: false, reason: 'condition', index: 1 },
+        ],
+        [
+          [[{ put: 'data/x', value: { a: 1 } }], [{ key: 'locks/old', equals: { token: 't0' } }]],
+          { ok: false, reason: 'condition', index: 0 },
+        ],
+        // Several failing: ops are reported before conditions, the first one first.
+        [
+          [
+            [
+              { put: 'data/x', value: { a: 1 } },
+              { put: 'handles/taken', ifAbsent: true, value: {} },
+              { put: 'users/u1', ifValue: { n: 9 }, value: {} },
+            ],
+            [{ key: 'locks/run', equals: { token: 'nope' } }],
+          ],
+          { ok: false, reason: 'op', index: 1 },
+        ],
+      ];
+      for (const [args, expected] of fails) {
+        expect(await kv.transact(...args), JSON.stringify(args)).toEqual(expected);
+        expect(await snapshot()).toEqual(before);
+      }
+      // The same op with a holding condition goes through.
+      expect(
+        await kv.transact(
+          [{ put: 'data/x', value: { a: 1 } }],
+          [{ key: 'locks/run', equals: { token: 't1' } }],
+        ),
+      ).toEqual({ ok: true });
+      expect(await kv.get('data/x')).toEqual({ a: 1 });
+      // An expired key counts as absent for ifAbsent.
+      expect(
+        await kv.transact([{ put: 'locks/old', ifAbsent: true, value: { token: 't3' } }]),
+      ).toEqual({ ok: true });
+    });
+
+    it('transact: rejects malformed transactions', async () => {
+      const { kv } = await setup();
+      const many = Array.from({ length: 26 }, (_, i) => ({ put: `bulk/k${i}`, value: i }));
+      await expect(kv.transact(many)).rejects.toThrow(/at most 25/);
+      await expect(kv.transact(many.slice(0, 24), [{ key: 'a/b', equals: 1 }])).resolves.toEqual({
+        ok: false,
+        reason: 'condition',
+        index: 0,
+      });
+      await expect(kv.transact(many.slice(0, 25), [{ key: 'a/b', equals: 1 }])).rejects.toThrow(
+        /at most 25/,
+      );
+      await expect(kv.transact([])).rejects.toThrow();
+      await expect(
+        kv.transact([
+          { put: 'a/b', value: 1 },
+          { delete: 'a/b', ifValue: 1 },
+        ]),
+      ).rejects.toThrow(/only once/);
+      await expect(
+        kv.transact([{ put: 'a/b', value: 1 }], [{ key: 'a/b', equals: 1 }]),
+      ).rejects.toThrow(/only once/);
+      await expect(
+        kv.transact([{ put: 'a/b', value: 1, ifAbsent: true, ifValue: 2 }]),
+      ).rejects.toThrow();
+      await expect(kv.transact([{ put: '../x', value: 1 }])).rejects.toThrow();
+      expect(await kv.list('bulk/')).toEqual([]);
+    });
+
+    it('transact: a fenced write never lands after its fence moved on', async () => {
+      const { kv } = await setup();
+      for (let round = 0; round < 15; round++) {
+        const fence = `locks/r${round}`;
+        const data = `data/r${round}`;
+        await kv.set(fence, { token: 'A' });
+        // Writer A writes under its fence while B takes the fence over and
+        // then writes. Whatever the order, B's write is the last one.
+        const [fenced] = await Promise.all([
+          kv.transact([{ put: data, value: 'A' }], [{ key: fence, equals: { token: 'A' } }]),
+          (async () => {
+            expect(await kv.setIfValue(fence, { token: 'A' }, { token: 'B' })).toBe(true);
+            await kv.set(data, 'B');
+          })(),
+        ]);
+        expect(await kv.get(data), `round ${round}, A ${JSON.stringify(fenced)}`).toBe('B');
+        expect(await kv.get(fence)).toEqual({ token: 'B' });
+      }
+    });
+
+    it('transact: of racing transactions on overlapping keys, exactly one wins each round', async () => {
+      const { kv } = await setup();
+      for (let round = 0; round < 10; round++) {
+        const lock = `locks/x${round}`;
+        // In opposite key orders, so a careless lock order would deadlock.
+        const results = await Promise.all(
+          Array.from({ length: 4 }, (_, i) =>
+            kv.transact(
+              i % 2 === 0
+                ? [
+                    { put: lock, ifAbsent: true, value: { by: i } },
+                    { put: `claims/r${round}w${i}`, value: i },
+                  ]
+                : [
+                    { put: `claims/r${round}w${i}`, value: i },
+                    { put: lock, ifAbsent: true, value: { by: i } },
+                  ],
+            ),
+          ),
+        );
+        const winners = results.flatMap((result, i) => (result.ok ? [i] : []));
+        expect(winners).toHaveLength(1);
+        expect(await kv.get(lock)).toEqual({ by: winners[0] });
+        const claims = await kv.list('claims/');
+        expect(claims.filter((key) => key.startsWith(`claims/r${round}w`))).toEqual([
+          `claims/r${round}w${winners[0] ?? ''}`,
+        ]);
+      }
+    });
+
+    it('transact: a racing take or delete cannot be undone by a transaction', async () => {
+      const { kv } = await setup();
+      for (let round = 0; round < 15; round++) {
+        const key = `users/r${round}`;
+        await kv.set(key, { n: 0 });
+        const [written, taken] = await Promise.all([
+          kv.transact([{ put: key, ifValue: { n: 0 }, value: { n: 1 } }]),
+          kv.take(key),
+        ]);
+        // Either the take came last (it got n: 1 or n: 0 and the key is gone)
+        // or the transaction came last and failed: the key is never back.
+        expect(taken, `round ${round}`).not.toBeNull();
+        expect(await kv.get(key)).toBeNull();
+        if (written.ok) expect(taken).toEqual({ n: 1 });
+      }
+    });
+
     it('keeps keys that differ only in case apart', async () => {
       const { kv } = await setup();
       await kv.set('posts/AbCdEfGhI', { v: 'upper' });

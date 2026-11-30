@@ -7,6 +7,7 @@ import {
   GetItemCommand,
   PutItemCommand,
   QueryCommand,
+  TransactWriteItemsCommand,
   UpdateItemCommand,
   type AttributeValue,
 } from '@aws-sdk/client-dynamodb';
@@ -57,25 +58,30 @@ export function fakeDynamo(options: { pageSize?: number } = {}): FakeDynamo {
       $metadata: {},
     });
 
-  mock.on(PutItemCommand).callsFake((input: PutItemCommand['input']) => {
-    const item = input.Item ?? {};
-    const key = itemKey(item.pk?.S ?? '', item.sk?.S ?? '');
-    const existing = items.get(key);
-    const values = input.ExpressionAttributeValues ?? {};
+  /** The condition expressions our adapter uses, evaluated against an item (or none). */
+  const conditionHolds = (
+    expression: string | undefined,
+    values: Record<string, AttributeValue>,
+    existing: Item | undefined,
+  ): boolean => {
+    if (!expression) return true;
     const now = Number(values[':now']?.N);
     const expiredAt = existing?.e?.N === undefined ? undefined : Number(existing.e.N);
     const live = existing !== undefined && !(expiredAt !== undefined && expiredAt <= now);
-    // Only the two conditions our adapter uses.
-    if (input.ConditionExpression === 'attribute_not_exists(pk) OR #e <= :now') {
-      if (live) throw conditionFailed();
-    } else if (
-      input.ConditionExpression === '#ver = :ver AND (attribute_not_exists(#e) OR #e > :now)'
-    ) {
-      if (!existing || existing.ver?.S !== values[':ver']?.S || !live) throw conditionFailed();
-    } else if (input.ConditionExpression === VALUE_CONDITION) {
-      if (!existing || existing.v?.S !== values[':expected']?.S || !live) throw conditionFailed();
-    } else if (input.ConditionExpression) {
-      throw new Error(`Unsupported condition: ${input.ConditionExpression}`);
+    if (expression === 'attribute_not_exists(pk) OR #e <= :now') return !live;
+    if (expression === '#ver = :ver AND (attribute_not_exists(#e) OR #e > :now)') {
+      return live && existing.ver?.S === values[':ver']?.S;
+    }
+    if (expression === VALUE_CONDITION) return live && existing.v?.S === values[':expected']?.S;
+    throw new Error(`Unsupported condition: ${expression}`);
+  };
+
+  mock.on(PutItemCommand).callsFake((input: PutItemCommand['input']) => {
+    const item = input.Item ?? {};
+    const key = itemKey(item.pk?.S ?? '', item.sk?.S ?? '');
+    const values = input.ExpressionAttributeValues ?? {};
+    if (!conditionHolds(input.ConditionExpression, values, items.get(key))) {
+      throw conditionFailed();
     }
     items.set(key, structuredClone(item));
     return {};
@@ -85,17 +91,57 @@ export function fakeDynamo(options: { pageSize?: number } = {}): FakeDynamo {
     const key = input.Key ?? {};
     const id = itemKey(key.pk?.S ?? '', key.sk?.S ?? '');
     const old = items.get(id);
-    if (input.ConditionExpression === VALUE_CONDITION) {
-      const values = input.ExpressionAttributeValues ?? {};
-      const expiredAt = old?.e?.N === undefined ? undefined : Number(old.e.N);
-      const live =
-        old !== undefined && !(expiredAt !== undefined && expiredAt <= Number(values[':now']?.N));
-      if (!old || old.v?.S !== values[':expected']?.S || !live) throw conditionFailed();
-    } else if (input.ConditionExpression) {
+    if (input.ConditionExpression && input.ConditionExpression !== VALUE_CONDITION) {
       throw new Error(`Unsupported condition: ${input.ConditionExpression}`);
+    }
+    if (!conditionHolds(input.ConditionExpression, input.ExpressionAttributeValues ?? {}, old)) {
+      throw conditionFailed();
     }
     items.delete(id);
     return input.ReturnValues === 'ALL_OLD' && old ? { Attributes: structuredClone(old) } : {};
+  });
+
+  mock.on(TransactWriteItemsCommand).callsFake((input: TransactWriteItemsCommand['input']) => {
+    const entries = input.TransactItems ?? [];
+    const invalid = (message: string) =>
+      Object.assign(new Error(message), { name: 'ValidationException', $metadata: {} });
+    if (entries.length === 0 || entries.length > 100) {
+      throw invalid('Member must have length between 1 and 100');
+    }
+    const targets = entries.map((entry) => {
+      const key = entry.Put?.Item ?? entry.Delete?.Key ?? entry.ConditionCheck?.Key ?? {};
+      return itemKey(key.pk?.S ?? '', key.sk?.S ?? '');
+    });
+    if (new Set(targets).size !== targets.length) {
+      throw invalid('Transaction request cannot include multiple operations on one item');
+    }
+    // Every condition is checked against the table as it is now, then every
+    // write is applied: one step, like DynamoDB.
+    const reasons = entries.map((entry, index) => {
+      const part = entry.Put ?? entry.Delete ?? entry.ConditionCheck;
+      if (!part) throw invalid('Unsupported transaction item');
+      if (entry.ConditionCheck && !part.ConditionExpression) {
+        throw invalid('A ConditionCheck needs a ConditionExpression');
+      }
+      const held = conditionHolds(
+        part.ConditionExpression,
+        part.ExpressionAttributeValues ?? {},
+        items.get(targets[index] ?? ''),
+      );
+      return { Code: held ? 'None' : 'ConditionalCheckFailed' };
+    });
+    if (reasons.some((reason) => reason.Code !== 'None')) {
+      throw Object.assign(
+        new Error('Transaction cancelled, please refer cancellation reasons for specific reasons'),
+        { name: 'TransactionCanceledException', CancellationReasons: reasons, $metadata: {} },
+      );
+    }
+    entries.forEach((entry, index) => {
+      const target = targets[index] ?? '';
+      if (entry.Put) items.set(target, structuredClone(entry.Put.Item ?? {}));
+      else if (entry.Delete) items.delete(target);
+    });
+    return {};
   });
 
   mock.on(QueryCommand).callsFake((input: QueryCommand['input']) => {
