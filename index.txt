@@ -1,0 +1,78 @@
+Long Tweet: three design directions (exploration only, no app changes)
+
+Every direction renders the same post: Rico's 2020 post (legacy/blog.md, his text as written)
+plus a short "Addendum: what a post is made of" section inserted before his closing section
+break, so every element shows up: h3, ordered and unordered lists, inline code, a fenced code
+block, a long two-paragraph blockquote, a table, a link and an image with a caption.
+
+A. SIGNAL (a-signal.*): modern editorial grotesk
+One system sans for everything, set big: a 36 to 64px title with tight tracking, 17 to 19px
+body at line height 1.65, white paper, near-black ink and a single cobalt accent that does all
+the signaling (links, list markers, the bar over the title, the quote rule, the section break).
+No ornament. It reads like a current feature page and is the most comfortable on a cheap phone,
+because a sans at this size stays crisp at low resolution. Risk: it looks like many modern blogs.
+
+B. NOTEBOOK (b-notebook.*): a writer's notebook that keeps Markdown visible
+The page is set in the system monospace on faint graph paper, and Markdown's own marks stay on
+the page in green: # before the title, ## and ### before headings (hung in the margin on wide
+screens), > before each quoted paragraph, - for bullets, backticks around inline code, --- for a
+section break. Code blocks are inverted panels, tables have dashed rules, and captions get a
+numbered reference like [1]. It says "written in Markdown" and suits technical posts. Cost:
+monospace is slower to read in long prose.
+
+C. BROADSIDE (c-broadside.*): bold, high-contrast magazine
+A black masthead band with a yellow LT block as the mark, a huge black-weight serif title (40 to
+96px) and, on desktop, a two-column layout with the byline in a left rail under a heavy rule.
+Drop cap on the first paragraph, section heads numbered in yellow tags (01, 02), quotes as pull
+quotes between heavy rules with a yellow quote block, code in a dark panel with a yellow edge,
+reversed table heads. Yellow is only ever a fill behind black text, so contrast stays extreme in
+both modes. The most distinctive in a timeline, the loudest for a quiet post, and the closest to
+the byte limit.
+
+FILES (same set for each prefix a-signal, b-notebook, c-broadside)
+<prefix>.post.phone.light.png      post page, first screen, 390x844 at 2x (780x1688)
+<prefix>.post.phone.dark.png       same, dark mode
+<prefix>.post.desktop.light.png    post page, first screen, 1440x900
+<prefix>.post.desktop.dark.png     same, dark mode
+<prefix>.elements.phone.light.png  the added section to the end of the page at 390 wide, 2x:
+                                   h2, h3, lists, inline code, image with caption, blockquote,
+                                   code block, table, link, section break, footer
+<prefix>.elements.phone.dark.png   same, dark mode
+<prefix>.elements.desktop.light.png  same section at 1440 wide
+<prefix>.elements.desktop.dark.png   same, dark mode
+<prefix>.card.png                  the 1200x630 share image (og:image, summary_large_image)
+<prefix>.x-preview.light.png       mock of the post in an X timeline with that card, 598 wide at 2x
+<prefix>.x-preview.dark.png        same, X in dark mode
+
+HARD RULES, MEASURED
+Fixed overhead (page bytes minus the article and the title twice; includes og:image and the
+summary_large_image tag, about 75 bytes the current page doesn't carry):
+  Signal     plain post 3,590 B   every conditional style 4,802 B   (limits 4,096 / 5,120)
+  Notebook   plain post 3,608 B   every conditional style 5,071 B
+  Broadside  plain post 3,760 B   every conditional style 5,109 B   (no headroom left)
+Stylesheets are split into base rules and conditional rules (headings, lists, quotes, code,
+images, tables, breaks), as the current page does.
+Contrast (WCAG, light and dark): every text pair is at least 4.5:1. Lowest text pairs:
+Signal 7.0, Notebook 5.3 (green on the code tint), Broadside 6.3 (text on the dark link
+highlight). Control borders are at least 3.3:1.
+320px: no direction scrolls sideways (page scrollWidth is 320). Wide code and tables scroll
+inside the column.
+System fonts only. No em dashes in any copy written for this (the ones on screen are in
+Rico's 2020 title and text). X is X everywhere.
+
+NOTES
+- Fonts: this box only has DejaVu, so shots use Android's fonts (Roboto for system-ui, Noto Serif)
+  injected by the screenshot script. Mono is DejaVu Sans Mono, which Menlo is built from.
+  Apple shows SF and Georgia, Windows Segoe UI and Georgia.
+- X shows a large card as the image with the domain in a dark chip over its bottom-left corner,
+  then "From longtweet.io" under it. It doesn't print the title, so the title has to be in the
+  image, and the bottom-left corner of every card is kept empty for the chip.
+- Adopting any of these cards means rendering one share image per post at publish time. Today
+  the post page sends a "summary" card with no image.
+- Captions assume the renderer turns a Markdown image title, ![alt](src "caption"), into
+  <figure> and <figcaption>. markdown-it doesn't do that today.
+
+RECOMMENDATION
+Signal. It is the easiest to read for a long post on a phone, has the most byte headroom
+(about 300 B under both limits), and the cobalt dot and bar are enough to be recognizable.
+If standing out in the timeline matters more, use Broadside's share card with Signal's page.
