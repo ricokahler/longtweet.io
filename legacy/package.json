@@ -51,7 +51,7 @@
     "babel-loader": "^8.1.0",
     "babel-plugin-module-resolver": "^4.0.0",
     "builtin-modules": "^3.1.0",
-    "copy-webpack-plugin": "^6.0.3",
+    "copy-webpack-plugin": "^14.0.0",
     "css-loader": "^3.6.0",
     "cssnano": "^4.1.10",
     "dotenv": "^8.2.0",
