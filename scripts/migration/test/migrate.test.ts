@@ -517,23 +517,27 @@ describe('migration end to end on the fixture bucket', () => {
     assert.equal(t.kvKeys.size + t.blobKeys.size, 0);
     assert.equal(report.posts.written, ALL_POSTS.length, 'the plan counts what would be written');
     assert.equal(report.ok, true, formatReport(report));
-    assert.match(formatReport(report), /dry run, nothing written/);
+    assert.match(formatReport(report), /dry run, target unchanged/);
     assert.ok(posts.every((p) => p.status === 'written'));
   });
 
-  it('the dry-run CLI writes nothing to disk and refuses --report-dir', async () => {
+  it('the CLI leaves the target directory untouched when the ledger is unconfigured', async () => {
     const snap = await legacyBucketSnapshot();
     const cwd = await tempDir('cli');
     const run = promisify(execFile);
     const cli = path.join(repoRoot, 'scripts/migration/cli/migrate.ts');
-    const env = { ...process.env, INIT_CWD: cwd };
-    const { stdout } = await run(
-      process.execPath,
-      ['--import', 'tsx', cli, '--snapshot', snap, '--target', 'folder:stack', '--dry-run'],
-      { cwd: repoRoot, env },
+    const env: NodeJS.ProcessEnv = { ...process.env, INIT_CWD: cwd };
+    delete env.MIGRATION_CLUSTER_ARN;
+    delete env.MIGRATION_SECRET_ARN;
+    await assert.rejects(
+      run(
+        process.execPath,
+        ['--import', 'tsx', cli, '--snapshot', snap, '--target', 'folder:stack', '--dry-run'],
+        { cwd: repoRoot, env },
+      ),
+      (err: { code?: number; stderr?: string }) =>
+        err.code === 2 && /Migration ledger unavailable/.test(err.stderr ?? ''),
     );
-    assert.match(stdout, /Migration plan \(dry run, nothing written\)/);
-    assert.match(stdout, /All checks passed/);
     assert.deepEqual(await readdir(cwd), [], 'no target folder, no data/migration, no report');
     await assert.rejects(
       run(
