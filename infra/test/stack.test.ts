@@ -986,6 +986,16 @@ describe('owner database isolation', () => {
       VisibilityTimeout: 180,
       RedrivePolicy: { deadLetterTargetArn: Match.anyValue(), maxReceiveCount: 1000 },
     });
+    template.hasResourceProperties('AWS::DynamoDB::Table', {
+      TableName: 'LongTweet-staging-owner-relay-fallback',
+      BillingMode: 'PAY_PER_REQUEST',
+      TimeToLiveSpecification: Match.absent(),
+    });
+    template.hasResourceProperties('AWS::Events::Rule', {
+      Name: 'LongTweet-staging-owner-relay-replay',
+      ScheduleExpression: 'rate(5 minutes)',
+      Targets: Match.arrayWith([Match.objectLike({ Input: '{"replay":true}' })]),
+    });
     template.hasResourceProperties('AWS::Lambda::EventSourceMapping', {
       StartingPosition: 'TRIM_HORIZON',
       BisectBatchOnFunctionError: true,
@@ -1055,6 +1065,12 @@ describe('owner database isolation', () => {
       )
       .map(([id]) => id);
     expect(secretIds).toHaveLength(3);
+    const fallbackId = Object.entries(resources).find(
+      ([, item]) =>
+        item.Type === 'AWS::DynamoDB::Table' &&
+        item.Properties.TableName === 'LongTweet-staging-owner-relay-fallback',
+    )?.[0];
+    if (!fallbackId) throw new Error('Missing relay fallback table');
     const routes = Object.entries(resources).filter(
       ([, item]) => item.Type === 'AWS::ApiGatewayV2::Route',
     );
@@ -1083,7 +1099,8 @@ describe('owner database isolation', () => {
       }
     }
     for (const id of [cdnId, publicId, defaultRoute]) visit(id);
-    for (const id of [clusterId, queueId, ownerId, ...secretIds]) expect(seen).not.toContain(id);
+    for (const id of [clusterId, queueId, ownerId, fallbackId, ...secretIds])
+      expect(seen).not.toContain(id);
     expect(json(resources[publicId]?.Properties)).not.toMatch(/OWNER_(CLUSTER|SECRET)_ARN/);
     expect(routes.map(([, resource]) => resource.Properties.RouteKey)).toEqual(
       expect.arrayContaining(['ANY /api/admin/{proxy+}', 'ANY /api/admin-auth/{proxy+}']),

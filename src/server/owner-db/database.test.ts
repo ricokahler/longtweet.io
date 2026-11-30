@@ -14,6 +14,8 @@ import { getRequestListener } from '@hono/node-server';
 import type { DynamoDBRecord, SQSEvent } from 'aws-lambda';
 import { mockClient } from 'aws-sdk-client-mock';
 import { afterAll, beforeAll, expect, it } from 'vitest';
+import { fakeDynamo } from '../../../tests/aws-fakes';
+import { DynamoKeyValueStore } from '../adapters/dynamodb';
 import { createMemoryStorage } from '../adapters/memory';
 import { backfillContentEvents } from '../admin/backfill';
 import { createAdminApp } from '../admin/routes';
@@ -31,7 +33,7 @@ import { streamEvents } from './events';
 import { ingestHandler } from './ingest';
 import { migrate, readMigrations } from './migrate';
 import { PostgresOwnerStore } from './owner-store';
-import { enqueueContent } from './queue';
+import { enqueueContent, relayHandler } from './queue';
 
 const clock = () => Date.parse('2026-11-30T12:30:00Z');
 const origin = 'https://longtweet.example';
@@ -167,7 +169,7 @@ function streamRecord(
   };
 }
 
-it('keeps public reads and writes independent while queued stream events wait for the Data API', async () => {
+it('serves and deletes public posts during outages and replays a deletion after stream retention', async () => {
   const storage = createMemoryStorage(clock);
   const app = createApp({
     ...storage,
@@ -221,7 +223,9 @@ it('keeps public reads and writes independent while queued stream events wait fo
   const queue: { messageId: string; body: string }[] = [];
   const sqs = new SQSClient({ region: 'us-east-1' });
   const sqsMock = mockClient(sqs);
+  let queueAvailable = true;
   sqsMock.on(SendMessageBatchCommand).callsFake((input: SendMessageBatchCommand['input']) => {
+    if (!queueAvailable) throw new Error('Queue unavailable');
     queue.push(
       ...(input.Entries ?? []).map(({ Id, MessageBody }) => ({
         messageId: Id ?? '',
@@ -231,6 +235,14 @@ it('keeps public reads and writes independent while queued stream events wait fo
     return { Failed: [] };
   });
   const enqueue = enqueueContent(sqs, 'test-queue');
+  const journal = fakeDynamo();
+  let journalTime = clock();
+  const fallback = new DynamoKeyValueStore({
+    client: journal.client,
+    tableName: 'test-relay-fallback',
+    now: () => journalTime,
+  });
+  const relay = relayHandler(enqueue, fallback);
   const call = (method: string, route: string, body?: unknown, token?: string) =>
     fetch(site + route, {
       method,
@@ -273,22 +285,43 @@ it('keeps public reads and writes independent while queued stream events wait fo
     expect(await publicPost.text()).toContain('Fixture post text');
     expect(publicPost.headers.get('content-type')).toContain('text/html');
     expect((await call('DELETE', `/api/posts/${id}`, undefined, session.token)).status).toBe(204);
-    const deleted = streamEvents(
-      streamRecord('posts', id, postRecords[0], await storage.kv.get(`posts/${id}`), '101'),
+    const deleted = streamRecord(
+      'posts',
+      id,
+      postRecords[0],
+      await storage.kv.get(`posts/${id}`),
+      '101',
     );
     expect((await fetch(site + '/' + id)).status).toBe(404);
     const remaining = ids[1];
     if (!remaining) throw new Error('Missing a remaining post');
     expect((await fetch(site + '/' + remaining)).status).toBe(200);
-    const published = ids.flatMap((post, index) =>
-      streamEvents(streamRecord('posts', post, null, postRecords[index], '100')),
+    const publications = ids.map((post, index) =>
+      streamRecord('posts', post, null, postRecords[index], '100'),
     );
-    await enqueue([
-      ...deleted,
-      ...published,
-      ...published,
-      ...streamEvents(streamRecord('users', session.user.id, null, account, '100')),
-    ]);
+    const published = publications.flatMap(streamEvents);
+    queueAvailable = false;
+    await relay({ Records: [deleted] });
+    expect(queue).toEqual([]);
+    expect((await fallback.listPage('owner-relay/', { limit: 5 })).keys).toHaveLength(1);
+    await expect(relay({ replay: true })).rejects.toThrow('Queue unavailable');
+
+    // A fresh invocation can replay the metadata without the source shard.
+    journalTime += 25 * 60 * 60_000;
+    queueAvailable = true;
+    await relayHandler(enqueue, fallback)({ replay: true });
+    const deletion = streamEvents(deleted).find(({ kind }) => kind === 'post_deleted');
+    expect(deletion).toBeDefined();
+    expect(queue.map(({ body }) => JSON.parse(body) as unknown)).toContainEqual(deletion);
+    expect((await fallback.listPage('owner-relay/', { limit: 5 })).keys).toEqual([]);
+    await relay({
+      Records: [
+        ...publications,
+        ...publications,
+        streamRecord('users', session.user.id, null, account, '100'),
+      ],
+    });
+    expect((await fallback.listPage('owner-relay/', { limit: 5 })).keys).toEqual([]);
     expect(
       queue.every((message) => !/title|excerpt|markdown|password|handle/i.test(message.body)),
     ).toBe(true);
@@ -357,18 +390,37 @@ it('acknowledges healthy queue messages when validation and SQL reject individua
     created_at: '2026-11-30T12:00:00Z',
     occurred_at: '2026-11-30T12:00:00Z',
   };
+  const badSource = streamRecord('users', 'fixture-invalid-source', null, {}, '32');
+  badSource.eventSourceARN = 'bad\0source';
+  expect(() => streamEvents(badSource)).toThrow('Incomplete content stream record');
   const messages = ['fixture-good-account', 'fixture-row-error', 'fixture\0invalid'].map(
     (entity_id, index) => ({
       messageId: String(index),
       body: JSON.stringify({ ...row, entity_id }),
     }),
   );
+  const badStreamKeys = ['bad\0key', 'bad\nkey', 'bad\uD800key', 'a'.repeat(513)];
+  for (const [index, stream_key] of badStreamKeys.entries()) {
+    messages.push({
+      messageId: `bad-key-${index}`,
+      body: JSON.stringify({
+        ...row,
+        entity_id: `fixture-invalid-key-${index}`,
+        stream_key,
+        stream_sequence: '32',
+      }),
+    });
+  }
   try {
     await pg.exec('SET ROLE longtweet_ingest');
     const result = await ingestHandler(db)({ Records: messages } as SQSEvent);
     expect(result?.batchItemFailures.map(({ itemIdentifier }) => itemIdentifier).sort()).toEqual([
       '1',
       '2',
+      'bad-key-0',
+      'bad-key-1',
+      'bad-key-2',
+      'bad-key-3',
     ]);
   } finally {
     await pg.exec('RESET ROLE');

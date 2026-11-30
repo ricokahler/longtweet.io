@@ -487,17 +487,34 @@ describe('GitHubOidcStack', () => {
     ]);
   });
 
-  it('cannot stage-tag an unrelated event source mapping', () => {
-    const part = managedPolicy(synthStage('staging'), cfnExecutionPolicyName('staging', 3));
+  it('manages only the stage relay and ingest mappings without tag privileges', () => {
+    const template = synthStage('staging');
+    const owner = managedPolicy(template, cfnExecutionPolicyName('staging', 3));
+    const policy = [...execution(template, 'staging'), ...owner];
     const mapping = `arn:aws:lambda:us-east-1:${ACCOUNT}:event-source-mapping:aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee`;
-    const matches = part.filter(
-      (entry) =>
-        actions(entry).includes('lambda:TagResource') &&
-        resources(entry).some((resource) => arnMatches(resource, mapping)),
+    const tagActions = [
+      '*',
+      'lambda:*',
+      'lambda:TagResource',
+      'lambda:UntagResource',
+      'lambda:ListTags',
+    ];
+    expect(
+      policy.some(
+        (entry) =>
+          actions(entry).some((action) => tagActions.includes(action)) &&
+          resources(entry).some((resource) => arnMatches(resource, mapping)),
+      ),
+    ).toBe(false);
+    const manage = owner.find((entry) =>
+      actions(entry).includes('lambda:CreateEventSourceMapping'),
     );
-    expect(matches).toHaveLength(1);
-    expect(matches[0]?.Condition).toEqual({
-      StringEquals: { [`aws:ResourceTag/${STAGE_TAG_KEY}`]: 'staging' },
+    expect(manage?.Condition).toEqual({
+      ArnEquals: {
+        'lambda:FunctionArn': ['OwnerStream', 'OwnerIngest'].map(
+          (name) => `arn:aws:lambda:us-east-1:${ACCOUNT}:function:LongTweet-staging-${name}`,
+        ),
+      },
     });
   });
 

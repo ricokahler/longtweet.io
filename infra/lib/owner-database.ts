@@ -295,13 +295,35 @@ export class OwnerDatabase extends Construct {
       );
     }
 
+    const relayFallback = new dynamodb.CfnTable(this, 'RelayFallback', {
+      tableName: `${prefix}-owner-relay-fallback`,
+      attributeDefinitions: [
+        { attributeName: 'pk', attributeType: 'S' },
+        { attributeName: 'sk', attributeType: 'S' },
+      ],
+      keySchema: [
+        { attributeName: 'pk', keyType: 'HASH' },
+        { attributeName: 'sk', keyType: 'RANGE' },
+      ],
+      billingMode: 'PAY_PER_REQUEST',
+    });
+    relayFallback.applyRemovalPolicy(removal);
     const relay = ownerFunction(this, 'OwnerStream', stage, `${SOURCE}/queue.ts`, {
-      environment: { OWNER_INGEST_QUEUE_URL: this.queue.queueUrl },
+      environment: {
+        OWNER_INGEST_QUEUE_URL: this.queue.queueUrl,
+        OWNER_RELAY_TABLE_NAME: relayFallback.ref,
+      },
     });
     relay.addToRolePolicy(
       new iam.PolicyStatement({
         actions: ['sqs:SendMessage'],
         resources: [this.queue.queueArn],
+      }),
+    );
+    relay.addToRolePolicy(
+      new iam.PolicyStatement({
+        actions: ['dynamodb:PutItem', 'dynamodb:GetItem', 'dynamodb:Query', 'dynamodb:DeleteItem'],
+        resources: [relayFallback.attrArn],
       }),
     );
     relay.addEventSource(
@@ -317,6 +339,16 @@ export class OwnerDatabase extends Construct {
         ],
       }),
     );
+    new events.Rule(this, 'ReplayRelayFallback', {
+      ruleName: `${prefix}-owner-relay-replay`,
+      schedule: events.Schedule.rate(Duration.minutes(5)),
+      targets: [
+        new targets.LambdaFunction(relay, {
+          event: events.RuleTargetInput.fromObject({ replay: true }),
+          retryAttempts: 2,
+        }),
+      ],
+    });
     const ingest = ownerFunction(this, 'OwnerIngest', stage, `${SOURCE}/ingest.ts`, {
       environment: ingestConnection,
     });

@@ -33,9 +33,17 @@ function identifier(value: unknown, max = 200): value is string {
     typeof value === 'string' &&
     value.length > 0 &&
     value.length <= max &&
-    !value.includes('\0') &&
+    value.trim() === value &&
+    !Array.from(value).some((character) => {
+      const code = character.charCodeAt(0);
+      return code < 32 || code === 127 || code === 0xfffe || code === 0xffff;
+    }) &&
     Buffer.from(value, 'utf8').toString('utf8') === value
   );
+}
+
+function streamSequence(value: unknown): value is string {
+  return typeof value === 'string' && /^\d{1,40}$/.test(value);
 }
 
 function projectEvent(
@@ -87,11 +95,18 @@ export function streamEvents(record: DynamoDBRecord): ContentEvent[] {
   const stream = record.dynamodb;
   const pk = stream?.Keys?.pk?.S;
   const id = stream?.Keys?.sk?.S;
-  if ((pk !== 'posts' && pk !== 'users') || !id) return [];
+  if (pk !== 'posts' && pk !== 'users') return [];
   const seconds = stream?.ApproximateCreationDateTime;
   const sequence = stream?.SequenceNumber;
-  if (seconds === undefined || !record.eventSourceARN || !sequence || !/^\d{1,40}$/.test(sequence))
+  if (
+    seconds === undefined ||
+    !identifier(id) ||
+    !identifier(record.eventSourceARN, 512) ||
+    !streamSequence(sequence)
+  )
     throw new Error('Incomplete content stream record');
+  const streamKey = `${record.eventSourceARN}/${pk}/${id}`;
+  if (!identifier(streamKey, 512)) throw new Error('Invalid content stream key');
   const occurred = new Date(seconds * 1000).toISOString();
   const before = image(stream?.OldImage?.v?.S);
   const after = image(stream?.NewImage?.v?.S);
@@ -100,7 +115,7 @@ export function streamEvents(record: DynamoDBRecord): ContentEvent[] {
       ? [
           {
             ...event,
-            stream_key: `${record.eventSourceARN}/${pk}/${id}`,
+            stream_key: streamKey,
             stream_sequence: sequence,
           },
         ]
@@ -176,11 +191,6 @@ export function parseEvent(body: string): ContentEvent | null {
     kind === 'post_deleted' || kind === 'account_deleted',
   );
   if (!event || (row.stream_key === undefined && row.stream_sequence === undefined)) return event;
-  if (
-    !identifier(row.stream_key, 512) ||
-    typeof row.stream_sequence !== 'string' ||
-    !/^\d{1,40}$/.test(row.stream_sequence)
-  )
-    return null;
+  if (!identifier(row.stream_key, 512) || !streamSequence(row.stream_sequence)) return null;
   return { ...event, stream_key: row.stream_key, stream_sequence: row.stream_sequence };
 }

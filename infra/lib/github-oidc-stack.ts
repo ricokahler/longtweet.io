@@ -460,7 +460,7 @@ export interface StageScope {
   readonly dynamicSecrets: readonly string[];
   readonly ownerResources: readonly [cluster: string, queues: string];
   readonly ownerFinalSnapshot?: string;
-  readonly ownerFunctions: string;
+  readonly ownerMappingFunctions: readonly string[];
   /** Exact ARN when pinned, otherwise every distribution (tag-conditioned). */
   readonly distribution: string;
   readonly apiCollection: string;
@@ -542,7 +542,9 @@ export function stageScope(options: {
         ? // CloudFormation adds "snapshot-" before the cluster's logical ID.
           `arn:${P}:rds:${region}:${A}:cluster-snapshot:${lower}-snapshot-ownerdatabase*`
         : undefined,
-    ownerFunctions: `arn:${P}:lambda:${region}:${A}:function:${stack}-Owner*`,
+    ownerMappingFunctions: ['OwnerStream', 'OwnerIngest'].map(
+      (name) => `arn:${P}:lambda:${region}:${A}:function:${stack}-${name}`,
+    ),
     distribution: `${cf}distribution/${pins ? pins.distributionId : '*'}`,
     apiCollection,
     apis: pins
@@ -942,14 +944,7 @@ function ownerExecution(scope: StageScope): iam.PolicyStatement[] {
         'lambda:GetEventSourceMapping',
       ],
       resources: ['*'],
-      conditions: { ArnLike: { 'lambda:FunctionArn': scope.ownerFunctions } },
-    }),
-    statement({
-      actions: ['lambda:TagResource', 'lambda:UntagResource', 'lambda:ListTags'],
-      resources: [
-        `arn:${Aws.PARTITION}:lambda:${scope.region}:${Aws.ACCOUNT_ID}:event-source-mapping:*`,
-      ],
-      conditions: { StringEquals: scope.tagged.StringEquals },
+      conditions: { ArnEquals: { 'lambda:FunctionArn': [...scope.ownerMappingFunctions] } },
     }),
     statement({
       actions: ['iam:CreateServiceLinkedRole'],

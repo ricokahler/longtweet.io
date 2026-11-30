@@ -1,30 +1,78 @@
+import { DynamoDBClient } from '@aws-sdk/client-dynamodb';
 import { SendMessageBatchCommand, SQSClient } from '@aws-sdk/client-sqs';
 import type { DynamoDBStreamEvent } from 'aws-lambda';
+import { DynamoKeyValueStore } from '../adapters/dynamodb';
+import type { KeyValueStore } from '../adapters/types';
+import { sha256Hex } from '../ids';
 import { streamEvents, type ContentEvent } from './events';
 
+const BATCH_SIZE = 10;
+const FALLBACK_PREFIX = 'owner-relay/';
+
 export function enqueueContent(client: SQSClient, queueUrl: string) {
-  return async (events: ContentEvent[]) => {
-    // The SQS batch API accepts at most ten messages in each request.
-    for (let offset = 0; offset < events.length; offset += 10) {
+  return async (events: ContentEvent[], abortSignal?: AbortSignal) => {
+    for (let offset = 0; offset < events.length; offset += BATCH_SIZE) {
+      abortSignal?.throwIfAborted();
       const result = await client.send(
         new SendMessageBatchCommand({
           QueueUrl: queueUrl,
-          Entries: events.slice(offset, offset + 10).map((event, index) => ({
+          Entries: events.slice(offset, offset + BATCH_SIZE).map((event, index) => ({
             Id: String(index),
             MessageBody: JSON.stringify(event),
           })),
         }),
+        { abortSignal },
       );
       if (result.Failed?.length) throw new Error('Some content events could not be queued');
     }
   };
 }
 
-const sqs = new SQSClient({});
+type Fallback = Pick<KeyValueStore, 'set' | 'get' | 'listPage' | 'delete'>;
+type RelayEvent = DynamoDBStreamEvent | { replay: true };
 
-export async function handler(event: DynamoDBStreamEvent) {
-  const queue = process.env.OWNER_INGEST_QUEUE_URL;
-  if (!queue) throw new Error('Missing owner ingest queue URL');
-  // Retry a failed batch. The SQL event key deduplicates successful sends.
-  await enqueueContent(sqs, queue)(event.Records.flatMap(streamEvents));
+export function relayHandler(enqueue: ReturnType<typeof enqueueContent>, fallback: Fallback) {
+  return async (event: RelayEvent) => {
+    if ('replay' in event) {
+      const { keys } = await fallback.listPage(FALLBACK_PREFIX, { limit: 20 });
+      const deadline = AbortSignal.timeout(15_000);
+      for (const key of keys) {
+        const batch = await fallback.get<ContentEvent[]>(key);
+        if (!batch) continue;
+        await enqueue(batch, deadline);
+        await fallback.delete(key);
+      }
+      return;
+    }
+
+    const events = event.Records.flatMap(streamEvents);
+    try {
+      // Leave time to persist events if the queue endpoint hangs.
+      await enqueue(events, AbortSignal.timeout(8_000));
+    } catch {
+      const writes: Promise<void>[] = [];
+      for (let offset = 0; offset < events.length; offset += BATCH_SIZE) {
+        const batch = events.slice(offset, offset + BATCH_SIZE);
+        const key = FALLBACK_PREFIX + sha256Hex(JSON.stringify(batch));
+        writes.push(fallback.set(key, batch));
+      }
+      // Preserve the entire projection after a partial or ambiguous send.
+      // The ingest transaction deduplicates any entries SQS already accepted.
+      await Promise.all(writes);
+      console.warn('Owner relay saved undelivered events for replay');
+    }
+  };
+}
+
+let relay: ReturnType<typeof relayHandler> | undefined;
+
+export function handler(event: RelayEvent) {
+  if (!relay) {
+    const queue = process.env.OWNER_INGEST_QUEUE_URL;
+    const tableName = process.env.OWNER_RELAY_TABLE_NAME;
+    if (!queue || !tableName) throw new Error('Missing owner relay configuration');
+    const fallback = new DynamoKeyValueStore({ client: new DynamoDBClient({}), tableName });
+    relay = relayHandler(enqueueContent(new SQSClient({ maxAttempts: 1 }), queue), fallback);
+  }
+  return relay(event);
 }

@@ -20,6 +20,7 @@ import { SendMessageBatchCommand, SQSClient } from '@aws-sdk/client-sqs';
 import { GetParameterCommand, GetParametersCommand, SSMClient } from '@aws-sdk/client-ssm';
 import { App } from 'aws-cdk-lib';
 import { Template } from 'aws-cdk-lib/assertions';
+import { CfnTable } from 'aws-cdk-lib/aws-dynamodb';
 import { mockClient } from 'aws-sdk-client-mock';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { DynamoKeyValueStore } from '../../src/server/adapters/dynamodb';
@@ -32,7 +33,7 @@ import { readPostgresContent } from '../../src/server/owner-db/content';
 import { DataApi, OWNER_DATABASE } from '../../src/server/owner-db/data';
 import { ingestHandler } from '../../src/server/owner-db/ingest';
 import { migrate, readOwnerPassword } from '../../src/server/owner-db/migrate';
-import { enqueueContent } from '../../src/server/owner-db/queue';
+import { enqueueContent, relayHandler } from '../../src/server/owner-db/queue';
 import { createAdminMetrics } from '../../src/server/admin/metrics';
 import { ADMIN_KEY, createAdminSession } from '../../src/server/admin/sessions';
 import { createApp } from '../../src/server/app';
@@ -74,6 +75,8 @@ let adminDb: DbConnection;
 let ingestDb: DbConnection;
 let schemaDb: DbConnection;
 let queueArn: string;
+let relayEnv: Record<string, string>;
+let fallbackArn: string;
 /** The function's environment variables, as tokens like {OriginSecret1234}. */
 let fnEnv: Record<string, string>;
 
@@ -124,6 +127,10 @@ beforeAll(() => {
     ['ingest', ownerFunction('OwnerIngest')],
     ['schema', ownerFunction('OwnerSchema')],
   ];
+  relayEnv = readEnv(ownerFunction('OwnerStream'));
+  const fallback = stack.ownerDb.node.findChild('RelayFallback');
+  if (!(fallback instanceof CfnTable)) throw new Error('Missing relay fallback table');
+  fallbackArn = resolve(stack.resolve(fallback.attrArn) as unknown);
   const connection = (env: Record<string, string>): DbConnection => ({
     resourceArn: env.OWNER_CLUSTER_ARN ?? '',
     secretArn: env.OWNER_SECRET_ARN ?? '',
@@ -175,13 +182,14 @@ function iamRequests(call: Recorded, secrets: Record<string, string>): Request[]
   const object = (key: unknown) => `${arn.bucket()}/${String(key)}`;
   // The SDK always uses HTTPS.
   const tls = { 'aws:SecureTransport': 'true' };
+  const table = input.TableName === relayEnv?.OWNER_RELAY_TABLE_NAME ? fallbackArn : arn.table();
   switch (call.command) {
     case 'GetItemCommand':
-      return [{ action: 'dynamodb:GetItem', resource: arn.table() }];
+      return [{ action: 'dynamodb:GetItem', resource: table }];
     case 'PutItemCommand':
-      return [{ action: 'dynamodb:PutItem', resource: arn.table() }];
+      return [{ action: 'dynamodb:PutItem', resource: table }];
     case 'DeleteItemCommand':
-      return [{ action: 'dynamodb:DeleteItem', resource: arn.table() }];
+      return [{ action: 'dynamodb:DeleteItem', resource: table }];
     case 'UpdateItemCommand':
       return [
         {
@@ -191,7 +199,7 @@ function iamRequests(call: Recorded, secrets: Record<string, string>): Request[]
         },
       ];
     case 'QueryCommand':
-      return [{ action: 'dynamodb:Query', resource: arn.table() }];
+      return [{ action: 'dynamodb:Query', resource: table }];
     case 'TransactWriteItemsCommand': {
       // Authorized item by item.
       const items = input.TransactItems as Array<Record<string, unknown>>;
@@ -786,6 +794,58 @@ describe('the owner roles grant only the AWS commands their functions use', () =
       expect(isAllowed(grants, request)).toBe(false);
       for (const role of ['admin', 'ingest', 'relay']) {
         expect(isAllowed(roles[role] ?? [], request), role).toBe(role === id);
+      }
+    }
+  });
+
+  it('lets only the relay save and drain its private fallback table', async () => {
+    const tableName = relayEnv.OWNER_RELAY_TABLE_NAME;
+    if (!tableName) throw new Error('Missing relay table in the function environment');
+    const dynamo = fakeDynamo();
+    const fallback = new DynamoKeyValueStore({ client: dynamo.client, tableName });
+    const sqs = new SQSClient({ region: DEPLOY_REGION });
+    const queue = mockClient(sqs);
+    queue.on(SendMessageBatchCommand).resolves({
+      Failed: [{ Id: '0', Code: 'ServiceUnavailable', SenderFault: false }],
+    });
+    const relay = relayHandler(enqueueContent(sqs, 'policy-test-queue'), fallback);
+    await relay({
+      Records: [
+        {
+          eventSourceARN: 'arn:aws:dynamodb:us-east-1:123456789012:table/example/stream/2026-11-30',
+          dynamodb: {
+            ApproximateCreationDateTime: 1_795_998_600,
+            SequenceNumber: '10',
+            Keys: { pk: { S: 'users' }, sk: { S: 'test-writer' } },
+            OldImage: {
+              v: {
+                S: JSON.stringify({
+                  id: 'test-writer',
+                  provider: 'local',
+                  createdAt: '2026-11-30T12:00:00Z',
+                }),
+              },
+            },
+          },
+        },
+      ],
+    });
+    queue.on(SendMessageBatchCommand).resolves({});
+    await relay({ replay: true });
+    const calls = dynamo.calls();
+    expect(calls.map(({ command }) => command)).toEqual([
+      'PutItemCommand',
+      'QueryCommand',
+      'GetItemCommand',
+      'DeleteItemCommand',
+    ]);
+    check('relay', calls);
+    for (const call of calls) {
+      for (const request of iamRequests(call, {})) {
+        expect(isAllowed(grants, request)).toBe(false);
+        expect(isAllowed(roles.admin ?? [], request)).toBe(false);
+        expect(isAllowed(roles.ingest ?? [], request)).toBe(false);
+        expect(isAllowed(roles.relay ?? [], { ...request, resource: arn.table() })).toBe(false);
       }
     }
   });
