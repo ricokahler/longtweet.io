@@ -11,6 +11,7 @@ export interface UnreadableObject {
 
 export interface ScanResult {
   manifest: SnapshotManifest;
+  manifestHash: string;
   /**
    * One per readable manifest entry, in manifest order. With `keepPosts`
    * false the parsed post bodies are dropped (only `onPost` sees them), so a
@@ -53,7 +54,9 @@ export async function scanSnapshot(
   reader: SnapshotReader,
   opts: ScanOptions = {},
 ): Promise<ScanResult> {
-  const manifest = await reader.readManifest();
+  const verified = await reader.readVerifiedManifest?.();
+  const manifest = verified?.manifest ?? await reader.readManifest();
+  const manifestHash = verified?.hash ?? sha256(JSON.stringify(manifest));
   const keepPosts = opts.keepPosts ?? true;
   const results = await mapPool(manifest.keys, opts.concurrency ?? 16, async (entry) => {
     const r = await readEntry(reader, entry);
@@ -74,5 +77,5 @@ export async function scanSnapshot(
     if ('object' in r) objects.push(r.object);
     else unreadable.push(r.unreadable);
   }
-  return { manifest, objects, unreadable };
+  return { manifest, manifestHash, objects, unreadable };
 }

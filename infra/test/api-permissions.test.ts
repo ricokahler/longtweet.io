@@ -74,6 +74,7 @@ type DbConnection = { resourceArn: string; secretArn: string; database: string }
 let adminDb: DbConnection;
 let ingestDb: DbConnection;
 let schemaDb: DbConnection;
+let migrationSecretArn: string;
 let queueArn: string;
 let relayEnv: Record<string, string>;
 let fallbackArn: string;
@@ -138,7 +139,9 @@ beforeAll(() => {
   });
   adminDb = connection(ownerEnv);
   ingestDb = connection(readEnv(ownerFunction('OwnerIngest')));
-  schemaDb = connection(readEnv(ownerFunction('OwnerSchema')));
+  const schemaEnv = readEnv(ownerFunction('OwnerSchema'));
+  schemaDb = connection(schemaEnv);
+  migrationSecretArn = schemaEnv.MIGRATION_DB_SECRET_ARN ?? '';
   roles = Object.fromEntries(
     functions.map(([name, fn]) => [
       name,
@@ -606,7 +609,9 @@ describe('the owner roles grant only the AWS commands their functions use', () =
         if (
           request.action.startsWith('rds-data:') ||
           request.action.startsWith('sqs:') ||
-          [adminDb, ingestDb, schemaDb].some(({ secretArn }) => request.resource === secretArn)
+          [adminDb.secretArn, ingestDb.secretArn, schemaDb.secretArn, migrationSecretArn].includes(
+            request.resource,
+          )
         ) {
           expect(isAllowed(grants, request), request.action).toBe(false);
         }
@@ -728,9 +733,16 @@ describe('the owner roles grant only the AWS commands their functions use', () =
     reads.on(GetSecretValueCommand, { SecretId: ingestDb.secretArn }).resolves({
       SecretString: JSON.stringify({ username: 'longtweet_ingest', password: 'fixture-ingest' }),
     });
+    reads.on(GetSecretValueCommand, { SecretId: migrationSecretArn }).resolves({
+      SecretString: JSON.stringify({
+        username: 'longtweet_migration',
+        password: 'fixture-migration',
+      }),
+    });
     await migrate(db, [{ id: 'policy-example', sql: 'SELECT 1' }], {
       admin: await readOwnerPassword(secrets, adminDb.secretArn, 'longtweet_admin'),
       ingest: await readOwnerPassword(secrets, ingestDb.secretArn, 'longtweet_ingest'),
+      migration: await readOwnerPassword(secrets, migrationSecretArn, 'longtweet_migration'),
     });
     sql.on(ExecuteStatementCommand, { sql: 'SELECT failure' }).rejects(new Error('Fake SQL error'));
     await expect(migrate(db, [{ id: 'policy-invalid', sql: 'SELECT failure' }])).rejects.toThrow(
@@ -750,7 +762,7 @@ describe('the owner roles grant only the AWS commands their functions use', () =
       ]),
     );
     const refs = Object.fromEntries(
-      [adminDb, ingestDb].map(({ secretArn }) => [secretArn, secretArn]),
+      [adminDb.secretArn, ingestDb.secretArn, migrationSecretArn].map((arn) => [arn, arn]),
     );
     check('schema', [...sql.calls(), ...reads.calls()].map(record), refs);
     const statements = sql
@@ -784,11 +796,15 @@ describe('the owner roles grant only the AWS commands their functions use', () =
   });
 
   it('keeps all database credentials from publish and the other runtime roles', () => {
-    expect(new Set([adminDb.secretArn, ingestDb.secretArn, schemaDb.secretArn]).size).toBe(3);
+    expect(migrationSecretArn).not.toBe('');
+    expect(
+      new Set([adminDb.secretArn, ingestDb.secretArn, schemaDb.secretArn, migrationSecretArn]).size,
+    ).toBe(4);
     for (const [id, connection] of Object.entries({
       admin: adminDb,
       ingest: ingestDb,
       schema: schemaDb,
+      migration: { secretArn: migrationSecretArn },
     })) {
       const request = { action: 'secretsmanager:GetSecretValue', resource: connection.secretArn };
       expect(isAllowed(grants, request)).toBe(false);

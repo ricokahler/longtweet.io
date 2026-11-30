@@ -17,6 +17,7 @@ import {
   SERVER_PID_FILE,
 } from '../../../src/server/server-pid';
 import { fakeDynamo, fakeS3 } from '../../../tests/aws-fakes';
+import { backupFlags, testLedgerDeps } from './ledger-db';
 import { migrateCli } from '../cli/migrate';
 import { LockLost, readJournal, RunJournal, type JournalEntry } from '../load/journal';
 import { deleteVersionChecked } from '../load/load';
@@ -813,7 +814,11 @@ describe('a folder dry run changes nothing', () => {
     const real = console.error;
     console.error = (line: unknown) => void errors.push(String(line));
     try {
-      const code = await migrateCli(argv, { log: (l) => void lines.push(l), lockSettleMs: 0 });
+      const code = await migrateCli([...argv, ...backupFlags], {
+        ...(await testLedgerDeps()),
+        log: (l) => void lines.push(l),
+        lockSettleMs: 0,
+      });
       return { code, errors: errors.join('\n'), out: lines.join('\n') };
     } finally {
       console.error = real;
@@ -837,7 +842,7 @@ describe('a folder dry run changes nothing', () => {
     const before = await snapshotOf(dir);
     const dry = await cli(['--snapshot', snap, '--target', `folder:${dir}`, '--dry-run']);
     assert.equal(dry.code, 0, dry.errors);
-    assert.match(dry.out, /dry run, nothing written/);
+    assert.match(dry.out, /dry run, target unchanged/);
     assert.deepEqual(await snapshotOf(dir), before, 'names, sizes and mtimes are unchanged');
     assert.deepEqual(readServerPid(dir), server, "the server's lock is untouched");
   });
@@ -1361,10 +1366,11 @@ describe('folder targets and the dev server', () => {
           snap,
           '--target',
           `folder:${dir}`,
+          ...backupFlags,
           '--report-dir',
           path.join(await tempDir('run'), 'r'),
         ],
-        { log: () => undefined, lockSettleMs: 0 },
+        { ...(await testLedgerDeps()), log: () => undefined, lockSettleMs: 0 },
       );
     } finally {
       console.error = real;

@@ -81,6 +81,9 @@ export interface RollbackOptions {
   target: MigrationStore;
   dryRun?: boolean;
   includeChanged?: boolean;
+  readBackup?: (name: string) => Promise<Buffer>;
+  beforeWrite?: () => Promise<void>;
+  afterPost?: (id: string, status: 'restored' | 'skipped' | 'failed') => Promise<void>;
   /** The migration lock: checked before every change, and every KV change is fenced on it. */
   lock?: RunLock;
 }
@@ -147,9 +150,60 @@ export async function rollback(
     .map((u) => ({ ...u, entries: [...u.entries].sort((a, b) => b.seq - a.seq) }))
     .sort((a, b) => (b.entries[0]?.seq ?? 0) - (a.entries[0]?.seq ?? 0));
 
-  for (const u of newestFirst) if (u.kind !== 'user') await rollbackUnit(u, pass);
+  for (const u of newestFirst) {
+    if (u.kind === 'user') continue;
+    const failures =
+      result.changedSinceRun.length + result.conflicts.length + result.refused.length;
+    const changes = result.deleted.length + result.restored.length;
+    await rollbackUnit(u, pass);
+    if (u.kind !== 'post') continue;
+    const failed =
+      result.changedSinceRun.length + result.conflicts.length + result.refused.length > failures;
+    const restored =
+      result.deleted.length + result.restored.length > changes ||
+      (!failed && !opts.dryRun && opts.afterPost && (await hasOriginalValues(u, opts.target)));
+    await opts.afterPost?.(u.unit, failed ? 'failed' : restored ? 'restored' : 'skipped');
+  }
   for (const u of newestFirst) if (u.kind === 'user') await rollbackUser(u, pass);
   return result;
+}
+
+// After an interrupted rollback, the checkpoint can be missing even though
+// every revert happened. Confirm the exact prior state before recording it.
+async function hasOriginalValues(u: UnitEntries, target: MigrationStore): Promise<boolean> {
+  const originals = new Map<string, JournalEntry>();
+  for (const entry of u.entries) {
+    if (entry.status === 'done') originals.set(`${entry.store}:${entry.key}`, entry);
+  }
+  if (originals.size === 0) return false;
+  for (const entry of originals.values()) {
+    const previous = entry.previous;
+    if (entry.store === 'kv') {
+      const value = await target.kvGet(entry.key);
+      if (
+        previous === null
+          ? value !== null
+          : value === null ||
+            kvWriteId(value) !== previous.writeId ||
+            kvContentHash(value) !== previous.sha256
+      )
+        return false;
+    } else {
+      const versions = await target.blobVersions(entry.key);
+      const current = versions.find((version) => version.current);
+      if (current?.versionId !== previous?.versionId) return false;
+      if (
+        u.entries.some(
+          (e) =>
+            e.store === 'blob' &&
+            e.key === entry.key &&
+            versions.some((version) => isOurs(e, version)),
+        )
+      )
+        return false;
+    }
+  }
+  return true;
 }
 
 function read(pass: Pass, key: string): Promise<unknown> {
@@ -292,7 +346,8 @@ async function rollbackKv(e: JournalEntry, pass: Pass): Promise<void> {
   let previous: unknown = null;
   if (e.previous !== null) {
     if (!e.previous.backup) throw new Error(`no backup recorded for ${e.key}`);
-    const bytes = await readBackup(manifest.dir, e.previous.backup);
+    const bytes = await (opts.readBackup?.(e.previous.backup) ??
+      readBackup(manifest.dir, e.previous.backup));
     previous = JSON.parse(bytes.toString('utf8'));
     if (kvContentHash(previous) !== e.previous.sha256) {
       throw new Error(`backup for ${e.key} is corrupt`);
@@ -306,6 +361,7 @@ async function rollbackKv(e: JournalEntry, pass: Pass): Promise<void> {
     done();
     return;
   }
+  await opts.beforeWrite?.();
   const fence = opts.lock?.fence;
   const ok =
     e.previous === null
@@ -341,7 +397,7 @@ async function rollbackBlob(
   }
   if (!opts.dryRun) {
     // The lease and the fenced lock, checked immediately before the DELETE.
-    await deleteVersionChecked(opts.target, e.key, ours.versionId, opts.lock);
+    await deleteVersionChecked(opts.target, e.key, ours.versionId, opts.lock, opts.beforeWrite);
   }
   // Under a later write by someone else, ours only leaves the history.
   if (!ours.current) result.notThisRun.push(ref);

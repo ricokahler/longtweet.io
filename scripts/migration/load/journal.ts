@@ -100,6 +100,12 @@ export class StopRun extends Error {}
 
 export class JournalError extends StopRun {}
 
+export class LedgerUnavailable extends StopRun {}
+
+export type WriteJournal = Pick<RunJournal, 'runId' | 'intent' | 'outcome' | 'backup'> & {
+  assertAvailable?(): void;
+};
+
 /** The run's lock is no longer its own (expired, or a successor took it): stop at once. */
 export class LockLost extends StopRun {}
 

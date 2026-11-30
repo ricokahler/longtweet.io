@@ -54,7 +54,10 @@ function checkedManifest(location: string, manifest: Buffer | null, completion: 
       `the snapshot at ${location} has a manifest that does not match ${COMPLETE_FILE}`,
     );
   }
-  return validateManifest(JSON.parse(manifest.toString('utf8')));
+  return {
+    manifest: validateManifest(JSON.parse(manifest.toString('utf8'))),
+    hash: marker.manifestSha256,
+  };
 }
 
 /** Publishes a finished snapshot: the manifest first, then the completion marker. */
@@ -72,6 +75,7 @@ export async function publishSnapshot(
 export interface SnapshotReader {
   readonly location: string;
   readManifest(): Promise<SnapshotManifest>;
+  readVerifiedManifest?(): Promise<{ manifest: SnapshotManifest; hash: string }>;
   /** The stored bytes of one entry, or null when the file is missing. */
   readObject(entry: SnapshotEntry): Promise<Buffer | null>;
 }
@@ -110,6 +114,10 @@ export class LocalSnapshot implements SnapshotReader, SnapshotWriter {
   }
 
   async readManifest(): Promise<SnapshotManifest> {
+    return (await this.readVerifiedManifest()).manifest;
+  }
+
+  async readVerifiedManifest() {
     const read = (name: string) => readFile(path.join(this.dir, name)).catch(() => null);
     return checkedManifest(this.dir, await read(MANIFEST_FILE), await read(COMPLETE_FILE));
   }
@@ -192,6 +200,10 @@ export class S3SnapshotReader implements SnapshotReader {
   }
 
   async readManifest(): Promise<SnapshotManifest> {
+    return (await this.readVerifiedManifest()).manifest;
+  }
+
+  async readVerifiedManifest() {
     return checkedManifest(
       this.location,
       await this.#get(MANIFEST_FILE),

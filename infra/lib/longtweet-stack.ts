@@ -802,6 +802,12 @@ export class LongTweetStack extends Stack {
     // Outputs ---------------------------------------------------------------
 
     new CfnOutput(this, 'SiteUrl', { value: this.siteUrl, description: 'Open this in a browser' });
+    new CfnOutput(this, 'OwnerMigrationClusterArn', {
+      value: this.ownerDb.migrationConnection.OWNER_CLUSTER_ARN,
+    });
+    new CfnOutput(this, 'OwnerMigrationSecretArn', {
+      value: this.ownerDb.migrationConnection.OWNER_SECRET_ARN,
+    });
     new CfnOutput(this, 'OwnerIngestQueueUrl', { value: this.ownerDb.queue.queueUrl });
     new CfnOutput(this, 'AdminEnrollmentSecretArn', { value: adminEnrollment.secretArn });
     new CfnOutput(this, 'DistributionId', { value: this.distribution.distributionId });

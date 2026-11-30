@@ -77,6 +77,7 @@ export class OwnerDatabase extends Construct {
   readonly queue: sqs.Queue;
   readonly schema: CustomResource;
   readonly adminConnection: Connection;
+  readonly migrationConnection: Connection;
   readonly alarms: cloudwatch.Alarm[] = [];
   readonly maintenance: events.Rule;
 
@@ -195,6 +196,8 @@ export class OwnerDatabase extends Construct {
       });
     const adminSecret = login('Admin', 'longtweet_admin');
     const ingestSecret = login('Ingest', 'longtweet_ingest');
+    const migrationSecret = login('Migration', 'longtweet_migration');
+    this.migrationConnection = connection(migrationSecret);
     this.adminConnection = connection(adminSecret);
     const ingestConnection = connection(ingestSecret);
     const schemaConnection = connection(secret);
@@ -204,6 +207,7 @@ export class OwnerDatabase extends Construct {
         ...schemaConnection,
         ADMIN_DB_SECRET_ARN: adminSecret.secretArn,
         INGEST_DB_SECRET_ARN: ingestSecret.secretArn,
+        MIGRATION_DB_SECRET_ARN: migrationSecret.secretArn,
       },
       timeout: Duration.minutes(2),
       bundling: {
@@ -227,7 +231,7 @@ export class OwnerDatabase extends Construct {
     schemaFn.addToRolePolicy(
       new iam.PolicyStatement({
         actions: ['secretsmanager:GetSecretValue'],
-        resources: [adminSecret.secretArn, ingestSecret.secretArn],
+        resources: [adminSecret.secretArn, ingestSecret.secretArn, migrationSecret.secretArn],
       }),
     );
     const frameworkLogs = new logs.LogGroup(this, 'SchemaProviderLogs', {
@@ -261,6 +265,7 @@ export class OwnerDatabase extends Construct {
         Cluster: schemaConnection.OWNER_CLUSTER_ARN,
         AdminSecret: adminSecret.secretArn,
         IngestSecret: ingestSecret.secretArn,
+        MigrationSecret: migrationSecret.secretArn,
       },
     });
     this.schema.node.addDependency(this.cluster);

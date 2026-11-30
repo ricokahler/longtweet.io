@@ -16,10 +16,10 @@
 // blobs. See "Residual risk" in docs/migration.md.
 
 import { randomUUID } from 'node:crypto';
-import { mkdir, open, readFile, rm } from 'node:fs/promises';
+import { mkdir, open, readdir, readFile, rm } from 'node:fs/promises';
 import path from 'node:path';
 import { DynamoDBClient } from '@aws-sdk/client-dynamodb';
-import { GetBucketVersioningCommand, S3Client } from '@aws-sdk/client-s3';
+import { GetBucketVersioningCommand, paginateListObjectsV2, S3Client } from '@aws-sdk/client-s3';
 import { createFsStorage, DynamoKeyValueStore, S3BlobStore } from '../../../src/server/adapters';
 import { fsRecoveryPending } from '../../../src/server/adapters/fs';
 import type {
@@ -31,6 +31,7 @@ import type {
   KvTransactResult,
   Storage,
 } from '../../../src/server/adapters/types';
+import { POSTS_PREFIX } from '../../../src/shared/constants';
 import { claimServerPid, DataDirInUseError } from '../../../src/server/server-pid';
 import { canonicalJson, sha256 } from '../util/common';
 import { LockLost } from './journal';
@@ -95,6 +96,7 @@ export interface MigrationStore {
   readonly kind: 'memory' | 'folder' | 'aws';
   kvGet(key: string): Promise<unknown>;
   kvList(prefix: string): Promise<string[]>;
+  postPageCount(): Promise<number>;
   /**
    * Checks, before anything is written, that the target can be migrated
    * into and rolled back exactly. Throws PreflightError when it cannot.
@@ -195,10 +197,17 @@ export class AdapterMigrationStore implements MigrationStore {
     readonly storage: Storage,
     private readonly onClose: () => Promise<void> = () => Promise.resolve(),
     private readonly onPreflight: () => Promise<void> = () => Promise.resolve(),
+    private readonly countPages: () => Promise<number> = () => {
+      throw new Error('This target cannot count its post pages');
+    },
   ) {}
 
   preflight() {
     return this.onPreflight();
+  }
+
+  postPageCount() {
+    return this.countPages();
   }
 
   kvGet(key: string) {
@@ -305,6 +314,7 @@ export function readOnly(store: MigrationStore): MigrationStore {
     kind: store.kind,
     kvGet: (k) => store.kvGet(k),
     kvList: (p) => store.kvList(p),
+    postPageCount: () => store.postPageCount(),
     blobGet: (k) => store.blobGet(k),
     blobVersions: (k) => store.blobVersions(k),
     preflight: () => store.preflight(),
@@ -426,7 +436,22 @@ export async function openFolderStore(
     if (now === mine) await rm(lock, { force: true });
     await done();
   };
-  return new AdapterMigrationStore('folder', storage(), unlock);
+  return new AdapterMigrationStore('folder', storage(), unlock, undefined, async () => {
+    const files = await readdir(path.join(dir, 'blobs', POSTS_PREFIX), {
+      withFileTypes: true,
+      recursive: true,
+    }).catch((error: NodeJS.ErrnoException) => {
+      if (error.code === 'ENOENT') return [];
+      throw error;
+    });
+    const root = path.join(dir, 'blobs', POSTS_PREFIX);
+    return files.filter(
+      (f) =>
+        f.isFile() &&
+        f.name.endsWith('.blob') &&
+        (f.name !== 'healthchk.blob' || f.parentPath !== root),
+    ).length;
+  });
 }
 
 /** The new stack on AWS: its DynamoDB table and site bucket. */
@@ -568,5 +593,17 @@ export function awsStore(
     storage,
     () => Promise.resolve(),
     () => awsPreflight(s3.reads, bucket, table, storage),
+    async () => {
+      let count = 0;
+      for await (const page of paginateListObjectsV2(
+        { client: s3.reads },
+        { Bucket: bucket, Prefix: POSTS_PREFIX },
+      )) {
+        count += (page.Contents ?? []).filter(
+          ({ Key }) => Key && Key !== POSTS_PREFIX && Key !== `${POSTS_PREFIX}healthchk`,
+        ).length;
+      }
+      return count;
+    },
   );
 }

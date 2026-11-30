@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { writeFile } from 'node:fs/promises';
+import { rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { describe, it } from 'vitest';
 import { mockClient } from 'aws-sdk-client-mock';
@@ -19,7 +19,11 @@ import { MIGRATION_LOCK_TOKEN_KEY } from '../../../src/server/maintenance';
 import { MigrationLock } from '../load/lock';
 import { awsStore, WRITE_ID_METADATA } from '../load/store';
 import { must } from '../util/common';
-import { legacyBucketSnapshot, tempDir } from './helpers';
+import { addObjects, legacyBucketSnapshot, tempDir } from './helpers';
+
+import { backupFlags, testLedgerDeps } from './ledger-db';
+import { LocalSnapshot, publishSnapshot } from '../snapshot/store';
+import { legacyPostHtml } from './fixtures/legacy-template';
 
 const cfn = new CloudFormationClient({ region: 'us-east-1' });
 const cfnMock = mockClient(cfn);
@@ -145,11 +149,12 @@ describe('target allowlist', () => {
     outputs('LongTweet-staging-Table123', 'longtweet-staging-sitebucket-abc123');
     const cli = {
       ...deps,
+      ...(await testLedgerDeps()),
       aws: { dynamo: () => dynamo.client, s3: () => s3.client },
       log: () => undefined,
       lockSettleMs: 0,
     };
-    const target = ['--snapshot', snap, '--target', 'stage:staging'];
+    const target = ['--snapshot', snap, '--target', 'stage:staging', ...backupFlags];
 
     assert.equal(await migrateCli([...target, '--dry-run'], cli), 0);
     assert.equal(dynamo.items.size + s3.objects.size, 0, 'the dry run wrote nothing');
@@ -218,13 +223,17 @@ describe('target allowlist', () => {
     outputs('LongTweet-staging-Table123', 'longtweet-staging-sitebucket-abc123');
     const cli = {
       ...deps,
+      ...(await testLedgerDeps()),
       aws: { dynamo: () => dynamo.client, s3: () => s3.client },
       log: () => undefined,
       lockSettleMs: 0,
     };
     const dir = path.join(await tempDir('run'), 'r');
     const run = await quietly(() =>
-      migrateCli(['--snapshot', snap, '--target', 'stage:staging', '--report-dir', dir], cli),
+      migrateCli(
+        ['--snapshot', snap, '--target', 'stage:staging', ...backupFlags, '--report-dir', dir],
+        cli,
+      ),
     );
     assert.equal(run.code, 2);
     assert.match(run.errors, /does not have versioning enabled/);
@@ -245,13 +254,17 @@ describe('target allowlist', () => {
     outputs('LongTweet-staging-Table123', 'longtweet-staging-sitebucket-abc123');
     const cli = {
       ...deps,
+      ...(await testLedgerDeps()),
       aws: { dynamo: () => dynamo.client, s3: () => s3.client },
       log: () => undefined,
       lockSettleMs: 0,
     };
     const dir = path.join(await tempDir('run'), 'r');
     const run = await quietly(() =>
-      migrateCli(['--snapshot', snap, '--target', 'stage:staging', '--report-dir', dir], cli),
+      migrateCli(
+        ['--snapshot', snap, '--target', 'stage:staging', ...backupFlags, '--report-dir', dir],
+        cli,
+      ),
     );
     assert.equal(run.code, 2);
     assert.match(run.errors, /s3:ListBucket/);
@@ -267,11 +280,12 @@ describe('target allowlist', () => {
     outputs('LongTweet-staging-Table123', bucket);
     const cli = {
       ...deps,
+      ...(await testLedgerDeps()),
       aws: { dynamo: () => dynamo.client, s3: () => s3.client },
       log: () => undefined,
       lockSettleMs: 0,
     };
-    const target = ['--snapshot', snap, '--target', 'stage:staging'];
+    const target = ['--snapshot', snap, '--target', 'stage:staging', ...backupFlags];
     assert.equal(await migrateCli([...target, '--report-dir', path.join(tmp, 'one')], cli), 0);
     // Someone replaces a page; a repair run puts the rebuilt one back.
     const store = awsStore('LongTweet-staging-Table123', bucket, 'us-east-1', cli.aws);
@@ -279,6 +293,28 @@ describe('target allowlist', () => {
     assert.ok(
       await store.blobReplace('posts/bNoTitle7', stale.etag, new TextEncoder().encode('older'), {}),
     );
+    const source = new LocalSnapshot(snap);
+    const manifest = await source.readManifest();
+    const old = must(manifest.keys.find((entry) => entry.key === 'bNoTitle7'));
+    await rm(path.join(snap, old.file));
+    manifest.keys = manifest.keys.filter((entry) => entry.key !== 'bNoTitle7');
+    manifest.objectCount = manifest.keys.length;
+    await publishSnapshot(source, manifest);
+    await addObjects(snap, [
+      {
+        key: 'bNoTitle7',
+        bytes: Buffer.from(
+          legacyPostHtml({
+            id: 'bNoTitle7',
+            user: '135792468',
+            handle: 'fixture_writer',
+            title: 'A revised synthetic post',
+            text: 'This is a made-up revision.',
+            createdDate: '2020-07-20T00:00:00.000Z',
+          }),
+        ),
+      },
+    ]);
     assert.equal(await migrateCli([...target, '--report-dir', path.join(tmp, 'two')], cli), 0);
     const ours = must(await store.blobGet('posts/bNoTitle7'));
     // Thirty days later the older versions have expired.

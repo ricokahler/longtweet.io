@@ -72,6 +72,7 @@ export type TargetSpec =
       table: string;
       bucket: string;
       region: string;
+      ledger?: { cluster: string; secret: string };
     };
 
 export interface OpenedTarget {
@@ -95,7 +96,9 @@ async function stackOutputs(stage: string, region: string, deps: TargetDeps) {
   const table = get('TableName');
   const bucket = get('BucketName');
   if (!table || !bucket) throw new Error(`stack ${name} has no TableName and BucketName outputs`);
-  return { table, bucket };
+  const cluster = get('OwnerMigrationClusterArn');
+  const secret = get('OwnerMigrationSecretArn');
+  return { table, bucket, ...(cluster && secret ? { ledger: { cluster, secret } } : {}) };
 }
 
 /** Turns a --target argument into a checked target spec. */
@@ -109,8 +112,8 @@ export async function resolveTarget(
   if (arg.startsWith('stage:')) {
     const stage = arg.slice(6);
     if (!/^[a-z0-9-]{1,40}$/.test(stage)) throw new Error(`invalid stage ${JSON.stringify(stage)}`);
-    const { table, bucket } = await stackOutputs(stage, region, opts);
-    const spec: TargetSpec = { kind: 'aws', from: 'stack-outputs', stage, table, bucket, region };
+    const outputs = await stackOutputs(stage, region, opts);
+    const spec: TargetSpec = { kind: 'aws', from: 'stack-outputs', stage, region, ...outputs };
     checkSpec(spec);
     return spec;
   }
@@ -120,6 +123,7 @@ export async function resolveTarget(
       unknown
     >;
     const { table, bucket } = raw;
+    const ledger = raw.ledger as { cluster?: unknown; secret?: unknown } | undefined;
     if (typeof table !== 'string' || typeof bucket !== 'string') {
       throw new Error('target config needs "table" and "bucket" (the new stack\'s exact names)');
     }
@@ -130,6 +134,9 @@ export async function resolveTarget(
       bucket,
       region: typeof raw.region === 'string' ? raw.region : region,
       ...(typeof raw.stage === 'string' ? { stage: raw.stage } : {}),
+      ...(typeof ledger?.cluster === 'string' && typeof ledger.secret === 'string'
+        ? { ledger: { cluster: ledger.cluster, secret: ledger.secret } }
+        : {}),
     };
     checkSpec(spec);
     return spec;
@@ -163,6 +170,14 @@ export async function checkTarget(spec: TargetSpec, deps: TargetDeps = {}): Prom
   if (spec.from === 'stack-outputs') {
     if (!spec.stage) throw new Error('a stack-outputs target needs its stage');
     const now = await stackOutputs(spec.stage, spec.region, deps);
+    if (
+      spec.ledger &&
+      (now.ledger?.cluster !== spec.ledger.cluster || now.ledger.secret !== spec.ledger.secret)
+    ) {
+      throw new Error(
+        `stack ${stackName(spec.stage)} no longer points at the recorded migration ledger`,
+      );
+    }
     if (now.table !== spec.table || now.bucket !== spec.bucket) {
       throw new Error(
         `stack ${stackName(spec.stage)} now outputs ${now.table} and ${now.bucket}, not ${spec.table} and ${spec.bucket}`,

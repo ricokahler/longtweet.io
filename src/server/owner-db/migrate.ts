@@ -55,7 +55,7 @@ async function begin(db: DataApi) {
 export async function migrate(
   db: DataApi,
   files: Migration[],
-  credentials?: { admin: string; ingest: string },
+  credentials?: { admin: string; ingest: string; migration?: string },
 ) {
   const { resourceArn, secretArn } = db.connection;
   const started = await begin(db);
@@ -101,6 +101,13 @@ export async function migrate(
         tx,
       );
     }
+    if (credentials?.migration) {
+      await db.execute(
+        'SELECT configure_migration_role(:password)',
+        [parameter('password', credentials.migration)],
+        tx,
+      );
+    }
     await db.client.send(new CommitTransactionCommand({ resourceArn, secretArn, transactionId }), {
       abortSignal: AbortSignal.timeout(10_000),
     });
@@ -140,15 +147,16 @@ export async function handler(event: CloudFormationCustomResourceEvent) {
   if (event.RequestType !== 'Delete') {
     const files = await readMigrations('/var/task/migrations');
     if (!files.length) throw new Error('No owner SQL migrations bundled');
-    const { ADMIN_DB_SECRET_ARN, INGEST_DB_SECRET_ARN } = process.env;
-    if (!ADMIN_DB_SECRET_ARN || !INGEST_DB_SECRET_ARN)
+    const { ADMIN_DB_SECRET_ARN, INGEST_DB_SECRET_ARN, MIGRATION_DB_SECRET_ARN } = process.env;
+    if (!ADMIN_DB_SECRET_ARN || !INGEST_DB_SECRET_ARN || !MIGRATION_DB_SECRET_ARN)
       throw new Error('Missing owner database roles');
     const secrets = new SecretsManagerClient({});
-    const [admin, ingest] = await Promise.all([
+    const [admin, ingest, migration] = await Promise.all([
       readOwnerPassword(secrets, ADMIN_DB_SECRET_ARN, 'longtweet_admin'),
       readOwnerPassword(secrets, INGEST_DB_SECRET_ARN, 'longtweet_ingest'),
+      readOwnerPassword(secrets, MIGRATION_DB_SECRET_ARN, 'longtweet_migration'),
     ]);
-    await migrate(ownerDataApi(process.env, 35_000), files, { admin, ingest });
+    await migrate(ownerDataApi(process.env, 35_000), files, { admin, ingest, migration });
   }
   return { PhysicalResourceId: physicalId };
 }

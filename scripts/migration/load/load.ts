@@ -41,7 +41,13 @@ import {
   type UserRecord,
 } from '../target/model';
 import type { PlannedOp } from '../transform/transform';
-import { LockLost, StopRun, type PreviousValue, type RunJournal } from './journal';
+import {
+  LedgerUnavailable,
+  LockLost,
+  StopRun,
+  type PreviousValue,
+  type WriteJournal,
+} from './journal';
 import type { RunLock } from './lock';
 import {
   findVersionByWriteId,
@@ -88,7 +94,8 @@ export interface Unit {
 export interface LoadContext {
   target: MigrationStore;
   /** Null for a dry run: nothing is written. */
-  journal: RunJournal | null;
+  journal: WriteJournal | null;
+  blocked?(unit: Unit): boolean;
   /** The migration lock: checked before every write, and every KV write is fenced on it. */
   lock?: RunLock;
 }
@@ -294,6 +301,7 @@ export async function applyUnit(u: Unit, ctx: LoadContext): Promise<UnitOutcome>
             writeId: writeIdOf(cur),
           }
         : null;
+      ctx.lock?.assertHeld();
       const { seq, writeId } = await journal.intent({
         store: op.store,
         key: op.key,
@@ -309,6 +317,7 @@ export async function applyUnit(u: Unit, ctx: LoadContext): Promise<UnitOutcome>
       // From here until the outcome is journaled the write is ambiguous: an
       // error may hide a write that landed. Both helpers look for this
       // write's id in the target before they report "not applied".
+      journal.assertAvailable?.();
       if (op.store === 'kv') {
         const written = withMarker(value, { runId: journal.runId, writeId });
         let landed: boolean;
@@ -342,7 +351,14 @@ export async function applyUnit(u: Unit, ctx: LoadContext): Promise<UnitOutcome>
         const notWritten = () => applied.splice(applied.indexOf(written), 1);
         let version: BlobVersion | null;
         try {
-          version = await writeBlob(ctx.target, op, cur, writeId, ctx.lock);
+          version = await writeBlob(
+            ctx.target,
+            op,
+            cur,
+            writeId,
+            ctx.lock,
+            journal.assertAvailable,
+          );
         } catch (err) {
           if (err instanceof UncertainWrite || err instanceof StopRun) throw err;
           // S3 itself refused it, every time: nothing was written.
@@ -384,7 +400,11 @@ export async function applyUnit(u: Unit, ctx: LoadContext): Promise<UnitOutcome>
       // every blob request checks the lease first). A failed journal with the
       // lock still held: blob versions of this post not committed yet are
       // deleted now, by version id.
-      if (!committed && !(err instanceof LockLost) && unconfirmed.length === 0) {
+      if (
+        !committed &&
+        !(err instanceof LockLost || err instanceof LedgerUnavailable) &&
+        unconfirmed.length === 0
+      ) {
         await dropBlobs(ctx.target, journal, applied, ctx.lock);
       }
       throw err;
@@ -406,7 +426,10 @@ export async function applyUnit(u: Unit, ctx: LoadContext): Promise<UnitOutcome>
     // journal; rollback searches for it again.
     for (const a of [...applied].reverse()) {
       try {
-        if (await revert(ctx.target, a.op, a.cur, a.written, fence, ctx.lock))
+        journal.assertAvailable?.();
+        if (
+          await revert(ctx.target, a.op, a.cur, a.written, fence, ctx.lock, journal.assertAvailable)
+        )
           await journal.outcome(a.seq, 'reverted');
       } catch (revertErr) {
         // A lost lock stops the undo: what is left is in the journal, for rollback.
@@ -465,7 +488,7 @@ async function versionBelow(
  */
 async function dropBlobs(
   target: MigrationStore,
-  journal: RunJournal,
+  journal: WriteJournal,
   applied: readonly Applied[],
   lock: RunLock | undefined,
 ): Promise<void> {
@@ -645,6 +668,7 @@ async function writeBlob(
   cur: Current,
   writeId: string,
   lock: RunLock | undefined,
+  assertAvailable?: () => void,
 ): Promise<BlobVersion | null> {
   const options = { ...op.options, writeId };
   let version: BlobVersion | null;
@@ -652,6 +676,7 @@ async function writeBlob(
   // check and could create a second version.
   for (let attempt = 1; ; attempt++) {
     // The lease, checked immediately before the PUT: S3 cannot be fenced.
+    assertAvailable?.();
     lock?.assertHeld();
     try {
       version =
@@ -698,8 +723,10 @@ export async function deleteVersionChecked(
   key: string,
   versionId: string,
   lock: RunLock | undefined,
+  beforeWrite?: () => Promise<void> | void,
 ): Promise<void> {
   for (let attempt = 1; ; attempt++) {
+    await beforeWrite?.();
     await lock?.verify();
     // Again, synchronously: the DELETE starts in the same continuation as its final check.
     lock?.assertHeld();
@@ -741,13 +768,14 @@ async function revert(
   written: unknown,
   fence: Fence | undefined,
   lock: RunLock | undefined,
+  assertAvailable?: () => void,
 ): Promise<boolean> {
   if (op.store === 'kv') {
     return cur === null
       ? target.kvDeleteIf(op.key, written, { fence })
       : target.kvReplace(op.key, written, cur.store === 'kv' ? cur.value : null, { fence });
   }
-  await deleteVersionChecked(target, op.key, written as string, lock);
+  await deleteVersionChecked(target, op.key, written as string, lock, assertAvailable);
   return true;
 }
 
@@ -762,6 +790,8 @@ export async function applyUnits(
     if (state.stopped) return failed(u.unit, u.kind, `not attempted: ${state.stopped.message}`);
     try {
       ctx.lock?.assertHeld();
+      if (ctx.blocked?.(u))
+        return failed(u.unit, u.kind, 'uncertain ledger write; needs manual review');
       return await applyUnit(u, ctx);
     } catch (err) {
       if (err instanceof StopRun) {

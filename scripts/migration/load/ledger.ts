@@ -1,0 +1,416 @@
+import { RDSDataClient, type SqlParameter } from '@aws-sdk/client-rds-data';
+import { DataApi, OWNER_DATABASE, parameter } from '../../../src/server/owner-db/data';
+import type { SiteInfo } from '../../../src/server/posts/store';
+import { sha256 } from '../util/common';
+import {
+  LedgerUnavailable,
+  type IntentLine,
+  type JournalEntry,
+  type OutcomeLine,
+  type WriteJournal,
+} from './journal';
+import type { TargetSpec } from './target';
+import { isAddressableVersion } from './store';
+
+export interface BackupProof {
+  dynamodb: string;
+  aurora: string;
+}
+
+export interface LedgerRun {
+  id: string;
+  mode: 'dry-run' | 'apply' | 'rollback';
+  snapshotHash: string;
+  snapshotLocation: string;
+  target: string;
+  targetSpec: TargetSpec;
+  site: SiteInfo;
+  operator: string;
+  backups?: BackupProof;
+  rollbackOf?: string;
+}
+
+export interface RunCounts {
+  expected: number;
+  imported: number;
+  skipped: number;
+  failed: number;
+  uncertain: number;
+}
+
+export interface SourcePost {
+  id: string;
+  hash: string;
+  author?: string;
+  created?: string;
+}
+
+export interface PostOutcome {
+  status: 'imported' | 'skipped' | 'failed' | 'uncertain';
+  versionId?: string;
+  writeId?: string;
+}
+
+interface Finish extends RunCounts {
+  status: 'completed' | 'failed' | 'interrupted';
+  mismatch?: boolean;
+  dynamodb?: number;
+  s3?: number;
+}
+
+const params = (values: Record<string, string | number | null | undefined>): SqlParameter[] =>
+  Object.entries(values).map(([name, value]) =>
+    value == null ? { name, value: { isNull: true } } : parameter(name, value),
+  );
+
+export const unitKey = (kind: string, id: string) => JSON.stringify([kind, id]);
+
+export const isUncertain = (e: JournalEntry) =>
+  e.status === 'ambiguous' ||
+  (e.status === 'done' &&
+    (e.predecessorUnconfirmed || (e.store === 'blob' && !isAddressableVersion(e.versionId))));
+
+const uncertainWrite = `(w.outcome IS NULL OR w.outcome @> '{"predecessorUnconfirmed":true}'
+  OR (w.outcome->>'status' = 'done' AND w.intent->>'store' = 'blob'
+    AND COALESCE(w.outcome->>'versionId', '') IN ('', 'null')))`;
+
+export class MigrationLedger {
+  #unavailable?: LedgerUnavailable;
+
+  constructor(private readonly db: Pick<DataApi, 'execute' | 'json'>) {}
+
+  assertAvailable() {
+    if (this.#unavailable) throw this.#unavailable;
+  }
+
+  async #query<T>(query: () => Promise<T>): Promise<T> {
+    this.assertAvailable();
+    try {
+      const result = await query();
+      this.assertAvailable();
+      return result;
+    } catch (cause) {
+      this.#unavailable ??= new LedgerUnavailable(
+        'Migration ledger unavailable. Check the database connection and use the run ID to resume.',
+        { cause },
+      );
+      throw this.#unavailable;
+    }
+  }
+
+  #execute(sql: string, values: Parameters<typeof params>[0] = {}) {
+    return this.#query(() => this.db.execute(sql, params(values)));
+  }
+
+  #json<T>(sql: string, values: Parameters<typeof params>[0] = {}) {
+    return this.#query(() => this.db.json<T>(sql, params(values)));
+  }
+
+  async ping() {
+    await this.#execute('SELECT run_id FROM migration_runs LIMIT 0');
+  }
+
+  async start(run: LedgerRun) {
+    await this.#execute(
+      `INSERT INTO migration_runs
+        (run_id, mode, snapshot_hash, snapshot_location, target, target_spec, site, operator,
+         dynamodb_backup_arn, aurora_snapshot_id, rollback_of)
+       VALUES (:id, :mode, :hash, :location, :target, CAST(:spec AS jsonb), CAST(:site AS jsonb),
+        :operator, :dynamo, :aurora, :rollback)`,
+      {
+        id: run.id,
+        mode: run.mode,
+        hash: run.snapshotHash,
+        location: run.snapshotLocation,
+        target: run.target,
+        spec: JSON.stringify(run.targetSpec),
+        site: JSON.stringify(run.site),
+        operator: run.operator,
+        dynamo: run.backups?.dynamodb,
+        aurora: run.backups?.aurora,
+        rollback: run.rollbackOf,
+      },
+    );
+  }
+
+  run(id: string) {
+    return this.#json<(LedgerRun & { startedAt: string; status: string }) | null>(
+      `SELECT COALESCE((SELECT json_build_object(
+         'id', run_id, 'mode', mode, 'snapshotHash', snapshot_hash,
+         'snapshotLocation', snapshot_location, 'target', target, 'targetSpec', target_spec,
+         'site', site, 'operator', operator, 'startedAt', started_at, 'status', status, 'rollbackOf', rollback_of,
+         'backups', json_build_object('dynamodb', dynamodb_backup_arn, 'aurora', aurora_snapshot_id)
+       ) FROM migration_runs WHERE run_id = :id), 'null'::json)::text`,
+      { id },
+    );
+  }
+
+  async resume(id: string) {
+    await this.#execute(
+      `UPDATE migration_runs SET status = 'running', finished_at = NULL WHERE run_id = :id`,
+      { id },
+    );
+  }
+
+  async prepare(id: string, posts: SourcePost[]) {
+    await this.#execute('UPDATE migration_runs SET expected = :expected WHERE run_id = :id', {
+      id,
+      expected: posts.length,
+    });
+    for (let start = 0; start < posts.length; start += 100) {
+      await this.#execute(
+        `INSERT INTO migration_ledger
+          (run_id, legacy_post_id, source_hash, author_id, created_date, status)
+         SELECT :id, p.id, p.hash, p.author, p.created, 'pending'
+         FROM jsonb_to_recordset(CAST(:posts AS jsonb))
+           AS p(id text, hash text, author text, created timestamptz)
+         ON CONFLICT (run_id, legacy_post_id) DO NOTHING`,
+        { id, posts: JSON.stringify(posts.slice(start, start + 100)) },
+      );
+    }
+  }
+
+  async recordPost(id: string, post: string, outcome: PostOutcome) {
+    await this.#execute(
+      `UPDATE migration_ledger SET
+         status = CASE
+           WHEN EXISTS (
+             SELECT 1 FROM migration_writes AS w
+             WHERE w.run_id = :id AND w.intent->>'unitKind' = 'post'
+               AND w.intent->>'unit' = :post AND ${uncertainWrite}
+           ) THEN 'uncertain'
+           WHEN :status = 'skipped' AND (
+             status = 'imported' OR EXISTS (
+               SELECT 1 FROM migration_writes WHERE run_id = :id AND intent->>'unitKind' = 'post' AND intent->>'unit' = :post
+                 AND intent->>'key' = 'posts/' || :post AND outcome->>'status' = 'done'
+                 AND intent->>'writeId' = :write
+             )
+           ) THEN 'imported'
+           ELSE :status END,
+         s3_version_id = COALESCE(:version, s3_version_id),
+         write_id = COALESCE(:write, write_id), updated_at = now()
+       WHERE run_id = :id AND legacy_post_id = :post`,
+      { id, post, status: outcome.status, version: outcome.versionId, write: outcome.writeId },
+    );
+  }
+
+  succeeded(target: string, post: SourcePost) {
+    return this.#json<boolean>(
+      `SELECT EXISTS (
+         SELECT 1 FROM migration_ledger AS p JOIN migration_runs AS r USING (run_id)
+         WHERE r.target = :target AND r.mode = 'apply' AND p.legacy_post_id = :post AND p.source_hash = :hash
+           AND p.status = 'imported' AND p.rolled_back_at IS NULL
+       )::text`,
+      { target, post: post.id, hash: post.hash },
+    );
+  }
+
+  async uncertainUnits(target: string) {
+    const result = new Set<string>();
+    let cursor = '';
+    for (;;) {
+      const rows = await this.#json<{ kind: string; id: string; cursor: string }[]>(
+        `SELECT COALESCE(json_agg(page), '[]'::json)::text FROM (
+           SELECT DISTINCT (w.intent->>'unitKind') AS kind, (w.intent->>'unit') AS id,
+             ((w.intent->>'unitKind') || ':' || (w.intent->>'unit')) AS cursor
+           FROM migration_writes AS w JOIN migration_runs AS r USING (run_id)
+           WHERE r.target = :target
+             AND ${uncertainWrite}
+             AND ((w.intent->>'unitKind') || ':' || (w.intent->>'unit')) > :cursor
+           ORDER BY cursor LIMIT 50
+         ) AS page`,
+        { target, cursor },
+      );
+      for (const row of rows) result.add(unitKey(row.kind, row.id));
+      const last = rows.at(-1);
+      if (!last) return result;
+      cursor = last.cursor;
+    }
+  }
+
+  counts(id: string) {
+    return this.#json<RunCounts>(
+      `SELECT json_build_object(
+         'expected', (SELECT expected FROM migration_runs WHERE run_id = :id),
+         'imported', count(*) FILTER (WHERE p.status = 'imported'),
+         'skipped', count(*) FILTER (WHERE p.status = 'skipped'),
+         'failed', count(*) FILTER (WHERE p.status = 'failed'),
+         'uncertain', count(*) FILTER (WHERE p.status = 'uncertain' OR EXISTS (
+           SELECT 1 FROM migration_writes AS w WHERE w.run_id = p.run_id
+           AND w.intent->>'unitKind' = 'post' AND w.intent->>'unit' = p.legacy_post_id
+           AND ${uncertainWrite}
+         ))
+       )::text FROM migration_ledger AS p WHERE p.run_id = :id`,
+      { id },
+    );
+  }
+
+  async finish(id: string, result: Finish) {
+    await this.#execute(
+      `UPDATE migration_runs SET
+         finished_at = now(), status = :status, expected = :expected, imported = :imported,
+         skipped = :skipped, failed = :failed, uncertain = :uncertain, count_mismatch = :mismatch = 1,
+         dynamodb_count = :dynamodb, s3_count = :s3 WHERE run_id = :id`,
+      {
+        id,
+        status: result.status,
+        expected: result.expected,
+        imported: result.imported,
+        skipped: result.skipped,
+        failed: result.failed,
+        uncertain: result.uncertain,
+        mismatch: Number(result.mismatch ?? false),
+        dynamodb: result.dynamodb,
+        s3: result.s3,
+      },
+    );
+  }
+
+  async entries(id: string) {
+    const all: JournalEntry[] = [];
+    let after = 0;
+    for (;;) {
+      const rows = await this.#execute(
+        `SELECT intent::text, outcome::text FROM migration_writes
+         WHERE run_id = :id AND seq > :after ORDER BY seq LIMIT 100`,
+        { id, after },
+      );
+      const page = rows.records ?? [];
+      if (page.length === 0) return all;
+      for (const [a, b] of page) {
+        const intent = JSON.parse(a?.stringValue ?? '') as IntentLine;
+        const outcome = b?.stringValue ? (JSON.parse(b.stringValue) as OutcomeLine) : null;
+        all.push({ ...intent, ...outcome, status: outcome?.status ?? 'ambiguous' });
+        after = intent.seq;
+      }
+    }
+  }
+
+  async journal(id: string): Promise<WriteJournal> {
+    let seq = await this.#json<number>(
+      'SELECT COALESCE(max(seq), 0)::text FROM migration_writes WHERE run_id = :id',
+      { id },
+    );
+    return {
+      runId: id,
+      assertAvailable: () => this.assertAvailable(),
+      backup: async (bytes) => {
+        const name = sha256(bytes);
+        const encoded = Buffer.from(bytes).toString('base64');
+        const chunks = encoded.match(/.{1,40000}/g) ?? [''];
+        await this.#execute(
+          `INSERT INTO migration_backups (run_id, name, part, bytes)
+           SELECT :id, :name, part, bytes
+           FROM jsonb_array_elements_text(CAST(:chunks AS jsonb)) WITH ORDINALITY AS x(bytes, part)
+           ON CONFLICT DO NOTHING`,
+          { id, name, chunks: JSON.stringify(chunks) },
+        );
+        return name;
+      },
+      intent: async (entry) => {
+        const next = ++seq;
+        const writeId = `${id}:${next}`;
+        const intent = { type: 'intent', seq: next, writeId, ...entry };
+        await this.#execute(
+          `INSERT INTO migration_writes (run_id, seq, intent) VALUES (:id, :seq, CAST(:intent AS jsonb))`,
+          { id, seq: next, intent: JSON.stringify(intent) },
+        );
+        return { seq: next, writeId };
+      },
+      outcome: async (seq, status, extra) => {
+        await this.#execute(
+          `WITH recorded AS (
+             UPDATE migration_writes SET outcome = CAST(:outcome AS jsonb)
+             WHERE run_id = :id AND seq = :seq RETURNING intent, outcome
+           )
+           UPDATE migration_ledger SET
+             s3_version_id = CASE WHEN recorded.intent->>'store' = 'blob'
+               THEN recorded.outcome->>'versionId' ELSE s3_version_id END,
+             write_id = CASE WHEN recorded.intent->>'store' = 'kv'
+               THEN recorded.intent->>'writeId' ELSE write_id END,
+             updated_at = now()
+           FROM recorded WHERE run_id = :id AND recorded.intent->>'unitKind' = 'post'
+             AND legacy_post_id = recorded.intent->>'unit'
+             AND recorded.intent->>'key' = 'posts/' || legacy_post_id
+             AND recorded.outcome->>'status' = 'done'`,
+          { id, seq, outcome: JSON.stringify({ type: 'outcome', seq, status, ...extra }) },
+        );
+      },
+    };
+  }
+
+  async readBackup(id: string, name: string) {
+    const result = await this.#execute(
+      'SELECT bytes FROM migration_backups WHERE run_id = :id AND name = :name ORDER BY part',
+      { id, name },
+    );
+    const bytes = Buffer.from(
+      result.records?.map(([v]) => v?.stringValue ?? '').join('') ?? '',
+      'base64',
+    );
+    if (sha256(bytes) !== name) throw new Error('Migration ledger backup is missing or corrupt');
+    return bytes;
+  }
+
+  hasRollback(id: string) {
+    return this.#json<boolean>(
+      "SELECT EXISTS (SELECT 1 FROM migration_runs WHERE mode = 'rollback' AND rollback_of = :id)::text",
+      { id },
+    );
+  }
+
+  async prepareRollback(run: string, original: string) {
+    await this.#execute(
+      `INSERT INTO migration_ledger
+        (run_id, legacy_post_id, source_hash, author_id, created_date, s3_version_id, write_id, status)
+       SELECT :run, legacy_post_id, source_hash, author_id, created_date, s3_version_id, write_id, 'skipped'
+       FROM migration_ledger WHERE run_id = :original
+       ON CONFLICT (run_id, legacy_post_id) DO NOTHING`,
+      { run, original },
+    );
+    await this.#execute(
+      `UPDATE migration_runs SET expected = (
+         SELECT count(*) FROM migration_ledger WHERE run_id = :run
+       ) WHERE run_id = :run`,
+      { run },
+    );
+  }
+
+  async recordRollback(
+    run: string,
+    original: string,
+    post: string,
+    status: 'restored' | 'skipped' | 'failed' | 'uncertain',
+  ) {
+    await this.#execute(
+      `WITH restored AS (
+         UPDATE migration_ledger SET rolled_back_at = now()
+         WHERE run_id = :original AND legacy_post_id = :post AND :status = 'restored'
+       )
+       UPDATE migration_ledger SET
+         status = CASE WHEN :status = 'restored' THEN 'imported'
+                       WHEN :status = 'skipped' AND status = 'imported' THEN status
+                       ELSE :status END,
+         updated_at = now()
+       WHERE run_id = :run AND legacy_post_id = :post`,
+      { run, original, post, status },
+    );
+  }
+}
+
+export function openLedger(spec?: TargetSpec) {
+  const connection = spec?.kind === 'aws' ? spec.ledger : undefined;
+  const resourceArn = connection?.cluster ?? process.env.MIGRATION_CLUSTER_ARN;
+  const secretArn = connection?.secret ?? process.env.MIGRATION_SECRET_ARN;
+  if (!resourceArn || !secretArn)
+    throw new LedgerUnavailable(
+      'Migration ledger unavailable. Configure the cluster and migration secret ARNs.',
+    );
+  return new MigrationLedger(
+    new DataApi(new RDSDataClient({ region: resourceArn.split(':')[3], maxAttempts: 1 }), {
+      resourceArn,
+      secretArn,
+      database: OWNER_DATABASE,
+    }),
+  );
+}

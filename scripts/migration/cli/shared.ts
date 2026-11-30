@@ -2,12 +2,7 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs, type ParseArgsConfig } from 'node:util';
 import { S3Client } from '@aws-sdk/client-s3';
-import {
-  LocalSnapshot,
-  S3SnapshotReader,
-  parseLocation,
-  type SnapshotReader,
-} from '../snapshot/store';
+import { LocalSnapshot, S3SnapshotReader, parseLocation } from '../snapshot/store';
 
 /**
  * The root package runs these tools through `npm --prefix migration`, which
@@ -74,7 +69,7 @@ export function isMain(moduleUrl: string): boolean {
 }
 
 /** A snapshot is a local folder or `s3://bucket/prefix/` (for example in the staging snapshot bucket). */
-export function openSnapshot(value: string, region?: string): SnapshotReader {
+export function openSnapshot(value: string, region?: string) {
   const loc = parseLocation(value.startsWith('s3://') ? value : userPath(value));
   if (loc.kind === 'local') return new LocalSnapshot(loc.dir);
   return new S3SnapshotReader(new S3Client({ region }), loc.bucket, loc.prefix);
