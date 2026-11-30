@@ -1,0 +1,33 @@
+Long Tweet revamp: new design, screenshots for review
+
+From master at 84e6f59401d04cb8c457c39c474da51f7d42d139,
+after PR #63 (https://github.com/ricokahler/longtweet.io/pull/63) was merged,
+taken with `npm run screenshots` against the local server. This set replaces
+review/screenshots-ac83e36. Since then: below 420px the signed-in masthead
+shows only Write beside the nameplate (my-posts at phone size).
+
+Sizes: phone is 390x844 at 2x (files are 780x1688), desktop is 1440x900 at 1x.
+Each screen comes in light and dark: <screen>.<phone|desktop>.<light|dark>.png
+
+Screens
+  home              Home page, signed out.
+  home-es           Home page in Spanish, signed out.
+  sign-in           Sign in: Continue with X, then a local account.
+  compose-write     New post, Write tab, with a saved draft.
+  compose-preview   New post, Preview tab, same draft, styled like the post page.
+  compose-write-es  New post, Write tab, interface and draft in Spanish.
+  post-reader       A published post as any reader sees it.
+  post-author       The same post as its author sees it: the dashed
+                    "This is your post" panel with Copy link, Share and Delete.
+  my-posts          My posts with a draft box and five posts (no counts).
+
+Data: seeded demo content only, nothing from a real database. The account is
+Rico's X handle and the post is his public 2020 post as adapted in
+scripts/seed-posts.ts (as in the design mockups). The other posts and the
+drafts are demo text from e2e/fixtures.ts. No user or post counts appear; the
+only numbers are dates, the "280 characters" in the home copy and the draft's
+own character count. Links show the local test address (127.0.0.1:4850)
+where production shows longtweet.io.
+
+Fonts: Noto Serif, Roboto and Roboto Mono (what Android shows). iPhone shows
+Iowan Old Style, Windows shows Palatino Linotype.
