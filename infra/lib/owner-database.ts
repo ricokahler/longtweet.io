@@ -78,13 +78,33 @@ export class OwnerDatabase extends Construct {
     const production = stage === 'production';
     const prefix = `LongTweet-${stage}`;
     const dbName = prefix.toLowerCase() + '-owner';
-    const network = new ec2.Vpc(this, 'Network', {
-      availabilityZones: [Fn.select(0, Fn.getAzs()), Fn.select(1, Fn.getAzs())],
-      natGateways: 0,
-      restrictDefaultSecurityGroup: false,
-      subnetConfiguration: [
-        { name: 'database', subnetType: ec2.SubnetType.PRIVATE_ISOLATED, cidrMask: 24 },
-      ],
+    // Select zones in CloudFormation. Starting from a Vpc L2 also reads the
+    // stack's AZ context, even with explicit zones, which needs AWS at synth.
+    const zones = [Fn.select(0, Fn.getAzs()), Fn.select(1, Fn.getAzs())];
+    const vpc = new ec2.CfnVPC(this, 'Network', {
+      cidrBlock: '10.44.0.0/16',
+      enableDnsSupport: true,
+      enableDnsHostnames: true,
+    });
+    const routeTable = new ec2.CfnRouteTable(this, 'IsolatedRoutes', { vpcId: vpc.ref });
+    const subnetIds = zones.map((availabilityZone, index) => {
+      const subnet = new ec2.CfnSubnet(this, `Subnet${index + 1}`, {
+        vpcId: vpc.ref,
+        availabilityZone,
+        cidrBlock: `10.44.${index}.0/24`,
+        mapPublicIpOnLaunch: false,
+      });
+      new ec2.CfnSubnetRouteTableAssociation(this, `IsolatedSubnetRoute${index + 1}`, {
+        subnetId: subnet.ref,
+        routeTableId: routeTable.ref,
+      });
+      return subnet.ref;
+    });
+    const network = ec2.Vpc.fromVpcAttributes(this, 'IsolatedNetwork', {
+      vpcId: vpc.ref,
+      availabilityZones: zones,
+      isolatedSubnetIds: subnetIds,
+      isolatedSubnetRouteTableIds: subnetIds.map(() => routeTable.ref),
     });
     const subnets = new rds.SubnetGroup(this, 'Subnets', {
       vpc: network,

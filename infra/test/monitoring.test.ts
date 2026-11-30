@@ -587,7 +587,11 @@ describe('monitorStack on the real app stack', () => {
     const template = Template.fromStack(stack);
 
     // Staging leaves the Route 53 health checks off to stay nearly free.
-    template.resourceCountIs('AWS::CloudWatch::Alarm', ALARM_IDS.length - HEALTH_ALARM_IDS.length);
+    // The owner intake and relay each add their own dead-letter alarm.
+    template.resourceCountIs(
+      'AWS::CloudWatch::Alarm',
+      ALARM_IDS.length - HEALTH_ALARM_IDS.length + 2,
+    );
     template.resourceCountIs('AWS::Route53::HealthCheck', 0);
     // The real function's 15 s timeout drives the duration alarm.
     const timeout = stack.fn.timeout?.toMilliseconds() ?? 0;
@@ -624,7 +628,7 @@ describe('monitorStack on the real app stack', () => {
     });
     const template = Template.fromStack(stack);
     template.resourceCountIs('AWS::Route53::HealthCheck', 2);
-    template.resourceCountIs('AWS::CloudWatch::Alarm', ALARM_IDS.length);
+    template.resourceCountIs('AWS::CloudWatch::Alarm', ALARM_IDS.length + 2);
   });
 });
 
