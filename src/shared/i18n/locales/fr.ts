@@ -309,5 +309,6 @@ export const fr: Catalog = {
   'errors.account_deleting': 'Ce compte est en cours de suppression. Réessayez dans un instant.',
   'errors.forbidden': "Cette requête n'est pas autorisée.",
   'errors.account_switched': 'Un autre compte s’est connecté, cet onglet s’est donc arrêté.',
+  'errors.maintenance': 'Le site est en cours de mise à jour. Réessayez dans quelques minutes.',
   'errors.network': 'Impossible de joindre le serveur. Vérifiez votre connexion et réessayez.',
 };

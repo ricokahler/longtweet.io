@@ -160,11 +160,23 @@ export class FsKeyValueStore implements KeyValueStore {
   readonly #root: string;
   readonly #now: () => number;
   readonly #queue: Queue;
+  readonly #readOnly: boolean;
 
-  constructor(root: string, now: () => number = Date.now) {
+  /**
+   * readOnly: never recovers, sweeps or writes anything; every write
+   * throws. Safe beside a running server or an unrecovered crash: reads see
+   * only files in place (each replaced by one rename), and an expired value
+   * reads as null without being deleted.
+   */
+  constructor(root: string, now: () => number = Date.now, options: { readOnly?: boolean } = {}) {
     this.#root = root;
     this.#now = now;
     this.#queue = queueFor(root);
+    this.#readOnly = options.readOnly === true;
+  }
+
+  #writable(): void {
+    if (this.#readOnly) throw new Error('This store was opened read-only');
   }
 
   #file(key: string): string {
@@ -178,7 +190,7 @@ export class FsKeyValueStore implements KeyValueStore {
   /** Every operation: alone in the queue, after recovery. */
   #run<T>(work: () => Promise<T>): Promise<T> {
     return this.#queue.run(async () => {
-      if (!this.#queue.recovered) {
+      if (!this.#readOnly && !this.#queue.recovered) {
         await this.#recover();
         this.#queue.recovered = true;
       }
@@ -275,11 +287,13 @@ export class FsKeyValueStore implements KeyValueStore {
   }
 
   async set<T>(key: string, value: T, options?: KvSetOptions): Promise<void> {
+    this.#writable();
     const file = this.#file(key);
     return this.#run(() => this.#replace(file, value, options));
   }
 
   async setIfAbsent<T>(key: string, value: T, options?: KvSetOptions): Promise<boolean> {
+    this.#writable();
     const file = this.#file(key);
     return this.#run(async () => {
       if (await this.#read(file)) return false;
@@ -302,6 +316,7 @@ export class FsKeyValueStore implements KeyValueStore {
     version: string,
     options?: KvSetOptions,
   ): Promise<boolean> {
+    this.#writable();
     const file = this.#file(key);
     return this.#run(async () => {
       const current = await this.#read(file);
@@ -312,6 +327,7 @@ export class FsKeyValueStore implements KeyValueStore {
   }
 
   async take<T>(key: string): Promise<T | null> {
+    this.#writable();
     const file = this.#file(key);
     return this.#run(async () => {
       const stored = await this.#read(file);
@@ -326,6 +342,7 @@ export class FsKeyValueStore implements KeyValueStore {
     value: T,
     options?: KvSetOptions,
   ): Promise<boolean> {
+    this.#writable();
     const file = this.#file(key);
     return this.#run(async () => {
       const current = await this.#read(file);
@@ -336,6 +353,7 @@ export class FsKeyValueStore implements KeyValueStore {
   }
 
   async deleteIfValue<T>(key: string, expected: T): Promise<boolean> {
+    this.#writable();
     const file = this.#file(key);
     return this.#run(async () => {
       const current = await this.#read(file);
@@ -346,6 +364,7 @@ export class FsKeyValueStore implements KeyValueStore {
   }
 
   async delete(key: string): Promise<void> {
+    this.#writable();
     const file = this.#file(key);
     return this.#run(() => fs.rm(file, { force: true }));
   }
@@ -394,6 +413,7 @@ export class FsKeyValueStore implements KeyValueStore {
    * lost connection to DynamoDB), and the next read shows all of it or none.
    */
   async transact(ops: KvTransactOp[], conditions: KvCondition[] = []): Promise<KvTransactResult> {
+    this.#writable();
     assertValidTransaction(ops, conditions);
     // Everything that can fail on its own is prepared before any write.
     const prepared = ops.map((op) => {
@@ -475,14 +495,55 @@ function parsePointer(raw: Buffer): string[] | null {
     : null;
 }
 
+/** The id a read-only store gives a blob still in an earlier layout (it has no version file). */
+export const EARLIER_LAYOUT_VERSION_ID = 'earlier-layout';
+
 export class FsBlobStore implements BlobStore {
   readonly #root: string;
   /** Writers go one at a time (readers need not: files are replaced by rename). */
   readonly #queue: Queue;
+  readonly #readOnly: boolean;
 
-  constructor(root: string) {
+  /**
+   * readOnly: writes nothing, ever; every write throws. A blob still in an
+   * earlier layout is read in memory, not converted.
+   */
+  constructor(root: string, options: { readOnly?: boolean } = {}) {
     this.#root = root;
     this.#queue = queueFor(root);
+    this.#readOnly = options.readOnly === true;
+  }
+
+  #writable(): void {
+    if (this.#readOnly) throw new Error('This store was opened read-only');
+  }
+
+  /** Read-only: a blob in an earlier layout (raw bytes plus an optional sidecar), parsed in memory. */
+  async #earlierLayout(key: string, raw: Buffer): Promise<BlobObject> {
+    const sidecarRaw = await readOrNull(`${this.#pointer(key)}.meta`);
+    let options: BlobPutOptions = {};
+    if (sidecarRaw) {
+      try {
+        options = JSON.parse(sidecarRaw.toString('utf8')) as BlobPutOptions;
+      } catch {
+        // An unreadable sidecar costs the content type, never the bytes.
+      }
+    }
+    return {
+      body: new Uint8Array(raw),
+      etag: md5Etag(raw),
+      versionId: EARLIER_LAYOUT_VERSION_ID,
+      metadata: options.metadata ?? {},
+      ...(options.contentType ? { contentType: options.contentType } : {}),
+      ...(options.cacheControl ? { cacheControl: options.cacheControl } : {}),
+    };
+  }
+
+  /** Read-only: the key's blob if it is still in an earlier layout, else null. */
+  async #earlierLayoutObject(key: string): Promise<BlobObject | null> {
+    if (!this.#readOnly) return null;
+    const raw = await readOrNull(this.#pointer(key));
+    return raw && !parsePointer(raw) ? this.#earlierLayout(key, raw) : null;
   }
 
   /** The pointer file of a key. */
@@ -628,6 +689,7 @@ export class FsBlobStore implements BlobStore {
   }
 
   async put(key: string, body: string | Uint8Array, options?: BlobPutOptions): Promise<void> {
+    this.#writable();
     await this.#queue.run(async () => {
       await this.#commit(key, await this.#versions(key), body, options);
     });
@@ -638,6 +700,7 @@ export class FsBlobStore implements BlobStore {
   }
 
   async delete(key: string): Promise<void> {
+    this.#writable();
     await this.#queue.run(async () => {
       const raw = await readOrNull(this.#pointer(key));
       // Nothing to convert first: an earlier layout's files go as they are.
@@ -653,10 +716,16 @@ export class FsBlobStore implements BlobStore {
     const pointer = this.#pointer(key);
     const raw = await readOrNull(pointer);
     if (!raw) return [];
-    return parsePointer(raw) ?? this.#queue.run(() => this.#versions(key));
+    const versions = parsePointer(raw);
+    if (versions) return versions;
+    // Read-only stores never convert (read() and listVersions() handle it first).
+    if (this.#readOnly) throw new Error(`${key} changed layout while being read`);
+    return this.#queue.run(() => this.#versions(key));
   }
 
   async read(key: string): Promise<BlobObject | null> {
+    const earlier = await this.#earlierLayoutObject(key);
+    if (earlier) return earlier;
     // No lock: if a writer removes the version between our two reads, the
     // pointer has already moved on, so read it again.
     for (let attempt = 0; attempt < 5; attempt++) {
@@ -670,6 +739,10 @@ export class FsBlobStore implements BlobStore {
 
   async listVersions(key: string): Promise<BlobVersionInfo[]> {
     assertValidKey(key);
+    const earlier = await this.#earlierLayoutObject(key);
+    if (earlier) {
+      return [{ versionId: earlier.versionId ?? '', current: true, metadata: earlier.metadata }];
+    }
     for (let attempt = 0; attempt < 5; attempt++) {
       const versions = await this.#versionsForRead(key);
       const objects = await Promise.all(versions.map((id) => this.#readVersion(key, id)));
@@ -687,6 +760,7 @@ export class FsBlobStore implements BlobStore {
   }
 
   async write(key: string, body: string | Uint8Array, options: BlobWriteOptions): Promise<boolean> {
+    this.#writable();
     return (await this.#conditionalCommit(key, body, options)) !== null;
   }
 
@@ -695,11 +769,13 @@ export class FsBlobStore implements BlobStore {
     body: string | Uint8Array,
     options: BlobWriteOptions = {},
   ): Promise<{ versionId: string } | null> {
+    this.#writable();
     const versionId = await this.#conditionalCommit(key, body, options);
     return versionId === null ? null : { versionId };
   }
 
   async deleteVersion(key: string, versionId: string): Promise<void> {
+    this.#writable();
     assertValidKey(key);
     // An id this store could never have made names no version: nothing to do.
     if (!BLOB_VERSION_ID_PATTERN.test(versionId)) return;
@@ -723,6 +799,7 @@ export class FsBlobStore implements BlobStore {
   }
 
   async deleteIfMatch(key: string, etag: string): Promise<boolean> {
+    this.#writable();
     return this.#queue.run(async () => {
       const versions = await this.#versions(key);
       const currentId = versions.at(-1);
@@ -734,9 +811,49 @@ export class FsBlobStore implements BlobStore {
   }
 }
 
-export function createFsStorage(dataDir: string, now?: () => number): Storage {
+/**
+ * readOnly: a view that changes nothing on disk, ever (no recovery, no
+ * conversion, every write throws). For tools that look at a data directory
+ * without holding its lock, such as a migration dry run.
+ */
+export function createFsStorage(
+  dataDir: string,
+  now?: () => number,
+  options: { readOnly?: boolean } = {},
+): Storage {
   return {
-    kv: new FsKeyValueStore(path.join(dataDir, 'kv'), now),
-    blobs: new FsBlobStore(path.join(dataDir, 'blobs')),
+    kv: new FsKeyValueStore(path.join(dataDir, 'kv'), now, options),
+    blobs: new FsBlobStore(path.join(dataDir, 'blobs'), options),
   };
+}
+
+/**
+ * What the key-value store's recovery would act on at its first use, as
+ * paths relative to dataDir: every file under kv/@tx (transactions, applied
+ * or not), staged, transaction and temp files, and lock directories of
+ * earlier versions of this adapter. Only reads directories.
+ */
+export async function fsRecoveryPending(dataDir: string): Promise<string[]> {
+  const kvRoot = path.join(dataDir, 'kv');
+  const found: string[] = [];
+  const list = (dir: string) =>
+    fs.readdir(dir, { withFileTypes: true }).catch((error: unknown) => {
+      if (isErrno(error, 'ENOENT')) return [];
+      throw error;
+    });
+  const walk = async (dir: string): Promise<void> => {
+    for (const entry of await list(dir)) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        if (dir === kvRoot && entry.name === '@tx') {
+          for (const tx of await list(full)) found.push(path.join(full, tx.name));
+        } else if (entry.name.endsWith('.lock')) found.push(full);
+        else await walk(full);
+      } else if (/\.(staged|tx|tmp)$/.test(entry.name)) {
+        found.push(full);
+      }
+    }
+  };
+  await walk(kvRoot);
+  return found.map((file) => path.relative(dataDir, file)).sort();
 }

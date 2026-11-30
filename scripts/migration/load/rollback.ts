@@ -1,0 +1,349 @@
+// Undoes one migration run, one unit (a post, a legacy file, a user) at a
+// time, newest write first within each unit. Users come last.
+//
+// Key-value records: acts only if the key still carries that write's id
+// (the `_migration` marker). The run created the key: delete it; the run
+// replaced it: put the previous value back (from backups/). Each step is
+// conditional on exactly the value just read, and fenced on the rollback's
+// own migration lock. A key another run or the app wrote since is kept; a
+// key deleted since stays deleted (rollback never recreates one); a key that
+// still has this run's id but different content (the app edited it and kept
+// the field) is kept unless `includeChanged`.
+//
+// Blobs: the bucket is versioned and every write's version id is journaled,
+// so rollback deletes exactly that version. The previous version becomes
+// current again; a later write by anyone else, even with the same bytes, is
+// its own version and stays current. For a write whose outcome was never
+// journaled (or was journaled as not applied), the key's versions are
+// searched for this write's id, so a write that did land is still found,
+// even under a later one. A "null" version id is never deleted.
+//
+// A post is one unit. Every key of it (record, index entry, body, page)
+// follows its record: the unit is undone only while the record still
+// carries one of this run's write ids (or the post is gone). If a later run
+// re-claimed the post, the whole post is that run's: roll that run back
+// first.
+//
+// Old versions expire 30 days after they stop being current. Before it
+// changes anything in a post, rollback checks every blob this run replaced,
+// current or not: the version right below ours must be exactly the one read
+// just before the write (journaled), and the run must have confirmed that
+// right after it. If not, the whole post is refused, reported, and the
+// command exits 3.
+//
+// A user (record and handle) is kept while any post still on the stack
+// belongs to them: posts of other runs, the app's, or this run's posts that
+// were kept. Legacy site files are append-only and never deleted.
+//
+// A blob version is deleted only if it carries this run's write id, with
+// the lease and the fenced lock checked immediately before the DELETE.
+
+import { readBackup, type JournalEntry } from './journal';
+import { deleteVersionChecked } from './load';
+import type { RunLock } from './lock';
+import type { RunManifest } from './run-manifest';
+import { postRecordKey, userPostsPrefix } from '../target/model';
+import {
+  isAddressableVersion,
+  kvContentHash,
+  kvWriteId,
+  type BlobVersionInfo,
+  type MigrationStore,
+} from './store';
+
+export interface KeyRef {
+  store: 'kv' | 'blob';
+  key: string;
+}
+
+export interface RollbackResult {
+  /** Keys the run created, now deleted. */
+  deleted: KeyRef[];
+  /** Keys the run replaced, now holding their previous value again. */
+  restored: KeyRef[];
+  /** Keys gone already (deleted since the run, or the write never happened). Never recreated. */
+  alreadyGone: KeyRef[];
+  /** Keys whose current value is someone else's (or whose post another run claimed since). Kept. */
+  notThisRun: KeyRef[];
+  /** Keys with this run's write id but other content (edited since). Kept unless includeChanged. */
+  changedSinceRun: KeyRef[];
+  /** Keys that changed while rolling back. Kept. */
+  conflicts: KeyRef[];
+  /** Keys of units that cannot be undone exactly (an expired earlier version, a "null" version id). Kept. */
+  refused: (KeyRef & { reason: string })[];
+  /** A user's record and handle, kept because posts still on the stack belong to them. */
+  stillUsed: KeyRef[];
+  /** Legacy site files: append-only, never deleted. */
+  appendOnly: KeyRef[];
+}
+
+export interface RollbackOptions {
+  target: MigrationStore;
+  dryRun?: boolean;
+  includeChanged?: boolean;
+  /** The migration lock: checked before every change, and every KV change is fenced on it. */
+  lock?: RunLock;
+}
+
+interface UnitEntries {
+  unit: string;
+  kind: JournalEntry['unitKind'];
+  /** Newest first. */
+  entries: JournalEntry[];
+}
+
+interface Pass {
+  manifest: RunManifest;
+  opts: RollbackOptions;
+  result: RollbackResult;
+  /** A dry run changes nothing: what each KV key would hold by now. */
+  simulated: Map<string, unknown>;
+  /** Keys already reported as kept: a post's commit kept its record. */
+  settled: Set<string>;
+}
+
+const refOf = (e: JournalEntry): KeyRef => ({ store: e.store, key: e.key });
+
+/** The keys of a unit whose writes may have landed (a "not applied" one is only searched for), each once. */
+function unitKeys(entries: readonly JournalEntry[]): KeyRef[] {
+  const seen = new Map<string, KeyRef>();
+  for (const e of entries) {
+    if (e.status !== 'not-applied') seen.set(`${e.store}:${e.key}`, refOf(e));
+  }
+  return [...seen.values()];
+}
+
+const isTombstone = (value: unknown) =>
+  value !== null && typeof value === 'object' && (value as { deleted?: unknown }).deleted === true;
+
+export async function rollback(
+  manifest: RunManifest,
+  opts: RollbackOptions,
+): Promise<RollbackResult> {
+  const result: RollbackResult = {
+    deleted: [],
+    restored: [],
+    alreadyGone: [],
+    notThisRun: [],
+    changedSinceRun: [],
+    conflicts: [],
+    refused: [],
+    stillUsed: [],
+    appendOnly: [],
+  };
+  const pass: Pass = { manifest, opts, result, simulated: new Map(), settled: new Set() };
+
+  // 'not-applied' entries are looked at too: the answer was "the condition
+  // failed", and the search below is what proves nothing of ours is there.
+  const units = new Map<string, UnitEntries>();
+  for (const e of manifest.entries) {
+    if (e.status === 'reverted') continue;
+    const id = `${e.unitKind}:${e.unit}`;
+    let u = units.get(id);
+    if (!u) units.set(id, (u = { unit: e.unit, kind: e.unitKind, entries: [] }));
+    u.entries.push(e);
+  }
+  const newestFirst = [...units.values()]
+    .map((u) => ({ ...u, entries: [...u.entries].sort((a, b) => b.seq - a.seq) }))
+    .sort((a, b) => (b.entries[0]?.seq ?? 0) - (a.entries[0]?.seq ?? 0));
+
+  for (const u of newestFirst) if (u.kind !== 'user') await rollbackUnit(u, pass);
+  for (const u of newestFirst) if (u.kind === 'user') await rollbackUser(u, pass);
+  return result;
+}
+
+function read(pass: Pass, key: string): Promise<unknown> {
+  return pass.simulated.has(key)
+    ? Promise.resolve(pass.simulated.get(key))
+    : pass.opts.target.kvGet(key);
+}
+
+/** A post or a legacy file. */
+async function rollbackUnit(u: UnitEntries, pass: Pass): Promise<void> {
+  const { opts, result } = pass;
+  if (u.kind === 'file') {
+    // Legacy site files are append-only: shared, immutable and public. Left
+    // behind, one is harmless; deleted, it could break a post that uses it.
+    result.appendOnly.push(...unitKeys(u.entries));
+    return;
+  }
+  // First, from the journal alone: a write of this post with no outcome may
+  // have landed, whatever the target shows now. The whole post is refused
+  // before anything is read or listed, so no error elsewhere can hide it.
+  const unresolved = u.entries.filter((e) => e.status === 'ambiguous');
+  if (unresolved.length > 0) {
+    const reason = `${u.kind} ${u.unit} refused as a whole: ${unresolved
+      .map(
+        (e) =>
+          `${e.store} ${e.key}: this run's write has no outcome in the journal, so it may have landed`,
+      )
+      .join('; ')}`;
+    result.refused.push(...unitKeys(u.entries).map((ref) => ({ ...ref, reason })));
+    return;
+  }
+  if (u.kind === 'post') {
+    // Every key of the post follows its record (the claim on the id).
+    const recordKey = postRecordKey(u.unit);
+    const record = await read(pass, recordKey);
+    if (record !== null && !isTombstone(record)) {
+      const ours = u.entries.find(
+        (e) => e.store === 'kv' && e.key === recordKey && e.writeId === kvWriteId(record),
+      );
+      if (!ours) {
+        // A later run claimed the post, or the app owns the id: all of it is theirs.
+        result.notThisRun.push(...unitKeys(u.entries));
+        return;
+      }
+      if (kvContentHash(record) !== ours.sha256 && !opts.includeChanged) {
+        result.changedSinceRun.push(...unitKeys(u.entries));
+        return;
+      }
+    }
+  }
+
+  // Before changing anything: can every blob of the unit be undone exactly?
+  const versions = new Map<string, BlobVersionInfo[]>();
+  const problems: string[] = [];
+  for (const e of u.entries) {
+    if (e.store !== 'blob') continue;
+    const listed = await opts.target.blobVersions(e.key);
+    versions.set(e.key, listed);
+    if (e.versionId !== undefined && !isAddressableVersion(e.versionId)) {
+      problems.push(
+        `${e.key} was journaled with version id "${e.versionId}", which names no single version`,
+      );
+      continue;
+    }
+    const at = listed.findIndex((v) => isOurs(e, v));
+    const ours = listed[at];
+    if (!ours) continue;
+    if (!isAddressableVersion(ours.versionId)) {
+      problems.push(
+        `${e.key}: this run's version has id "${ours.versionId}", which names no single version`,
+      );
+      continue;
+    }
+    // For every blob this run replaced, current or not: the version right
+    // below ours must be exactly the one that was current before the write.
+    if (e.previous) {
+      const predecessor = e.predecessorVersionId ?? e.previous.versionId;
+      const below = listed[at + 1]?.versionId;
+      if (e.predecessorUnconfirmed) {
+        problems.push(
+          `${e.key}: the version below this run's was not the one read before the write, so it cannot be undone exactly`,
+        );
+      } else if (!predecessor || below !== predecessor) {
+        problems.push(
+          `${e.key}: the version this run replaced (${predecessor ?? 'unknown'}) no longer exists right below ours (old versions expire after 30 days); deleting ours would not bring it back`,
+        );
+      }
+    }
+  }
+  if (problems.length > 0) {
+    const reason = `${u.kind} ${u.unit} refused as a whole: ${problems.join('; ')}`;
+    result.refused.push(...unitKeys(u.entries).map((ref) => ({ ...ref, reason })));
+    return;
+  }
+
+  for (const e of u.entries) {
+    opts.lock?.assertHeld();
+    if (e.store === 'kv') await rollbackKv(e, pass);
+    else await rollbackBlob(e, versions.get(e.key) ?? [], pass);
+  }
+}
+
+/** A user's record and handle: kept while any post still on the stack belongs to them. */
+async function rollbackUser(u: UnitEntries, pass: Pass): Promise<void> {
+  const prefix = userPostsPrefix(u.unit);
+  for (const key of await pass.opts.target.kvList(prefix)) {
+    const post = await read(pass, postRecordKey(key.slice(prefix.length)));
+    if (post !== null && !isTombstone(post)) {
+      pass.result.stillUsed.push(...unitKeys(u.entries));
+      return;
+    }
+  }
+  for (const e of u.entries) {
+    pass.opts.lock?.assertHeld();
+    await rollbackKv(e, pass);
+  }
+}
+
+async function rollbackKv(e: JournalEntry, pass: Pass): Promise<void> {
+  const { manifest, opts, result } = pass;
+  const ref = refOf(e);
+  // A post's commit replaced this run's own "publishing" claim: it is a step
+  // on the way, and the claim's entry (undone next) reports the key, unless
+  // the commit's own outcome already settled it.
+  const ownClaim = e.previous?.writeId?.startsWith(`${manifest.header.runId}:`) === true;
+  const settled = `${e.store}:${e.key}`;
+  if (pass.settled.has(settled)) return;
+  const cur = await read(pass, e.key);
+  if (kvWriteId(cur) !== e.writeId) {
+    // Not ours: never written, deleted since, or written by someone else.
+    if (e.status === 'not-applied' || ownClaim) return;
+    (cur === null ? result.alreadyGone : result.notThisRun).push(ref);
+    return;
+  }
+  if (kvContentHash(cur) !== e.sha256 && !opts.includeChanged) {
+    result.changedSinceRun.push(ref);
+    pass.settled.add(settled);
+    return;
+  }
+  let previous: unknown = null;
+  if (e.previous !== null) {
+    if (!e.previous.backup) throw new Error(`no backup recorded for ${e.key}`);
+    const bytes = await readBackup(manifest.dir, e.previous.backup);
+    previous = JSON.parse(bytes.toString('utf8'));
+    if (kvContentHash(previous) !== e.previous.sha256) {
+      throw new Error(`backup for ${e.key} is corrupt`);
+    }
+  }
+  const done = () => {
+    if (!ownClaim) (e.previous ? result.restored : result.deleted).push(ref);
+  };
+  if (opts.dryRun) {
+    pass.simulated.set(e.key, previous);
+    done();
+    return;
+  }
+  const fence = opts.lock?.fence;
+  const ok =
+    e.previous === null
+      ? await opts.target.kvDeleteIf(e.key, cur, { fence })
+      : await opts.target.kvReplace(e.key, cur, previous, { fence });
+  if (!ok) {
+    result.conflicts.push(ref);
+    pass.settled.add(settled);
+  } else done();
+}
+
+/**
+ * Our version: the one journaled (or, without an outcome, found by this
+ * write's id), and only if it carries this write's id: a version is never
+ * deleted unless its lt-write-id is this run's own.
+ */
+function isOurs(e: JournalEntry, v: BlobVersionInfo): boolean {
+  return v.writeId === e.writeId && (e.versionId === undefined || v.versionId === e.versionId);
+}
+
+async function rollbackBlob(
+  e: JournalEntry,
+  versions: readonly BlobVersionInfo[],
+  pass: Pass,
+): Promise<void> {
+  const { opts, result } = pass;
+  const ref = refOf(e);
+  const ours = versions.find((v) => isOurs(e, v));
+  if (!ours) {
+    // Never landed, or already removed.
+    if (e.status !== 'not-applied') result.alreadyGone.push(ref);
+    return;
+  }
+  if (!opts.dryRun) {
+    // The lease and the fenced lock, checked immediately before the DELETE.
+    await deleteVersionChecked(opts.target, e.key, ours.versionId, opts.lock);
+  }
+  // Under a later write by someone else, ours only leaves the history.
+  if (!ours.current) result.notThisRun.push(ref);
+  else (e.previous ? result.restored : result.deleted).push(ref);
+}

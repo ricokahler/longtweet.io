@@ -612,6 +612,12 @@ export interface SweepOptions {
   budgetMs?: number;
   /** A monotonic clock in milliseconds. */
   clock?: () => number;
+  /**
+   * Asked only when there are jobs, before any is touched. True means "not
+   * now" (a migration is writing): the sweep changes nothing, not even its
+   * cursor, and reports the jobs as deferred.
+   */
+  standDown?: () => Promise<boolean>;
 }
 
 export interface SweepResult {
@@ -627,6 +633,8 @@ export interface SweepResult {
   oldestOpenSeconds: number;
   /** Error class names of the failed runs (no messages: they could hold personal data). */
   failures: string[];
+  /** Set when standDown said "not now". */
+  stoodDown?: boolean;
 }
 
 export const SWEEP_DEFAULTS = {
@@ -670,6 +678,17 @@ export async function sweepDeletions(
   });
   if (page.keys.length === 0 && cursor) {
     page = await kv.listPage(DELETIONS_PREFIX, { limit: settings.scanLimit });
+  }
+  if (page.keys.length > 0 && options.standDown && (await options.standDown())) {
+    return {
+      finished: 0,
+      pending: 0,
+      failed: 0,
+      deferred: page.keys.length,
+      oldestOpenSeconds: 0,
+      failures: [],
+      stoodDown: true,
+    };
   }
   if (page.next) await kv.set<SweepCursor>(SWEEP_CURSOR_KEY, { after: page.next });
   else if (cursor) await kv.delete(SWEEP_CURSOR_KEY);

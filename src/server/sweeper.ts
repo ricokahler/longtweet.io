@@ -6,6 +6,7 @@ import {
   type SweepResult,
 } from './accounts';
 import type { Logger } from './logger';
+import { MIGRATION_LOCK_KEY } from './maintenance';
 import { withdrawStalePublishes, type StalePublishResult } from './posts/store';
 
 // The scheduled job that finishes account deletions (see accounts.ts) and
@@ -46,10 +47,18 @@ export async function runDeletionSweep(
   const durationMs = () => Math.round(performance.now() - started);
   let result: FullSweepResult;
   try {
-    const deletions = await sweepDeletions(stores, now, options);
+    // While a migration of the 2020 posts is writing (see maintenance.ts),
+    // both parts of the sweep stand down and leave their work for the next
+    // one. The lock is only looked up when there is work, so an idle sweep
+    // costs the same as before.
+    let migrating: Promise<boolean> | undefined;
+    const standDown = () =>
+      (migrating ??= stores.kv.get(MIGRATION_LOCK_KEY).then((lock) => lock !== null));
+    const deletions = await sweepDeletions(stores, now, { standDown, ...options });
     const stalePublishes = await withdrawStalePublishes(stores, now, {
       limit: STALE_PUBLISH_SCAN,
       onWithdrawn: (authorId, postId) => abortPublish(stores.kv, authorId, postId),
+      standDown,
     });
     result = { ...deletions, stalePublishes };
   } catch (error) {
@@ -74,6 +83,7 @@ export async function runDeletionSweep(
       oldestOpenSeconds: result.oldestOpenSeconds,
       stalePublishesWithdrawn: result.stalePublishes.withdrawn,
       stalePublishesFailed: result.stalePublishes.failed,
+      ...(result.stoodDown || result.stalePublishes.stoodDown ? { skipped: 'migration' } : {}),
       ...(failures.length > 0 ? { failures: failures.join(',') } : {}),
       durationMs: durationMs(),
     },

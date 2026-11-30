@@ -36,6 +36,7 @@ import {
 import type { CdnInvalidator } from './cdn';
 import type { AppConfig } from './config';
 import { ApiError } from './errors';
+import { createMigrationGate, MIGRATION_RETRY_AFTER_SECONDS } from './maintenance';
 import { LocalExportStore, type ExportStore } from './exports';
 import {
   defaultRandomBytes,
@@ -314,6 +315,15 @@ export function createApp(deps: AppDeps): Hono<AppEnv> {
     }
   }
 
+  // While a migration holds its lock, routes that write posts answer 503.
+  const migrationRunning = createMigrationGate(kv, now);
+  const noMigration: MiddlewareHandler<AppEnv> = async (_c, next) => {
+    if (await migrationRunning()) {
+      throw new ApiError(503, 'maintenance', MIGRATION_RETRY_AFTER_SECONDS);
+    }
+    await next();
+  };
+
   async function limitAuth(c: Context): Promise<void> {
     const ip = requestInfo(c).ip;
     const bucket = `auth/${sha256Hex(ip).slice(0, 32)}`;
@@ -540,7 +550,7 @@ export function createApp(deps: AppDeps): Hono<AppEnv> {
   // does one slice of the work. 202 with Retry-After means "call again"
   // (publishes still in flight, or more posts than one slice); if the owner
   // never does, the scheduled sweeper finishes the job.
-  app.delete('/api/me', requireUser({ allowDeleting: true }), async (c) => {
+  app.delete('/api/me', requireUser({ allowDeleting: true }), noMigration, async (c) => {
     const user = c.get('user');
     await requestDeletion(kv, user, now);
     const started = monotonic();
@@ -608,7 +618,7 @@ export function createApp(deps: AppDeps): Hono<AppEnv> {
     return c.json({ posts: posts.map((post) => toSummary(post, siteUrl)) });
   });
 
-  app.post('/api/posts', postBody, signedIn, async (c) => {
+  app.post('/api/posts', postBody, signedIn, noMigration, async (c) => {
     const user = c.get('user');
     const limit = await rateLimiter.hit(`posts/${user.id}`, config.limits.postsPerHour, HOUR_MS);
     if (!limit.allowed) throw new ApiError(429, 'rate_limited', limit.retryAfterSeconds);
@@ -676,7 +686,7 @@ export function createApp(deps: AppDeps): Hono<AppEnv> {
     throw new Error('Could not allocate a post id');
   });
 
-  app.delete('/api/posts/:id', signedIn, async (c) => {
+  app.delete('/api/posts/:id', signedIn, noMigration, async (c) => {
     const id = c.req.param('id');
     const post = isPostId(id) ? await getPost(kv, id) : null;
     // Someone else's post looks exactly like a missing one (404, never 403).

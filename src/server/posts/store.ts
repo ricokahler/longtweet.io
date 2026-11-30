@@ -321,6 +321,8 @@ export interface StalePublishResult {
   cleared: number;
   failed: number;
   failures: string[];
+  /** Set when standDown said "not now". */
+  stoodDown?: boolean;
 }
 
 /**
@@ -333,7 +335,12 @@ export interface StalePublishResult {
 export async function withdrawStalePublishes(
   stores: PostStores & { cdn: CdnInvalidator },
   now: () => number,
-  options: { limit: number; onWithdrawn?: (authorId: string, postId: string) => Promise<void> },
+  options: {
+    limit: number;
+    onWithdrawn?: (authorId: string, postId: string) => Promise<void>;
+    /** Asked only when there are markers, before anything is touched; true means "not now". */
+    standDown?: () => Promise<boolean>;
+  },
 ): Promise<StalePublishResult> {
   const { kv, blobs, cdn } = stores;
   const cursorKey = 'sweeps/publishing';
@@ -344,6 +351,9 @@ export async function withdrawStalePublishes(
   });
   if (page.keys.length === 0 && cursor)
     page = await kv.listPage(PUBLISHING_PREFIX, { limit: options.limit });
+  if (page.keys.length > 0 && options.standDown && (await options.standDown())) {
+    return { withdrawn: 0, cleared: 0, failed: 0, failures: [], stoodDown: true };
+  }
   if (page.next) await kv.set(cursorKey, { after: page.next });
   else if (cursor) await kv.delete(cursorKey);
 
