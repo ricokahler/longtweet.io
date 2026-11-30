@@ -240,7 +240,9 @@ test('my posts lists, downloads, keeps the draft, and signs out', async ({ page 
     const text = texts.find((t) => t.includes(`title: "${title}"`));
     expect(text, title).toBeDefined();
     expect(text).toContain('lang: "en"');
-    expect(text).toMatch(/url: "http:\/\/127\.0\.0\.1:\d+\/[A-Za-z0-9_-]{9}"/);
+    const exported = new URL(/^url: "([^"]+)"$/m.exec(text ?? '')?.[1] ?? 'about:blank');
+    expect(exported.origin).toBe(E2E_BASE_URL);
+    expect(exported.pathname).toMatch(/^\/[A-Za-z0-9_-]{9}$/);
     expect(text?.trimEnd().endsWith(`Body of ${title}.`)).toBe(true);
   }
 

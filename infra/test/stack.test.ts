@@ -769,11 +769,16 @@ describe('CloudFront', () => {
     });
   });
 
-  it('keeps CloudFormation-generated secret names and tags them with the stage', () => {
+  it('uses a stage name for enrollment and tags all three secrets', () => {
     const secrets = Object.values(resourcesOfType(template, 'AWS::SecretsManager::Secret'));
     expect(secrets).toHaveLength(3);
     for (const secret of secrets) {
-      expect(secret.Properties.Name).toBeUndefined();
+      if (String(secret.Properties.Description).includes('owner passkey')) {
+        expect(secret.Properties.Name).toBe('LongTweet-staging-admin-enrollment');
+        expect(secret.Properties.GenerateSecretString).toMatchObject({ PasswordLength: 48 });
+      } else {
+        expect(secret.Properties.Name).toBeUndefined();
+      }
       expect(secret.Properties.Tags).toContainEqual({ Key: 'longtweet:stage', Value: 'staging' });
     }
     const production = synth(stageConfig('production')).template;

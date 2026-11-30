@@ -443,12 +443,7 @@ describe('GitHubOidcStack', () => {
     const pinned = boundary(synthStage('production', { domain: DOMAIN, pins: PINS }), 'production');
 
     it('allows only stage resources, lists and creates, and service keys through their service', () => {
-      expect(onStar(pinned)).toEqual(['DashboardTraffic', 'ListAndCreate', 'ServiceKeys']);
-      expect(statement(pinned, 'DashboardTraffic')).toMatchObject({
-        Action: 'cloudwatch:GetMetricData',
-        Resource: '*',
-        Condition: { StringEquals: { 'aws:RequestedRegion': 'us-east-1' } },
-      });
+      expect(onStar(pinned)).toEqual(['ListAndCreate', 'ServiceKeys']);
       expect(statement(pinned, 'DashboardBilling')).toMatchObject({
         Action: 'ce:GetCostAndUsage',
         Resource: `arn:aws:billing::${ACCOUNT}:billingview/*`,
@@ -459,7 +454,7 @@ describe('GitHubOidcStack', () => {
         // Every ARN names the stage, a pinned id, or the app's secret or
         // layer names. No type-wide or account-wide resource.
         expect(arn).toMatch(
-          /LongTweet-?produc|longtweet-production|longtweet\/production|cdk-bootstrap|AwsCliLayer|(Origin|State|AdminEnrollment)Secret|E[12]ABCDEFGHIJKL|a1b2c3d4e5|healthcheck\/1{8}|(cache|origin-request|response-headers)-policy\/1{8}/,
+          /LongTweet-?produc|longtweet-production|longtweet\/production|cdk-bootstrap|AwsCliLayer|(Origin|State)Secret|E[12]ABCDEFGHIJKL|a1b2c3d4e5|healthcheck\/1{8}|(cache|origin-request|response-headers)-policy\/1{8}/,
         );
       }
       // The untaggable CloudFront parts can be read by type, never changed.
@@ -472,15 +467,17 @@ describe('GitHubOidcStack', () => {
           'arn:aws:s3:::longtweet-production-sitebucket-abc/posts/x',
         ),
       ).toBe(true);
-      // The same lists and creates as the execution policy, nothing wider.
-      expect(actions(statement(pinned, 'ListAndCreate'))).toEqual(
-        actions(
+      // The boundary also allows the API's metrics read. The deploy role
+      // has no identity grant for it.
+      expect(actions(statement(pinned, 'ListAndCreate'))).toEqual([
+        ...actions(
           statement(
             execution(synthStage('production', { pins: PINS }), 'production'),
             'ListAndCreate',
           ),
         ),
-      );
+        'cloudwatch:GetMetricData',
+      ]);
       expect(statement(pinned, 'ServiceKeys').Condition).toEqual({
         StringEquals: {
           'kms:ViaService': ['dynamodb.us-east-1.amazonaws.com', 'ssm.us-east-1.amazonaws.com'],
@@ -563,7 +560,6 @@ describe('GitHubOidcStack', () => {
       const bootstrap = boundary(synthStage('staging'), 'staging');
       expect(onStar(bootstrap)).toEqual([
         'CreateTaggedForStage',
-        'DashboardTraffic',
         'ListAndCreate',
         'ServiceKeys',
         'TaggedForStage',
@@ -749,7 +745,9 @@ describe('stage stacks deployed through GitHub Actions', () => {
     for (const stage of ['staging', 'production']) {
       const { template } = stageStack(stage);
       const policy = execution(synthStage(stage), stage);
-      const body = template.toJSON() as { Resources: Record<string, { Type: string }> };
+      const body = template.toJSON() as {
+        Resources: Record<string, { Type: string; Properties?: { Name?: string } }>;
+      };
       // CloudFront Functions are named by CDK; the patterns must match them.
       const patterns = resources(statement(policy, 'StageCloudFrontFunctions'));
       const functions = propsOf<{ Name: string }>(template, 'AWS::CloudFront::Function');
@@ -773,7 +771,8 @@ describe('stage stacks deployed through GitHub Actions', () => {
           ).toBe(true);
         }
         if (r.Type === 'AWS::SecretsManager::Secret') {
-          const arn = `arn:aws:secretsmanager:us-east-1:${ACCOUNT}:secret:${logicalId}-AbCdEfGhIjKl-a1B2c3`;
+          const name = r.Properties?.Name ?? `${logicalId}-AbCdEfGhIjKl`;
+          const arn = `arn:aws:secretsmanager:us-east-1:${ACCOUNT}:secret:${name}-a1B2c3`;
           expect(
             secrets.some((p) => arnMatches(p, arn)),
             logicalId,

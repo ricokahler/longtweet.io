@@ -523,7 +523,7 @@ export function stageScope(options: {
       : [`arn:${P}:route53:::healthcheck/*`],
     // CloudFormation names secrets after their logical ids or gives them the
     // stack prefix. The execution policy also requires the stage tag.
-    secrets: ['OriginSecret*', 'StateSecret*', 'AdminEnrollmentSecret*', `${stack}-*`].map(
+    secrets: ['OriginSecret*', 'StateSecret*', `${stack}-*`].map(
       (name) => `arn:${P}:secretsmanager:${region}:${A}:secret:${name}`,
     ),
     distribution: `${cf}distribution/${pins ? pins.distributionId : '*'}`,
@@ -902,20 +902,19 @@ export function boundaryStatements(scope: StageScope): iam.PolicyStatement[] {
             conditions: scope.taggedRequest,
           }),
         ]),
-    statement({ sid: 'ListAndCreate', actions: LIST_AND_CREATE, resources: ['*'] }),
-    ...(scope.pinned ? [readCloudFrontParts(scope)] : []),
+    // GetMetricData has no resource-level scope. The API policy selects
+    // us-east-1 and the dashboard queries the configured distribution.
     statement({
-      sid: 'DashboardTraffic',
-      actions: ['cloudwatch:GetMetricData'],
+      sid: 'ListAndCreate',
+      actions: [...LIST_AND_CREATE, 'cloudwatch:GetMetricData'],
       resources: ['*'],
-      conditions: { StringEquals: { 'aws:RequestedRegion': 'us-east-1' } },
     }),
-    // The API's identity policy chooses one view only when cost is enabled.
+    ...(scope.pinned ? [readCloudFrontParts(scope)] : []),
+    // The API policy grants one view in us-east-1 when cost is enabled.
     statement({
       sid: 'DashboardBilling',
       actions: ['ce:GetCostAndUsage'],
       resources: [`arn:${P}:billing::${A}:billingview/*`],
-      conditions: { StringEquals: { 'aws:RequestedRegion': 'us-east-1' } },
     }),
     // The site deploy helper and Lambda read build output from the CDK
     // bootstrap bucket.

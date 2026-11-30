@@ -169,6 +169,7 @@ export class LongTweetStack extends Stack {
     });
 
     const adminEnrollment = new secretsmanager.Secret(this, 'AdminEnrollmentSecret', {
+      secretName: `LongTweet-${stage}-admin-enrollment`,
       description: `Long Tweet ${stage}: one-time owner passkey enrollment token`,
       generateSecretString: { passwordLength: 48, excludePunctuation: true },
       removalPolicy: destroy ? RemovalPolicy.DESTROY : RemovalPolicy.RETAIN,
