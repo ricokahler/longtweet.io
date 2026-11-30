@@ -225,6 +225,9 @@ function start(): void {
       credentials: 'omit',
     }).then(
       (response) => {
+        // A late answer for a session this browser has left (signed out, or
+        // another account signed in) is dropped: the controls are gone.
+        if (readSession()?.token !== session.token) return;
         // Gone either way: deleted now, or already deleted elsewhere.
         if (response.ok || response.status === 404) {
           location.assign('/posts?deleted');
@@ -234,6 +237,7 @@ function start(): void {
         showError(s[response.status === 401 ? 'errors.unauthorized' : 'errors.internal']);
       },
       () => {
+        if (readSession()?.token !== session.token) return;
         setBusy(false);
         showError(s['errors.network']);
       },

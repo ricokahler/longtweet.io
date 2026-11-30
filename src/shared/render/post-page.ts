@@ -9,7 +9,7 @@ import type { PostContent, PostRecord } from '../types';
 import { renderMarkdown } from './markdown';
 import { sanitizeBodyHtml } from './sanitize';
 import { postCss } from './post-css';
-import { escapeHtml, textDirection, truncateEscaped } from './text';
+import { escapeHtml, escapeText, textDirection, truncateEscaped } from './text';
 
 /**
  * Link previews show about two lines of description and one of title (X
@@ -185,7 +185,8 @@ export function renderPostPage({ post, content, siteUrl, siteName }: RenderPostP
     '<meta name=viewport content="width=device-width,initial-scale=1">',
     // Referrer-Policy: no-referrer comes as a header with every response.
     '<meta name="robots" content="noindex, nofollow">',
-    `<title>${escapeHtml(pageTitle)}</title>`,
+    // The title is element content: only & < and > are escaped there.
+    `<title>${escapeText(pageTitle)}</title>`,
     // Link previews need only a title, a description and the card type (X
     // reads the og: tags when there is no twitter: one). One tag serves both
     // readers of the description.
@@ -198,7 +199,7 @@ export function renderPostPage({ post, content, siteUrl, siteName }: RenderPostP
     `<header${chromeLang}>${nameplateHtml(siteName)}`,
     `<a class=b href=/compose>${escapeHtml(t('post.write'))}</a></header>`,
     `<main data-author="${escapeHtml(post.authorId)}">`,
-    title ? `<h1>${escapeHtml(title)}</h1>` : '',
+    title ? `<h1>${escapeText(title)}</h1>` : '',
     `<p class=by${chromeLang}>${bylineHtml(t, post, date)}</p>`,
     `<article>${body}</article></main>`,
     `<footer${chromeLang}><p class=s>`,

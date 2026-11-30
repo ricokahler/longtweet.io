@@ -82,9 +82,18 @@ export interface PinnedSession {
   userId: string;
 }
 
-/** Stops a multi-request action when this tab is now signed in as someone else. */
-function stillPinned(pin: PinnedSession): void {
-  if (getUserId() !== pin.userId) throw new ApiError(0, 'account_switched');
+/**
+ * True while this tab is still on the session an action started with. Check
+ * it after every answer, before acting on it: a download, a navigation or a
+ * message for one account must never reach a tab that has moved on.
+ */
+export function isPinned(pin: PinnedSession): boolean {
+  return getToken() === pin.token && getUserId() === pin.userId;
+}
+
+/** Stops an action when this tab is no longer on the session it started with. */
+export function stillPinned(pin: PinnedSession): void {
+  if (!isPinned(pin)) throw new ApiError(0, 'account_switched');
 }
 
 /** Waits `ms`, but stops at once (and says why) if the account changes meanwhile. */
@@ -102,6 +111,8 @@ interface RequestOptions {
   signal?: AbortSignal;
   /** Send with this session's token instead of the tab's current one. */
   token?: string;
+  /** False when a 401 is expected and must not sign the tab out by itself. */
+  signOutOn401?: boolean;
 }
 
 /** Thrown instead of an ApiError when the caller aborted the request. */
@@ -112,7 +123,7 @@ export function isAbortError(error: unknown): boolean {
 async function request(
   method: string,
   path: string,
-  { body, signal, token = getToken() ?? undefined }: RequestOptions = {},
+  { body, signal, token = getToken() ?? undefined, signOutOn401 = true }: RequestOptions = {},
 ): Promise<Response> {
   const headers: Record<string, string> = { Accept: 'application/json' };
   if (token) headers.Authorization = `Bearer ${token}`;
@@ -140,7 +151,7 @@ async function request(
     }
     if (response.status === 401) {
       code = path.startsWith('/api/auth/local/sign-in') ? code : 'unauthorized';
-      if (token) onUnauthorized(token);
+      if (token && signOutOn401) onUnauthorized(token);
     }
     if (response.status === 429) code = 'rate_limited';
     if (code === 'account_deleting' && token) onUnauthorized(token);
@@ -191,7 +202,12 @@ export const api = {
       if (attempt > 0) stillPinned(pin);
       let response: Response;
       try {
-        response = await request('DELETE', '/api/me', { token: pin.token });
+        // Once accepted, a 401 means the account is gone: the caller says
+        // so and signs the tab out, if the tab is still on this account.
+        response = await request('DELETE', '/api/me', {
+          token: pin.token,
+          signOutOn401: !accepted,
+        });
       } catch (error) {
         if (accepted && error instanceof ApiError && error.status === 401) return;
         throw error;

@@ -4,7 +4,7 @@ import type { PostRecord } from '../types';
 import { renderMarkdown } from './markdown';
 import { POST_CSS, postCss } from './post-css';
 import { renderPostBody, renderPostPage } from './post-page';
-import { escapeHtml, excerptFromHtml } from './text';
+import { escapeText, excerptFromHtml } from './text';
 
 // The post page budget (design/DESIGN.md, "The post page budget"):
 //
@@ -19,7 +19,9 @@ import { escapeHtml, excerptFromHtml } from './text';
 //    characters the title and text use. With the conditional styles it is at
 //    most 5,120 bytes.
 // 2. 2,000 characters of plain English prose, with a title of up to 100
-//    characters, make a page of at most 10,240 bytes.
+//    characters, make a page of at most 10,240 bytes. Prose here is
+//    narration and dialogue, in straight and curly quotes: text escapes only
+//    & < and >, so a quote is one byte.
 //
 // Markdown that expands when rendered (links, emphasis) adds article bytes,
 // which rule 1 already leaves out; so a link-heavy post is held to rule 1,
@@ -79,12 +81,14 @@ const SAMPLES: Record<string, string> = {
 };
 const sampleFor = (lang: string) => SAMPLES[lang] ?? LATIN;
 
-// Text that grows when escaped: quotes, ampersands and angle brackets.
+// Text that grows when escaped: ampersands and angle brackets everywhere,
+// and quotes too where they land in an attribute (the preview tags).
 const ESCAPING = `"Quotes" & <angle brackets> & 'apostrophes' & "more" <tags>. `;
 
 // A plain post: paragraphs of text, no formatting at all.
 const plain = (lang: string) => fill(sampleFor(lang));
-// A post of nothing but quotes (each one is six bytes once escaped).
+// A post of nothing but quotes: one byte each in the article, six each in
+// the description, which is capped on its escaped bytes.
 const QUOTES_ONLY = '"'.repeat(POST_LENGTH);
 // Links and emphasis on every line: the article grows, nothing else does.
 const LINK_HEAVY = fill(
@@ -104,9 +108,28 @@ const FORMATTING_HEAVY = fill(
   ].join('\n\n'),
 );
 // 2,000 characters of plain English prose: sentences, no Markdown at all.
-const PLAIN_ENGLISH_PROSE = fill(
-  'Long Tweet renders each post once into a small static page. Readers get it straight from the network, so it opens right away, even on a slow connection.',
-);
+// Narration, and dialogue in straight and in curly quotes, with apostrophes.
+const NARRATION =
+  'Long Tweet renders each post once into a small static page. Readers get it straight from the network, so it opens right away, even on a slow connection. ';
+const STRAIGHT_DIALOGUE =
+  '"Is the page ready?" she asked. "It\'s ready," he said, "and it\'s small." "Then don\'t wait. Send it," she said. \'Yes,\' he thought. ';
+const CURLY_DIALOGUE =
+  '“Is the page ready?” she asked. “It’s ready,” he said, “and it’s small.” “Then don’t wait. Send it,” she said. ‘Yes,’ he thought. ';
+const PLAIN_ENGLISH = [
+  { kind: 'narration', text: fill(NARRATION), titleSeed: NARRATION },
+  {
+    kind: 'dialogue, straight quotes',
+    text: fill(STRAIGHT_DIALOGUE),
+    titleSeed: STRAIGHT_DIALOGUE,
+  },
+  { kind: 'dialogue, curly quotes', text: fill(CURLY_DIALOGUE), titleSeed: CURLY_DIALOGUE },
+  {
+    kind: 'narration and dialogue',
+    text: fill(`${NARRATION}${STRAIGHT_DIALOGUE}${CURLY_DIALOGUE}`),
+    titleSeed: `${STRAIGHT_DIALOGUE}${CURLY_DIALOGUE}`,
+  },
+];
+const PLAIN_ENGLISH_TITLE_LENGTHS = [0, 65, 78, 91, 100];
 
 function render(lang: string, title: string, markdown: string): string {
   const post: PostRecord = {
@@ -132,7 +155,7 @@ function render(lang: string, title: string, markdown: string): string {
 function measure(lang: string, title: string, markdown: string) {
   const html = render(lang, title, markdown);
   const article = renderPostBody({ markdown });
-  const writtenTitle = escapeHtml(title);
+  const writtenTitle = escapeText(title);
   // The article and the whole title are in the page as counted.
   expect(html).toContain(`<article>${article}</article>`);
   if (title) {
@@ -222,17 +245,21 @@ describe('the post page budget (design/DESIGN.md, "The post page budget")', () =
   });
 
   describe('rule 2: 2,000 characters of plain English prose, at most 10,240 bytes in all', () => {
-    it('is prose: sentences, no Markdown', () => {
-      expect(Array.from(PLAIN_ENGLISH_PROSE)).toHaveLength(POST_LENGTH);
-      expect(PLAIN_ENGLISH_PROSE).not.toMatch(/[[\]()*_`#>|-]/);
+    it('is prose: sentences, no Markdown, quotes of both kinds', () => {
+      for (const { kind, text } of PLAIN_ENGLISH) {
+        expect(Array.from(text), kind).toHaveLength(POST_LENGTH);
+        expect(text, kind).not.toMatch(/[[\]()*_`#>|<&-]/);
+      }
+      const all = PLAIN_ENGLISH.map(({ text }) => text).join('');
+      for (const mark of ['"', "'", '“', '”', '‘', '’']) expect(all).toContain(mark);
     });
 
-    it.each([0, 65, 91, 100])('title of %i characters', (length) => {
-      const title = titleOf(sampleFor('en'), length);
-      expect(Array.from(title)).toHaveLength(length);
-      expect(measure('en', title, PLAIN_ENGLISH_PROSE).total).toBeLessThanOrEqual(
-        PLAIN_ENGLISH_TOTAL_MAX,
-      );
+    describe.each(PLAIN_ENGLISH)('$kind', ({ text, titleSeed }) => {
+      it.each(PLAIN_ENGLISH_TITLE_LENGTHS)('title of %i characters', (length) => {
+        const title = titleOf(titleSeed, length);
+        expect(Array.from(title)).toHaveLength(length);
+        expect(measure('en', title, text).total).toBeLessThanOrEqual(PLAIN_ENGLISH_TOTAL_MAX);
+      });
     });
   });
 });

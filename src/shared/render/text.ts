@@ -13,6 +13,16 @@ export function escapeHtml(value: string): string {
   return value.replace(/[&<>"']/g, (c) => ESCAPES[c] ?? c);
 }
 
+/**
+ * Escapes text for element content only (never an attribute value): & < and
+ * > are all that can change its meaning there, so quotes and apostrophes
+ * stay one byte instead of five or six. Not for <script> or <style>, which
+ * the renderer never fills with user text.
+ */
+export function escapeText(value: string): string {
+  return value.replace(/[&<>]/g, (c) => ESCAPES[c] ?? c);
+}
+
 const ENTITIES: Record<string, string> = {
   amp: '&',
   lt: '<',

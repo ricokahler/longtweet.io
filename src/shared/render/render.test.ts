@@ -16,7 +16,14 @@ import {
   renderPostPage,
 } from './post-page';
 import { sanitizeBodyHtml } from './sanitize';
-import { escapeHtml, htmlToText, textDirection, truncate, truncateEscaped } from './text';
+import {
+  escapeHtml,
+  escapeText,
+  htmlToText,
+  textDirection,
+  truncate,
+  truncateEscaped,
+} from './text';
 
 const basePost: PostRecord = {
   id: 'abc123XYZ',
@@ -141,6 +148,91 @@ describe('renderMarkdown', () => {
   it('escapes attribute breakouts in link URLs and titles', () => {
     const html = renderMarkdown('[x](https://e.com/"onmouseover="alert(1) "t\\"itle")');
     expect(html).not.toMatch(/"\s*onmouseover=/);
+  });
+
+  describe('quotes in text stay one byte and cannot break out of anything', () => {
+    // Every "<" in the output opens a real tag (text never contains one), and
+    // every tag is well formed, with only the attributes the renderer writes.
+    const ALLOWED_ATTRIBUTES = new Set([
+      'href',
+      'rel',
+      'title',
+      'src',
+      'alt',
+      'loading',
+      'decoding',
+      'class',
+      'start',
+      'style',
+    ]);
+    const OPENING_TAG = /^<([a-z][a-z0-9]*)((?:\s+[a-z-]+="[^"<>]*")*)\s*\/?>/;
+    const CLOSING_TAG = /^<\/([a-z][a-z0-9]*)>/;
+
+    function expectOnlyRealTags(html: string): void {
+      for (let at = html.indexOf('<'); at !== -1; at = html.indexOf('<', at + 1)) {
+        const rest = html.slice(at);
+        const closing = CLOSING_TAG.exec(rest);
+        if (closing) continue;
+        const opening = OPENING_TAG.exec(rest);
+        expect(opening, rest.slice(0, 60)).not.toBeNull();
+        for (const [, name] of (opening?.[2] ?? '').matchAll(/([a-z-]+)="/g)) {
+          expect(ALLOWED_ATTRIBUTES, `${name ?? ''} in ${rest.slice(0, 60)}`).toContain(name);
+        }
+      }
+    }
+
+    it.each([
+      [
+        'a paragraph',
+        'He said "hi" & left. She said \'bye\'.',
+        '<p>He said "hi" &amp; left. She said \'bye\'.</p>',
+      ],
+      ['curly quotes', '“Hi,” she said. ‘Yes.’', '<p>“Hi,” she said. ‘Yes.’</p>'],
+      ['a fake attribute', '" onmouseover="alert(1)', '<p>" onmouseover="alert(1)</p>'],
+      [
+        'a fake tag',
+        '"><script>alert(1)</script>',
+        '<p>"&gt;&lt;script&gt;alert(1)&lt;/script&gt;</p>',
+      ],
+      ['link text', '[x" onclick="y](https://e.com)', 'x" onclick="y</a>'],
+      ['a link title', '[a](https://e.com "t\\" onclick=\\"z")', 'title="t&quot; onclick=&quot;z"'],
+      ['an image alt', '![a" onerror="x](/a.png)', 'alt="a&quot; onerror=&quot;x"'],
+      ['inline code', '`a"b</code><b>`', '<code>a"b&lt;/code&gt;&lt;b&gt;</code>'],
+      [
+        'a fenced block',
+        '```\n</pre><script>"y"</script>\n```',
+        '&lt;/pre&gt;&lt;script&gt;"y"&lt;/script&gt;',
+      ],
+      ['a fence language', '```js" onclick="x\ncode\n```', 'class="language-js&quot;"'],
+      ['an indented block', '    "code" </code><i>', '<pre><code>"code" &lt;/code&gt;&lt;i&gt;'],
+      ['a heading', '## "Quoted" <heading>', '<h2>"Quoted" &lt;heading&gt;</h2>'],
+      ['a table cell', '| "a" | <b> |\n|---|---|\n| \' | & |', '<th>"a"</th>'],
+    ])('%s', (_, markdown, expected) => {
+      const html = renderMarkdown(markdown);
+      expect(html).toContain(expected);
+      expectOnlyRealTags(html);
+    });
+
+    it('stays inert in a whole page: the title, heading and body add no tag or script', () => {
+      // The page's own title and heading, and a body full of quotes, rendered
+      // into one post page: still exactly one script, the page's own. (The
+      // e2e suite parses the same page in a real browser.)
+      const attack = `" onmouseover="x" '><script>alert(1)</script><img src=x onerror=y>`;
+      const html = renderPostPage({
+        post: { ...basePost, title: attack },
+        content: { markdown: `${attack}\n\n\`${attack}\`\n\n\`\`\`\n${attack}\n\`\`\`` },
+        siteUrl: 'https://longtweet.example',
+        siteName: 'Long Tweet',
+      });
+      expect(html.match(/<script>/g)).toHaveLength(1);
+      expect(html).not.toMatch(/<img|<script>alert/);
+      // The quotes are text: one byte each, never &quot;.
+      expect(html).toContain(`<h1>" onmouseover="x" '&gt;&lt;script&gt;`);
+      expect(html).toContain(`<title>" onmouseover="x" '&gt;&lt;script&gt;`);
+      // The heading and the article: tags of their own only, nothing from the text.
+      expect(html).toMatch(/<h1>[^<]*<\/h1>/);
+      expectOnlyRealTags(html.slice(html.indexOf('<article>'), html.indexOf('</article>')));
+    });
   });
 });
 
@@ -291,7 +383,7 @@ describe('renderPostPage', () => {
     // A title of quotes and ampersands is capped on its escaped bytes.
     const escaping = page({ title: '"&"'.repeat(40) });
     expect(utf8(PREVIEW_TITLE.exec(escaping)?.[1])).toBeLessThanOrEqual(120);
-    expect(escaping).toContain(`<h1>${escapeHtml('"&"'.repeat(40))}</h1>`);
+    expect(escaping).toContain(`<h1>${escapeText('"&"'.repeat(40))}</h1>`);
   });
 
   it('shares only the link: X and Bluesky build the card from the page', () => {
@@ -367,8 +459,11 @@ describe('renderPostPage', () => {
       const html = page({ title: attack });
       expect(html).not.toContain('<script>alert');
       expect(html).not.toContain('<img src=x');
-      expect(html).toContain('&lt;script&gt;alert(1)&lt;/script&gt;');
-      expect(html).toContain('&quot;&gt;');
+      // As element content, only & < and > are escaped; quotes stay as typed.
+      expect(html).toContain(`<h1>"&gt;&lt;script&gt;alert(1)&lt;/script&gt;`);
+      expect(html).toContain(`<title>"&gt;&lt;script&gt;alert(1)&lt;/script&gt;`);
+      // In an attribute, quotes are escaped too.
+      expect(html).toContain('<meta property=og:title content="&quot;&gt;&lt;script&gt;');
     });
 
     it('in the body', () => {

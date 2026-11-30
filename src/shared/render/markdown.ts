@@ -1,5 +1,5 @@
 import MarkdownIt from 'markdown-it';
-import { escapeHtml } from './text';
+import { escapeHtml, escapeText } from './text';
 
 // The one Markdown renderer, used by the server at publish time and by the
 // compose preview in the browser, so the preview matches the real page.
@@ -29,6 +29,9 @@ const md = new MarkdownIt('default', {
   linkify: true,
   typographer: false,
   breaks: false,
+  // Fenced code: its text, escaped for element content. (markdown-it wraps
+  // it in <pre><code>; the language goes in an attribute, fully escaped.)
+  highlight: (code) => escapeText(code),
 });
 
 const defaultValidateLink = md.validateLink.bind(md);
@@ -41,6 +44,21 @@ md.core.ruler.push('demote_h1', (state) => {
     }
   }
 });
+
+// Text, inline code and indented code are element content: only & < and >
+// need escaping there, so a quote costs one byte, not six. Every attribute
+// (href, title, alt, the code language) keeps full escaping.
+md.renderer.rules.text = (tokens, idx) => escapeText(tokens[idx]?.content ?? '');
+md.renderer.rules.code_inline = (tokens, idx, _options, _env, self) => {
+  const token = tokens[idx];
+  return token ? `<code${self.renderAttrs(token)}>${escapeText(token.content)}</code>` : '';
+};
+md.renderer.rules.code_block = (tokens, idx, _options, _env, self) => {
+  const token = tokens[idx];
+  return token
+    ? `<pre${self.renderAttrs(token)}><code>${escapeText(token.content)}</code></pre>\n`
+    : '';
+};
 
 md.renderer.rules.link_open = (tokens, idx, options, _env, self) => {
   const token = tokens[idx];

@@ -5,7 +5,7 @@ import { autonym } from '../../shared/languages';
 import { textDirection, truncate } from '../../shared/render/text';
 import type { PostSummary } from '../../shared/types';
 import { ConfirmDialog } from '../components/dialog';
-import { api, ApiError, isAbortError, type PinnedSession } from '../lib/api';
+import { api, ApiError, isAbortError, isPinned, stillPinned, type PinnedSession } from '../lib/api';
 import { useApp } from '../lib/context';
 import { useDocumentTitle, useRequireSession } from '../lib/hooks';
 import { readDraft, remove, STORAGE_KEYS, type Draft } from '../lib/storage';
@@ -121,17 +121,22 @@ function MyPosts() {
     setPostDeleteError(null);
     try {
       await api.deletePost(id, pinned);
-      route('/posts?deleted');
     } catch (caught) {
       if (isSwitch(caught)) {
         showToast(t('errors.account_switched'));
         return;
       }
+      // A late failure for an account this tab has left is dropped.
+      if (!isPinned(pinned)) return;
       setPostDeleteError(errorKey(caught));
       setDeletingPost(false);
       // Show the failure in the dialog, even if the browser closed it meanwhile.
       setPostToDelete(id);
+      return;
     }
+    // The post is gone. Only a tab still on its author's session says so;
+    // one that moved on to another account stays where it is.
+    if (isPinned(pinned)) route('/posts?deleted');
   };
 
   const download = async () => {
@@ -145,6 +150,8 @@ function MyPosts() {
       let after: string | null = null;
       do {
         const part = await api.exportPart(locale, after, pinned);
+        // A part that comes back after the tab moved on is never saved.
+        stillPinned(pinned);
         if (part.url !== null) {
           const anchor = document.createElement('a');
           anchor.href = part.url;
@@ -165,6 +172,7 @@ function MyPosts() {
         showToast(t('errors.account_switched'));
         return;
       }
+      if (!isPinned(pinned)) return;
       setAccountError(errorKey(caught));
     } finally {
       setDownloading(false);
@@ -195,10 +203,12 @@ function MyPosts() {
     try {
       // The server can ask to wait while a publish settles; say so.
       await api.deleteAccount(pinned, () => setDeletePending(true));
+      // A late answer is for the deleted account only: a tab that moved on
+      // to another account hears nothing of it and stays signed in.
+      if (!isPinned(pinned)) return;
+      clearSession(pinned.token);
       showToast(t('posts.accountDeleted'));
-      // A late answer never signs out an account that signed in meanwhile:
-      // only the deleted account's session is cleared, and only then home.
-      if (clearSession(pinned.token)) route('/');
+      route('/');
     } catch (caught) {
       if (isSwitch(caught)) {
         // Another account signed in between two requests. Nothing is sent
@@ -206,6 +216,7 @@ function MyPosts() {
         showToast(`${t('errors.account_switched')} ${t('posts.deleteContinues')}`);
         return;
       }
+      if (!isPinned(pinned)) return;
       setDeleteError(errorKey(caught));
       setDeletingAccount(false);
       setDeletePending(false);

@@ -229,9 +229,16 @@ test('a late end of the first account’s deletion never signs out the second', 
   await signedIn(other, second);
   await expect(page.getByText(`Signed in as ${second.user.handle}.`)).toBeVisible();
 
-  // Now the first account's deletion finishes.
+  // Now the first account's deletion finishes. This tab moved on, so it
+  // hears nothing of it: no message, no navigation, no sign-out.
+  const answered = page.waitForResponse((r) => r.request().method() === 'DELETE');
   gate.release?.();
-  await expect(page.getByRole('status').getByText('Account deleted')).toBeVisible();
+  await answered;
+  await page.waitForTimeout(500);
+  // Read once, not retried: a toast would leave by itself a few seconds later.
+  expect((await page.getByRole('status').allTextContents()).join(' ')).not.toContain(
+    'Account deleted',
+  );
   // The second account stays signed in, on this page, in this tab.
   expect(await storedToken(page)).toBe(second.token);
   await expect(page).toHaveURL(/\/posts$/);
@@ -241,6 +248,145 @@ test('a late end of the first account’s deletion never signs out the second', 
     headers: { Authorization: `Bearer ${second.token}` },
   });
   expect(me.status()).toBe(200);
+  await context.close();
+});
+
+/** Holds every request `match` accepts until `release` is called. */
+async function holdRequests(
+  page: Page,
+  url: string,
+  match: (authorization: string, method: string) => boolean,
+) {
+  const gate: { release?: () => void } = {};
+  const held = new Promise<void>((resolve) => {
+    gate.release = resolve;
+  });
+  const seen: string[] = [];
+  await page.route(url, async (route) => {
+    const authorization = route.request().headers().authorization ?? '';
+    if (!match(authorization, route.request().method())) return route.continue();
+    seen.push(authorization);
+    await held;
+    await route.continue();
+  });
+  return { seen, release: () => gate.release?.() };
+}
+
+test('a late part of the first account’s download is never saved under the second', async ({
+  browser,
+  request,
+}) => {
+  const first = await createAccount(request);
+  const second = await createAccount(request);
+  await publishAs(request, first, 'Post of the first account');
+  const context = await browser.newContext();
+  const page = await context.newPage();
+  await signedIn(page, first);
+  await page.goto('/posts');
+  await expect(page.getByText(`Signed in as ${first.user.handle}.`)).toBeVisible();
+  const downloads: string[] = [];
+  page.on('download', (download) => downloads.push(download.suggestedFilename()));
+
+  // The first part is held until the second account has signed in.
+  const exports = await holdRequests(page, '**/api/me/export*', () => true);
+  await page.getByRole('button', { name: 'Download my posts' }).click();
+  await expect.poll(() => exports.seen.length).toBe(1);
+  const other = await context.newPage();
+  await signedIn(other, second);
+  await expect(page.getByText(`Signed in as ${second.user.handle}.`)).toBeVisible();
+
+  // The first account's part comes back: it is not saved, and the tab says
+  // it stopped.
+  const answered = page.waitForResponse((r) => r.url().includes('/api/me/export'));
+  exports.release();
+  expect((await answered).status()).toBe(200);
+  await expect(page.getByRole('status')).toContainText(
+    'Another account signed in, so this tab stopped.',
+  );
+  await page.waitForTimeout(500);
+  expect(downloads).toEqual([]);
+  expect(exports.seen).toEqual([`Bearer ${first.token}`]);
+  expect(await storedToken(page)).toBe(second.token);
+  await context.close();
+});
+
+test('a late end of the first account’s post delete never sends the second to “deleted”', async ({
+  browser,
+  request,
+}) => {
+  const first = await createAccount(request);
+  const second = await createAccount(request);
+  const id = await publishAs(request, first, 'Post of the first account');
+  await publishAs(request, second, 'Post of the second account');
+  const context = await browser.newContext();
+  const page = await context.newPage();
+  await signedIn(page, first);
+
+  // The delete is held until the second account has signed in.
+  const deletes = await holdRequests(
+    page,
+    '**/api/posts/*',
+    (_authorization, method) => method === 'DELETE',
+  );
+  await page.goto(`/posts?delete=${id}`);
+  await page
+    .getByRole('dialog', { name: 'Delete this post?' })
+    .getByRole('button', { name: 'Delete post' })
+    .click();
+  await expect.poll(() => deletes.seen.length).toBe(1);
+  const other = await context.newPage();
+  await signedIn(other, second);
+  await expect(page.getByText(`Signed in as ${second.user.handle}.`)).toBeVisible();
+
+  // The first account's post is deleted, but this tab moved on: it stays on
+  // the second account's list.
+  const answered = page.waitForResponse((r) => r.request().method() === 'DELETE');
+  deletes.release();
+  expect((await answered).status()).toBe(204);
+  await page.waitForTimeout(500);
+  await expect(page).toHaveURL(/\/posts$/);
+  expect(await page.getByRole('heading', { name: 'Your post is deleted' }).count()).toBe(0);
+  await expect(page.getByText('Post of the second account')).toBeVisible();
+  expect(deletes.seen).toEqual([`Bearer ${first.token}`]);
+  expect((await request.get(`/${id}`)).status()).toBe(404);
+  await context.close();
+});
+
+test('a late end of a delete on the post page never sends another account to “deleted”', async ({
+  browser,
+  request,
+}) => {
+  const first = await createAccount(request);
+  const second = await createAccount(request);
+  const id = await publishAs(request, first, 'Post of the first account');
+  const context = await browser.newContext();
+  const page = await context.newPage();
+  await signedIn(page, first);
+  await page.goto(`/${id}`);
+
+  const deletes = await holdRequests(
+    page,
+    `**/api/posts/${id}`,
+    (_authorization, method) => method === 'DELETE',
+  );
+  const controls = page.getByRole('complementary', { name: 'This is your post' });
+  await controls.getByRole('button', { name: 'Delete' }).click();
+  await page
+    .getByRole('dialog', { name: 'Delete this post?' })
+    .getByRole('button', { name: 'Delete post' })
+    .click();
+  await expect.poll(() => deletes.seen.length).toBe(1);
+  const other = await context.newPage();
+  await signedIn(other, second);
+  // The controls leave the page at once.
+  await expect(controls).toHaveCount(0);
+
+  const answered = page.waitForResponse((r) => r.request().method() === 'DELETE');
+  deletes.release();
+  expect((await answered).status()).toBe(204);
+  await page.waitForTimeout(500);
+  await expect(page).toHaveURL(new RegExp(`/${id}$`));
+  expect(deletes.seen).toEqual([`Bearer ${first.token}`]);
   await context.close();
 });
 

@@ -162,6 +162,40 @@ test('readers, and other signed-in people, never load the author controls', asyn
   }
 });
 
+test('quotes and tags in a title and a post stay text in a real browser', async ({
+  page,
+  browser,
+}) => {
+  // Quotes in text are written as they are (one byte each); only & < and >
+  // are escaped there. The browser must still see nothing but text.
+  const attack = `" onmouseover="x" '><script>window.hit=1</script><img src=x onerror="window.hit=2">`;
+  const dialogue = `“Quoted,” she said. "Straight," he said. It's 'fine'.`;
+  const body = [attack, dialogue, `\`${attack}\``, '```', attack, '```', `## ${attack}`].join(
+    '\n\n',
+  );
+  await signUp(page);
+  const url = `${E2E_BASE_URL}/${await publish(page, attack, body)}`;
+
+  const context = await browser.newContext();
+  const reader = await context.newPage();
+  await reader.goto(url);
+  await expect(reader.locator('h1')).toHaveText(attack);
+  expect(await reader.title()).toBe(attack);
+  const found = await reader.evaluate(() => ({
+    hit: (window as unknown as { hit?: number }).hit ?? null,
+    scripts: document.scripts.length,
+    images: document.images.length,
+    handlers: [...document.querySelectorAll('*')].flatMap((element) =>
+      [...element.attributes].map((a) => a.name).filter((name) => name.startsWith('on')),
+    ),
+    article: document.querySelector('article')?.textContent ?? '',
+  }));
+  expect(found).toMatchObject({ hit: null, scripts: 1, images: 0, handlers: [] });
+  expect(found.article).toContain(attack);
+  expect(found.article).toContain(dialogue);
+  await context.close();
+});
+
 test('my posts lists, downloads, keeps the draft, and signs out', async ({ page }) => {
   await signUp(page);
   await page.goto('/posts');
