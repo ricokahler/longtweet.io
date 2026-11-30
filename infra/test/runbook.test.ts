@@ -78,6 +78,16 @@ describe('runbook: open deletion jobs check', () => {
     expect(result.stdout).not.toMatch(/someone|another|u1|u2/);
   });
 
+  it('accepts February 29 in a leap year and fractional seconds', () => {
+    const result = run(
+      items({ startedAt: '2028-02-29T12:00:00Z' }, { startedAt: '2026-11-29T22:00:00.123Z' }),
+    );
+    expect(result.status).toBe(0);
+    expect(result.stdout).toBe(
+      'Open deletion jobs: 2\n2026-11-29T22:00:00.123Z\n2028-02-29T12:00:00Z\n',
+    );
+  });
+
   it('reports zero open jobs', () => {
     const result = run(items());
     expect(result.status).toBe(0);
@@ -92,6 +102,12 @@ describe('runbook: open deletion jobs check', () => {
     ['a start time is null', { output: items({ startedAt: null }) }],
     ['a start time is not a timestamp', { output: items({ startedAt: 'yesterday' }) }],
     ['a start time is not a real date', { output: items({ startedAt: '2026-13-45T99:00:00Z' }) }],
+    // jq would read these as December 1 and March 1.
+    ['a start time is November 31', { output: items({ startedAt: '2026-11-31T12:00:00.000Z' }) }],
+    [
+      'a start time is February 29 in a non-leap year',
+      { output: items({ startedAt: '2026-02-29T12:00:00Z' }) },
+    ],
     ['a stored value is not JSON', { output: { Items: [{ v: { S: 'nope' } }], Count: 1 } }],
     ['an item has no stored value', { output: { Items: [{}], Count: 1 } }],
   ])('keeps the incident open when %s', (_label, { output, status = 0, stderr = '' }) => {

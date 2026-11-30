@@ -368,7 +368,11 @@ A sweep reported a deletion open for over an hour. A healthy one closes within a
          | map(
              if type == "string"
                and test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}([.][0-9]+)?Z$")
-             then (sub("[.][0-9]+Z$"; "Z") | fromdateiso8601) as $checked | .
+               # A real date: jq turns November 31 into December 1, so
+               # the time (to the second) must come back unchanged.
+               and (sub("[.][0-9]+Z$"; "Z") as $whole
+                 | ($whole | fromdateiso8601 | todateiso8601) == $whole)
+             then .
              else error("a job has no valid start time") end)
          | "Open deletion jobs: \(length)", (sort | .[])
        ' <<<"$jobs")"; then
