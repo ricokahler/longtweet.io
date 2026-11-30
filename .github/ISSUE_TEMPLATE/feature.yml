@@ -1,0 +1,22 @@
+name: Feature request
+description: Suggest an idea for Long Tweet.
+labels: [enhancement]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Long Tweet stays small on purpose: one tiny static page per post, no tracking, posts reachable only by their link. Ideas that fit those principles are most likely to land.
+  - type: textarea
+    id: problem
+    attributes:
+      label: What problem would this solve?
+    validations:
+      required: true
+  - type: textarea
+    id: idea
+    attributes:
+      label: What would you like to happen?
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Anything you have tried or considered instead?

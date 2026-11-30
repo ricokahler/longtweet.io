@@ -1,4 +1,14 @@
-dist
-node_modules
+node_modules/
+dist/
+cdk.out/
+data/
+screenshots/
+eval-results/
+playwright-report/
+test-results/
+blob-report/
 .env
+.env.*
+!.env.example
 .DS_Store
+*.tsbuildinfo

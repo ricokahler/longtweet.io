@@ -1,0 +1,21 @@
+# Version updates for the new code at the repository root, grouped so they
+# arrive as one pull request a month. legacy/ is not listed: it only gets
+# GitHub's security updates until production moves to the new code.
+version: 2
+updates:
+  - package-ecosystem: npm
+    directory: /
+    schedule:
+      interval: monthly
+    open-pull-requests-limit: 5
+    groups:
+      dependencies:
+        patterns: ['*']
+        update-types: [minor, patch]
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+    groups:
+      actions:
+        patterns: ['*']

@@ -1,0 +1,4 @@
+# Posts are unlisted. Each post page says noindex itself (meta tag and
+# X-Robots-Tag header), so crawlers are not blocked from reading that.
+User-agent: *
+Disallow: /api/

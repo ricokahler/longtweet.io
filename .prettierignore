@@ -1,0 +1,9 @@
+legacy/
+dist/
+cdk.out/
+data/
+screenshots/
+eval-results/
+playwright-report/
+test-results/
+package-lock.json
