@@ -650,7 +650,7 @@ describe('fs transactions survive a crash at any step', () => {
     ).toEqual({ ok: true });
     counter.restore();
     const total = counter.steps.length;
-    expect(total).toBeGreaterThan(8);
+    expect(total).toBeGreaterThan(5);
 
     const outcomes = new Set<string>();
     for (let step = 1; step <= total; step++) {
@@ -667,14 +667,24 @@ describe('fs transactions survive a crash at any step', () => {
       crash.restore();
       expect(settled === 'returned' || settled === `crash at step ${step}`, settled).toBe(true);
 
-      // A new process: every key shows the state before, or every key the
-      // state after. Never a mix.
+      // Reopened (a new process): every key shows the state before, or every
+      // key the state after, and listings agree with reads. Never a mix.
       const reader = new FsKeyValueStore(root);
+      const listed = {
+        handles: await reader.list('handles/'),
+        index: await reader.list('index/'),
+        page: await reader.listPage('handles/', { limit: 10 }),
+      };
       const seen = await read(reader);
       const state = JSON.stringify(seen) === JSON.stringify(AFTER) ? 'after' : 'before';
       expect(seen, `crash at step ${step} of ${total}`).toEqual(state === 'after' ? AFTER : BEFORE);
+      expect(listed, `crash at step ${step}`).toEqual(
+        state === 'after'
+          ? { handles: ['handles/new'], index: [], page: { keys: ['handles/new'], next: null } }
+          : { handles: [], index: ['index/old'], page: { keys: [], next: null } },
+      );
       outcomes.add(state);
-      // Reading again, or from the first store, gives the same answer.
+      // The store that crashed recovers the same way before its next operation.
       expect(await read(kv)).toEqual(seen);
       // Writers work on every key afterwards, and nothing of the crash is left.
       await reader.set('users/u1', { n: 9 });
@@ -689,15 +699,64 @@ describe('fs transactions survive a crash at any step', () => {
               ? [path.join(dir, entry.name)]
               : [],
         );
-      // Staged files of keys whose marker was never written can stay behind
-      // as junk; markers and intents never do once the keys were touched.
-      expect(
-        leftovers(root).filter((file) => !file.endsWith('.staged') && !file.endsWith('.tmp')),
-        `step ${step}`,
-      ).toEqual([]);
+      // Nothing of the crash is left once the store was opened.
+      expect(leftovers(root), `step ${step}`).toEqual([]);
     }
     // Early crashes leave nothing done, late ones everything.
     expect([...outcomes].sort()).toEqual(['after', 'before']);
+  });
+
+  /** Crashes the transaction right after the given file is renamed into place. */
+  async function crashAfterRename(kv: FsKeyValueStore, target: RegExp) {
+    const rename = fsPromises.rename.bind(fsPromises);
+    const spy = vi
+      .spyOn(fsPromises, 'rename')
+      .mockImplementation(async (from: PathLike, to: PathLike) => {
+        await rename(from, to);
+        if (String(from).endsWith('.staged') && target.test(String(to))) {
+          throw new Error('crash');
+        }
+      });
+    await expect(kv.transact([...OPS(1)])).rejects.toThrow('crash');
+    spy.mockRestore();
+  }
+
+  it('finishes a committed transaction at open, before the first operation, whatever it is', async () => {
+    // The reviewer's case: committed, one key applied, the crash comes
+    // before the others. The first thing the reopened store does is touch
+    // an unrelated key; then it lists and reads the involved ones.
+    const { root, kv } = await fresh();
+    await crashAfterRename(kv, /u1\.json$/);
+    const reopened = new FsKeyValueStore(root);
+    await reopened.set('other/x', { unrelated: true });
+    expect(await reopened.list('handles/')).toEqual(['handles/new']);
+    expect(await reopened.list('index/')).toEqual([]);
+    expect(await read(reopened)).toEqual(AFTER);
+    expect(readdirSync(path.join(root, '@tx'))).toEqual([]);
+  });
+
+  it('never lists a key that exists only as a staged value of an unfinished transaction', async () => {
+    // handles/new is new: before the commit point it is nothing but a staged file.
+    const { root, kv } = await fresh();
+    const writeFile = fsPromises.writeFile.bind(fsPromises);
+    const spy = vi.spyOn(fsPromises, 'writeFile').mockImplementation((async (
+      ...args: Parameters<typeof writeFile>
+    ) => {
+      // The intent's temp file: the write that would commit.
+      if (typeof args[0] === 'string' && args[0].includes('.intent.')) {
+        throw new Error('crash before commit');
+      }
+      return writeFile(...args);
+    }) as typeof writeFile);
+    await expect(kv.transact([...OPS(1)])).rejects.toThrow('crash before commit');
+    spy.mockRestore();
+    const staged = readdirSync(path.join(root, 'handles'));
+    expect(staged.some((name) => name.endsWith('.staged'))).toBe(true);
+    const reopened = new FsKeyValueStore(root);
+    expect(await reopened.list('handles/')).toEqual([]);
+    expect(await reopened.listPage('handles/', { limit: 5 })).toEqual({ keys: [], next: null });
+    expect(await read(reopened)).toEqual(BEFORE);
+    expect(readdirSync(path.join(root, 'handles'))).toEqual([]);
   });
 
   it('a reader never sees a transaction half applied while it runs', async () => {
@@ -745,34 +804,49 @@ describe('fs key encoding', () => {
   });
 });
 
-describe('fs locking', () => {
-  it("makes every writer of a key wait for that key's lock", async () => {
+describe('fs: one queue per data directory', () => {
+  it('runs every operation alone, in order, across every store object on the directory', async () => {
     const root = tempDir();
+    const first = new FsKeyValueStore(root);
+    const second = new FsKeyValueStore(root);
+    await first.set('users/u1', { n: 0 });
+    // Hold up one read of the first store.
+    let release: () => void = () => undefined;
+    const held = new Promise<void>((resolve) => (release = resolve));
+    const readFile = fsPromises.readFile.bind(fsPromises);
+    let holding = true;
+    const spy = vi
+      .spyOn(fsPromises, 'readFile')
+      .mockImplementation(async (...args: Parameters<typeof readFile>) => {
+        if (holding && typeof args[0] === 'string' && args[0].endsWith('u1.json')) {
+          holding = false;
+          await held;
+        }
+        return readFile(...args);
+      });
+    const order: string[] = [];
+    const reading = first
+      .get('users/u1')
+      .then((value) => order.push(`get ${JSON.stringify(value)}`));
+    // Every later operation, of either store, on any key, waits its turn.
+    const writing = second.set('users/u1', { n: 1 }).then(() => order.push('set'));
+    const other = second.set('users/u2', { n: 2 }).then(() => order.push('other key'));
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    expect(order).toEqual([]);
+    release();
+    await Promise.all([reading, writing, other]);
+    expect(order).toEqual(['get {"n":0}', 'set', 'other key']);
+    spy.mockRestore();
+  });
+
+  it('cleans up what earlier versions of this adapter left (lock directories, markers) when opened', async () => {
+    const root = tempDir();
+    mkdirSync(path.join(root, 'users', 'u1.json.lock'), { recursive: true });
+    writeFileSync(path.join(root, 'users', 'u1.json.tx'), '0123456789abcdef01234567');
+    writeFileSync(path.join(root, 'users', 'u1.json.0123456789abcdef01234567.staged'), '{}');
+    writeFileSync(path.join(root, 'users', 'u2.json.a1b2c3d4e5f6.tmp'), '{}');
     const kv = new FsKeyValueStore(root);
-    await kv.set('users/u1', { n: 0 });
-    const lock = path.join(root, 'users', 'u1.json.lock');
-    const v = await kv.getVersioned('users/u1');
-    const operations: Array<[string, () => Promise<unknown>]> = [
-      ['set', () => kv.set('users/u1', { n: 1 })],
-      ['delete', () => kv.delete('users/u1')],
-      ['take', () => kv.take('users/u1')],
-      ['setIfAbsent', () => kv.setIfAbsent('users/u1', { n: 2 })],
-      ['setIfVersion', () => kv.setIfVersion('users/u1', { n: 3 }, v?.version ?? '')],
-      ['setIfValue', () => kv.setIfValue('users/u1', { n: 0 }, { n: 4 })],
-      ['deleteIfValue', () => kv.deleteIfValue('users/u1', { n: 0 })],
-    ];
-    for (const [name, operation] of operations) {
-      await kv.set('users/u1', { n: 0 });
-      mkdirSync(lock);
-      let done = false;
-      const pending = operation().then(() => (done = true));
-      await new Promise((resolve) => setTimeout(resolve, 60));
-      expect(done, `${name} must wait for the lock`).toBe(false);
-      expect(await kv.get('users/u1'), name).toEqual({ n: 0 });
-      rmSync(lock, { recursive: true });
-      await pending;
-      expect(done).toBe(true);
-      expect(existsSync(lock)).toBe(false);
-    }
+    expect(await kv.list('users/')).toEqual([]);
+    expect(readdirSync(path.join(root, 'users'))).toEqual([]);
   });
 });
