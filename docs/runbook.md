@@ -330,7 +330,7 @@ The deletion sweep failed in 2 of the last 3 fifteen-minute periods. The sweep i
 
    ```
    filter msg = "sweep"
-   | fields @timestamp, level, finished, pending, failed, deferred, oldestOpenSeconds, stalePublishesWithdrawn, stalePublishesFailed, skipped, failures, errorName
+   | fields @timestamp, level, finished, pending, failed, deferred, oldestOpenSeconds, stalePublishesWithdrawn, stalePublishesFailed, failures, errorName
    | sort @timestamp desc
    | limit 20
    ```
@@ -361,22 +361,31 @@ A sweep reported a deletion open for over an hour. A healthy one closes within a
        echo "The query failed: the incident stays open." >&2
        exit 1
      fi
-     if ! count="$(jq -e '.Items | arrays | length' <<<"$jobs")"; then
+     # Every job must have a real UTC start time, or nothing is printed.
+     if ! starts="$(jq -r '
+         if (.Items | type) != "array" then error("no list of items") else . end
+         | [.Items[] | .v.S | fromjson | .startedAt]
+         | map(
+             if type == "string"
+               and test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}([.][0-9]+)?Z$")
+             then (sub("[.][0-9]+Z$"; "Z") | fromdateiso8601) as $checked | .
+             else error("a job has no valid start time") end)
+         | "Open deletion jobs: \(length)", (sort | .[])
+       ' <<<"$jobs")"; then
        echo "Unexpected query output: the incident stays open." >&2
        exit 1
      fi
-     echo "Open deletion jobs: $count"
-     jq -r '.Items[].v.S | fromjson | .startedAt' <<<"$jobs" | sort
+     echo "$starts"
    )
    ```
 
-   `Open deletion jobs: 0` means no deletion is open, and the incident is closed. Otherwise it is closed only when no start time listed is more than an hour old. An error, or no `Open deletion jobs` line, means the check did not run, and the incident stays open.
+   `Open deletion jobs: 0` means no deletion is open, and the incident is closed. Otherwise it is closed only when no start time listed is more than an hour old. An error, or no `Open deletion jobs` line, means the check did not run, and the incident stays open. A job without a valid start time also stops the check, because its age cannot be known. `infra/test/runbook.test.ts` runs this snippet against a stub `aws`.
 
 ### deletion-sweep-no-report
 
 No sweep has reported in four fifteen-minute periods in a row (an hour). Missing data counts as failing. This alarm also fires once right after a stage is first created, and clears when the first sweep reports.
 
-1. Run the query above. No lines in the last hour: the schedule is not invoking the function, or the function fails before it logs. Lines with `skipped` set to `migration`: the sweep is standing down for a data migration's lock, which expires on its own 10 minutes after a migration run dies; deletions resume when the migration ends.
+1. Run the query above. No lines in the last hour: the schedule is not invoking the function, or the function fails before it logs.
 2. EventBridge, Rules: the `LongTweet-<stage>-DeletionSweeper...` rule must be enabled, and its metrics show invocations.
 3. Then follow lambda-errors and lambda-throttles, and check DynamoDB (dynamodb-throttles, dynamodb-system-errors).
 4. If a deploy caused it, roll back; the open jobs are kept in the table and the next sweep picks them up.
