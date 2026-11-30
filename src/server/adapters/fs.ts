@@ -143,6 +143,19 @@ async function withLocks<T>(files: readonly string[], work: () => Promise<T>): P
   return take(0);
 }
 
+/** One op of a committed transaction; paths relative to the store's root. */
+interface IntentOp {
+  file: string;
+  /** For a put: the staged file that becomes the key's file. */
+  staged?: string;
+  /** For a delete: the version the key had when the transaction checked it. */
+  deleteVersion?: string;
+}
+
+interface TransactionIntent {
+  ops: IntentOp[];
+}
+
 interface StoredValue {
   v: unknown;
   ver?: string;
@@ -162,6 +175,87 @@ export class FsKeyValueStore implements KeyValueStore {
     return keyToPath(this.#root, key, '.json');
   }
 
+  /** Where transaction intents live; "@" never appears in an encoded key segment. */
+  get #intents(): string {
+    return path.join(this.#root, '@tx');
+  }
+
+  #intentFile(txid: string): string {
+    return path.join(this.#intents, `${txid}.intent`);
+  }
+
+  /** Under the key's lock, after finishing any transaction a crash left on it. */
+  #locked<T>(file: string, work: () => Promise<T>): Promise<T> {
+    return withLock(file, async () => {
+      await this.#recover(file);
+      return work();
+    });
+  }
+
+  /**
+   * A read that never sees half a transaction: when a transaction is under
+   * way on the key (its marker is there), wait for the key's lock, finish
+   * what a crash may have left, then read.
+   */
+  async #readFresh(file: string): Promise<StoredValue | null> {
+    if (await readOrNull(`${file}.tx`)) {
+      await withLock(file, () => this.#recover(file));
+    }
+    return this.#read(file);
+  }
+
+  /**
+   * Finishes, or undoes, a transaction that stopped midway on this key. Call
+   * while holding the key's lock. With its intent file there, the
+   * transaction had committed: every op is applied (each at most once, so
+   * this is safe to repeat and to run from several places). Without it, the
+   * transaction had not committed: this key's staged file goes.
+   */
+  async #recover(file: string): Promise<void> {
+    const marker = await readOrNull(`${file}.tx`);
+    if (!marker) return;
+    const txid = marker.toString('utf8').trim();
+    if (!/^[0-9a-f]{24}$/.test(txid)) {
+      await fs.rm(`${file}.tx`, { force: true });
+      return;
+    }
+    const intentRaw = await readOrNull(this.#intentFile(txid));
+    if (!intentRaw) {
+      await fs.rm(`${file}.${txid}.staged`, { force: true });
+      await this.#dropMarker(file, txid);
+      return;
+    }
+    const intent = JSON.parse(intentRaw.toString('utf8')) as TransactionIntent;
+    for (const op of intent.ops) await this.#applyIntentOp(op);
+    await fs.rm(this.#intentFile(txid), { force: true });
+    for (const op of intent.ops) await this.#dropMarker(path.join(this.#root, op.file), txid);
+  }
+
+  /** One op of a committed transaction, applied at most once. */
+  async #applyIntentOp(op: IntentOp): Promise<void> {
+    const target = path.join(this.#root, op.file);
+    if (op.staged !== undefined) {
+      try {
+        await fs.rename(path.join(this.#root, op.staged), target);
+      } catch (error) {
+        // Already moved into place (by us before a crash, or another recoverer).
+        if (!isErrno(error, 'ENOENT')) throw error;
+      }
+      return;
+    }
+    // A delete: only while the key still holds the value the transaction
+    // saw. Once deleted, or written again since, there is nothing to do.
+    const raw = await readOrNull(target);
+    if (!raw) return;
+    const stored = JSON.parse(raw.toString('utf8')) as StoredValue;
+    if ((stored.ver ?? '') === op.deleteVersion) await fs.rm(target, { force: true });
+  }
+
+  async #dropMarker(file: string, txid: string): Promise<void> {
+    const marker = await readOrNull(`${file}.tx`);
+    if (marker?.toString('utf8').trim() === txid) await fs.rm(`${file}.tx`, { force: true });
+  }
+
   async #read(file: string): Promise<StoredValue | null> {
     const raw = await readOrNull(file);
     if (!raw) return null;
@@ -176,13 +270,13 @@ export class FsKeyValueStore implements KeyValueStore {
   }
 
   async get<T>(key: string): Promise<T | null> {
-    const stored = await this.#read(this.#file(key));
+    const stored = await this.#readFresh(this.#file(key));
     return stored ? (stored.v as T) : null;
   }
 
   async set<T>(key: string, value: T, options?: KvSetOptions): Promise<void> {
     const file = this.#file(key);
-    await withLock(file, () => this.#replace(file, value, options));
+    await this.#locked(file, () => this.#replace(file, value, options));
   }
 
   /** Writes the file atomically. Call only while holding the key's lock. */
@@ -193,7 +287,7 @@ export class FsKeyValueStore implements KeyValueStore {
 
   async setIfAbsent<T>(key: string, value: T, options?: KvSetOptions): Promise<boolean> {
     const file = this.#file(key);
-    return withLock(file, async () => {
+    return this.#locked(file, async () => {
       if (await this.#read(file)) return false;
       await this.#replace(file, value, options);
       return true;
@@ -201,7 +295,7 @@ export class FsKeyValueStore implements KeyValueStore {
   }
 
   async getVersioned<T>(key: string): Promise<Versioned<T> | null> {
-    const stored = await this.#read(this.#file(key));
+    const stored = await this.#readFresh(this.#file(key));
     return stored ? { value: stored.v as T, version: stored.ver ?? '' } : null;
   }
 
@@ -212,7 +306,7 @@ export class FsKeyValueStore implements KeyValueStore {
     options?: KvSetOptions,
   ): Promise<boolean> {
     const file = this.#file(key);
-    return withLock(file, async () => {
+    return this.#locked(file, async () => {
       const current = await this.#read(file);
       if (!current || (current.ver ?? '') !== version) return false;
       await this.#replace(file, value, options);
@@ -222,7 +316,7 @@ export class FsKeyValueStore implements KeyValueStore {
 
   async take<T>(key: string): Promise<T | null> {
     const file = this.#file(key);
-    return withLock(file, async () => {
+    return this.#locked(file, async () => {
       const stored = await this.#read(file);
       await fs.rm(file, { force: true });
       return stored ? (stored.v as T) : null;
@@ -236,7 +330,7 @@ export class FsKeyValueStore implements KeyValueStore {
     options?: KvSetOptions,
   ): Promise<boolean> {
     const file = this.#file(key);
-    return withLock(file, async () => {
+    return this.#locked(file, async () => {
       const current = await this.#read(file);
       if (!current || canonicalJson(current.v) !== canonicalJson(expected)) return false;
       await this.#replace(file, value, options);
@@ -246,7 +340,7 @@ export class FsKeyValueStore implements KeyValueStore {
 
   async deleteIfValue<T>(key: string, expected: T): Promise<boolean> {
     const file = this.#file(key);
-    return withLock(file, async () => {
+    return this.#locked(file, async () => {
       const current = await this.#read(file);
       if (!current || canonicalJson(current.v) !== canonicalJson(expected)) return false;
       await fs.rm(file, { force: true });
@@ -256,7 +350,7 @@ export class FsKeyValueStore implements KeyValueStore {
 
   async delete(key: string): Promise<void> {
     const file = this.#file(key);
-    await withLock(file, () => fs.rm(file, { force: true }));
+    await this.#locked(file, () => fs.rm(file, { force: true }));
   }
 
   async list(prefix: string): Promise<string[]> {
@@ -273,41 +367,75 @@ export class FsKeyValueStore implements KeyValueStore {
     const keys: string[] = [];
     for (const name of names) {
       if (!name.endsWith('.json')) continue;
-      const stored = await this.#read(path.join(dir, name));
+      const stored = await this.#readFresh(path.join(dir, name));
       if (stored) keys.push(prefix + decodeSegment(name.slice(0, -'.json'.length)));
     }
     return keys.sort();
   }
 
+  /**
+   * Crash-safe and atomic for readers too:
+   *   1. every involved key's lock, in sorted order (and any transaction a
+   *      crash left on those keys is finished first);
+   *   2. conditions checked; nothing is written if one fails;
+   *   3. each new value is staged in its own file, and each written key gets
+   *      a marker naming the transaction (readers that see it wait for the
+   *      lock);
+   *   4. the intent file, listing every op, is written with one rename: the
+   *      commit point;
+   *   5. the ops are applied, then the intent and the markers go.
+   * A crash before 4 leaves the keys as they were (staged files and markers
+   * are undone by the next reader or writer); a crash after 4 is rolled
+   * forward by the next reader or writer of any involved key. A thrown
+   * error therefore means "outcome unknown", as with a lost connection to
+   * DynamoDB; the next read shows all of it or none of it.
+   */
   async transact(ops: KvTransactOp[], conditions: KvCondition[] = []): Promise<KvTransactResult> {
     assertValidTransaction(ops, conditions);
+    // Everything that can fail on its own is prepared before any write.
+    const prepared = ops.map((op) => {
+      const file = this.#file(opKey(op));
+      if (!('put' in op)) return { op, file, body: null };
+      const options = op.expiresAt === undefined ? {} : { expiresAt: op.expiresAt };
+      return { op, file, body: this.#serialize(op.value, options) };
+    });
     const keys = [...ops.map(opKey), ...conditions.map((condition) => condition.key)];
-    return withLocks(
-      keys.map((key) => this.#file(key)),
-      async () => {
-        const values = new Map<string, unknown>();
-        for (const key of keys) values.set(key, (await this.#read(this.#file(key)))?.v ?? null);
-        const failure = firstFailure(ops, conditions, (key) => values.get(key) ?? null);
-        if (failure) return failure;
-        // Every new file is written first, then each takes its place with one
-        // rename (or the key's file is removed): no reader ever sees half a
-        // value, and the locks keep every other writer out until all are done.
-        const staged = await Promise.all(
-          ops.map(async (op) => {
-            if (!('put' in op)) return { op, temp: null };
-            const options = op.expiresAt === undefined ? {} : { expiresAt: op.expiresAt };
-            const file = this.#file(op.put);
-            return { op, temp: await writeTemp(file, this.#serialize(op.value, options)) };
-          }),
-        );
-        for (const { op, temp } of staged) {
-          const file = this.#file(opKey(op));
-          if (temp) await fs.rename(temp, file);
-          else await fs.rm(file, { force: true });
+    const files = keys.map((key) => this.#file(key));
+    return withLocks(files, async () => {
+      for (const file of files) await this.#recover(file);
+      const stored = new Map<string, StoredValue | null>();
+      for (const [index, key] of keys.entries()) {
+        stored.set(key, await this.#read(files[index] ?? ''));
+      }
+      const failure = firstFailure(ops, conditions, (key) => stored.get(key)?.v ?? null);
+      if (failure) return failure;
+
+      const txid = randomBytes(12).toString('hex');
+      const relative = (file: string) => path.relative(this.#root, file);
+      const intent: TransactionIntent = { ops: [] };
+      for (const { op, file, body } of prepared) {
+        if (body !== null) {
+          const staged = `${file}.${txid}.staged`;
+          await fs.mkdir(path.dirname(file), { recursive: true });
+          await fs.writeFile(staged, body);
+          intent.ops.push({ file: relative(file), staged: relative(staged) });
+        } else {
+          const current = stored.get(opKey(op));
+          intent.ops.push({ file: relative(file), deleteVersion: current?.ver ?? '' });
         }
-        return { ok: true };
-      },
-    );
+      }
+      for (const { file } of prepared) {
+        const temp = await writeTemp(`${file}.tx`, txid);
+        await fs.rename(temp, `${file}.tx`);
+      }
+      const intentTemp = await writeTemp(this.#intentFile(txid), JSON.stringify(intent));
+      await fs.rename(intentTemp, this.#intentFile(txid));
+      // Committed.
+      for (const op of intent.ops) await this.#applyIntentOp(op);
+      await fs.rm(this.#intentFile(txid), { force: true });
+      for (const { file } of prepared) await this.#dropMarker(file, txid);
+      return { ok: true };
+    });
   }
 
   /** Reads the directory (there is no cheaper way on a file system), then cuts the page. */

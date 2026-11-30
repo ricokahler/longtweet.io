@@ -404,6 +404,26 @@ export function kvContract(
       ).toEqual({ ok: true });
     });
 
+    it('transact: a value that cannot be stored fails the whole transaction, untouched', async () => {
+      const { kv } = await setup();
+      await kv.set('users/u1', { n: 1 });
+      const unstorable = {
+        toJSON: () => {
+          throw new Error('cannot serialize');
+        },
+      };
+      await expect(
+        kv.transact([
+          { put: 'users/u1', ifValue: { n: 1 }, value: { n: 2 } },
+          { put: 'users/u2', value: { n: 2 } },
+          { put: 'users/u3', value: unstorable },
+        ]),
+      ).rejects.toThrow('cannot serialize');
+      expect(await kv.get('users/u1')).toEqual({ n: 1 });
+      expect(await kv.get('users/u2')).toBeNull();
+      expect(await kv.get('users/u3')).toBeNull();
+    });
+
     it('transact: rejects malformed transactions', async () => {
       const { kv } = await setup();
       const many = Array.from({ length: 26 }, (_, i) => ({ put: `bulk/k${i}`, value: i }));

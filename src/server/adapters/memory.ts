@@ -169,16 +169,17 @@ export class MemoryKeyValueStore implements KeyValueStore {
       };
       const failure = firstFailure(ops, conditions, current);
       if (failure) return failure;
-      for (const op of ops) {
-        if ('put' in op) {
-          this.#write(
-            op.put,
-            op.value,
-            op.expiresAt === undefined ? {} : { expiresAt: op.expiresAt },
-          );
-        } else {
-          this.#items.delete(op.delete);
-        }
+      // Every entry is built (and serialized) before any is applied, so a
+      // value that cannot be stored fails the whole transaction untouched.
+      const prepared = ops.map((op) => {
+        if (!('put' in op)) return { key: op.delete, entry: null };
+        const entry: Entry = { json: canonicalJson(op.value), version: newVersion() };
+        if (op.expiresAt !== undefined) entry.expiresAt = op.expiresAt;
+        return { key: op.put, entry };
+      });
+      for (const { key, entry } of prepared) {
+        if (entry) this.#items.set(key, entry);
+        else this.#items.delete(key);
       }
       return { ok: true };
     });
