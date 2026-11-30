@@ -309,9 +309,11 @@ describe('effective IAM grants', () => {
     );
     expect(can('logs:CreateLogGroup', '*')).toBe(false);
     const secrets = Object.keys(resourcesOfType(template, 'AWS::SecretsManager::Secret'));
-    expect(secrets).toHaveLength(3);
+    expect(secrets).toHaveLength(4);
     for (const secretId of secrets) {
-      expect(can('secretsmanager:GetSecretValue', `{${secretId}}`), secretId).toBe(true);
+      expect(can('secretsmanager:GetSecretValue', `{${secretId}}`), secretId).toBe(
+        /^(OriginSecret|StateSecret)/.test(secretId),
+      );
     }
     expect(
       can(
@@ -512,7 +514,10 @@ describe('health fixture', () => {
 describe('deletion sweeper', () => {
   it('runs the API function every 15 minutes to finish pending deletions', () => {
     const fnId = stack.getLogicalId(stack.fn.node.defaultChild as never);
-    const [, rule] = only(resourcesOfType(template, 'AWS::Events::Rule'));
+    const rule = Object.values(resourcesOfType(template, 'AWS::Events::Rule')).find(
+      (resource) => resource.Properties.ScheduleExpression === 'rate(15 minutes)',
+    );
+    if (!rule) throw new Error('Missing deletion sweeper rule');
     expect(rule.Properties.ScheduleExpression).toBe('rate(15 minutes)');
     expect(rule.Properties.State).toBe('ENABLED');
     const targets = rule.Properties.Targets as Array<Record<string, unknown>>;
@@ -582,8 +587,6 @@ describe('API Lambda', () => {
     expect(actions).toEqual(
       [
         'cloudfront:CreateInvalidation',
-        'cloudwatch:DescribeAlarms',
-        'cloudwatch:GetMetricData',
         'dynamodb:ConditionCheckItem',
         'dynamodb:DeleteItem',
         'dynamodb:GetItem',
@@ -604,10 +607,8 @@ describe('API Lambda', () => {
     );
     for (const statement of statements) {
       expect(statement.Effect).toBe('Allow');
-      if (statement.Action !== 'cloudwatch:GetMetricData') {
-        expect(statement.Resource).not.toBe('*');
-        expect(json(statement.Resource)).not.toMatch(/"\*"/);
-      }
+      expect(statement.Resource).not.toBe('*');
+      expect(json(statement.Resource)).not.toMatch(/"\*"/);
     }
     const byAction = (action: string) =>
       statements.find((s) => (Array.isArray(s.Action) ? s.Action : [s.Action]).includes(action));
@@ -769,14 +770,14 @@ describe('CloudFront', () => {
     });
   });
 
-  it('uses a stage name for enrollment and tags all three secrets', () => {
+  it('uses stage names for the owner secrets and tags every secret', () => {
     const secrets = Object.values(resourcesOfType(template, 'AWS::SecretsManager::Secret'));
-    expect(secrets).toHaveLength(3);
+    expect(secrets).toHaveLength(4);
     for (const secret of secrets) {
       if (String(secret.Properties.Description).includes('owner passkey')) {
         expect(secret.Properties.Name).toBe('LongTweet-staging-admin-enrollment');
         expect(secret.Properties.GenerateSecretString).toMatchObject({ PasswordLength: 48 });
-      } else {
+      } else if (secret.Properties.Name !== 'LongTweet-staging-owner-database') {
         expect(secret.Properties.Name).toBeUndefined();
       }
       expect(secret.Properties.Tags).toContainEqual({ Key: 'longtweet:stage', Value: 'staging' });
@@ -809,8 +810,10 @@ describe('CloudFront', () => {
     template.hasResourceProperties('AWS::Lambda::Function', {
       Environment: { Variables: Match.objectLike({ STATE_SECRET_ARN: { Ref: stateId } }) },
     });
-    // The only dynamic reference in the template is CloudFront's origin header.
-    expect(json(template.toJSON()).split('resolve:secretsmanager:')).toHaveLength(2);
+    const body = json(template.toJSON());
+    const dynamicReferences = body.split('resolve:secretsmanager:').slice(1);
+    expect(dynamicReferences).toHaveLength(2);
+    expect(dynamicReferences.every((ref) => !ref.slice(0, 160).includes(stateId))).toBe(true);
   });
 
   it('turns S3 403s (missing keys) into the 404 page with status 404', () => {
@@ -926,5 +929,107 @@ describe('stages', () => {
     expect(() => stageConfig('Prod')).toThrow();
     expect(() => stageConfig('a')).toThrow();
     expect(() => stageConfig('has_underscore')).toThrow();
+  });
+});
+
+describe('owner database isolation', () => {
+  it('uses an encrypted scale-to-zero cluster, durable queues and separate Lambdas outside the VPC', () => {
+    template.hasResourceProperties('AWS::RDS::DBCluster', {
+      DBClusterIdentifier: 'longtweet-staging-owner',
+      Engine: 'aurora-postgresql',
+      EnableHttpEndpoint: true,
+      ServerlessV2ScalingConfiguration: {
+        MinCapacity: 0,
+        MaxCapacity: 2,
+        SecondsUntilAutoPause: 300,
+      },
+      BackupRetentionPeriod: 7,
+      StorageEncrypted: true,
+      Tags: Match.arrayWith([{ Key: 'longtweet:stage', Value: 'staging' }]),
+    });
+    template.hasResourceProperties('AWS::RDS::DBInstance', {
+      DBInstanceClass: 'db.serverless',
+      PubliclyAccessible: false,
+    });
+    template.resourceCountIs('AWS::EC2::NatGateway', 0);
+    template.resourceCountIs('AWS::EC2::InternetGateway', 0);
+    template.hasResourceProperties('AWS::DynamoDB::Table', {
+      StreamSpecification: { StreamViewType: 'NEW_AND_OLD_IMAGES' },
+    });
+    template.hasResourceProperties('AWS::SQS::Queue', {
+      QueueName: 'LongTweet-staging-owner-ingest',
+      MessageRetentionPeriod: 1_209_600,
+      VisibilityTimeout: 180,
+      RedrivePolicy: { deadLetterTargetArn: Match.anyValue(), maxReceiveCount: 1000 },
+    });
+    template.hasResourceProperties('AWS::Lambda::EventSourceMapping', {
+      StartingPosition: 'TRIM_HORIZON',
+      DestinationConfig: { OnFailure: { Destination: Match.anyValue() } },
+    });
+    template.hasResourceProperties('AWS::Lambda::EventSourceMapping', {
+      BatchSize: 100,
+      FunctionResponseTypes: ['ReportBatchItemFailures'],
+    });
+    template.hasResourceProperties('AWS::CloudWatch::Alarm', {
+      AlarmName: 'LongTweet-staging-owner-ingest-dead-letter',
+      MetricName: 'ApproximateNumberOfMessagesVisible',
+    });
+    const owner = Object.values(resourcesOfType(template, 'AWS::Lambda::Function')).filter((fn) =>
+      String(fn.Properties.FunctionName).includes('LongTweet-staging-Owner'),
+    );
+    expect(owner).toHaveLength(5);
+    expect(owner.every((fn) => fn.Properties.VpcConfig === undefined)).toBe(true);
+
+    synth(stageConfig('production')).template.hasResource('AWS::RDS::DBCluster', {
+      DeletionPolicy: 'Retain',
+      Properties: { DeletionProtection: true, BackupRetentionPeriod: 14, StorageEncrypted: true },
+    });
+  });
+
+  it('keeps CloudFront and the default publish route independent of owner resources', () => {
+    const { Resources: resources } = template.toJSON() as {
+      Resources: Record<
+        string,
+        { Type: string; Properties: Record<string, unknown>; DependsOn?: string[] | string }
+      >;
+    };
+    const queueId = stack.getLogicalId(stack.ownerDb.queue.node.defaultChild as never);
+    const clusterId = stack.getLogicalId(stack.ownerDb.cluster.node.defaultChild as never);
+    const publicId = stack.getLogicalId(stack.fn.node.defaultChild as never);
+    const ownerId = stack.getLogicalId(stack.admin.node.defaultChild as never);
+    const cdnId = stack.getLogicalId(stack.distribution.node.defaultChild as never);
+    const routes = Object.entries(resources).filter(
+      ([, item]) => item.Type === 'AWS::ApiGatewayV2::Route',
+    );
+    const defaultRoute = routes.find(([, item]) => item.Properties.RouteKey === '$default')?.[0];
+    if (!defaultRoute) throw new Error('Missing public API route');
+
+    function references(value: unknown): string[] {
+      if (Array.isArray(value)) return value.flatMap(references);
+      if (!value || typeof value !== 'object') return [];
+      const record = value as Record<string, unknown>;
+      if (typeof record.Ref === 'string') return [record.Ref];
+      if (Array.isArray(record['Fn::GetAtt'])) return [String(record['Fn::GetAtt'][0])];
+      return Object.values(record).flatMap(references);
+    }
+    const seen = new Set<string>();
+    function visit(id: string) {
+      if (seen.has(id)) return;
+      seen.add(id);
+      const resource = resources[id];
+      if (!resource) return;
+      const explicit = Array.isArray(resource.DependsOn)
+        ? resource.DependsOn
+        : [resource.DependsOn];
+      for (const next of [...references(resource.Properties), ...explicit]) {
+        if (next && resources[next]) visit(next);
+      }
+    }
+    for (const id of [cdnId, publicId, defaultRoute]) visit(id);
+    for (const id of [clusterId, queueId, ownerId]) expect(seen).not.toContain(id);
+    expect(json(resources[publicId]?.Properties)).not.toContain('OWNER_CLUSTER_ARN');
+    expect(routes.map(([, resource]) => resource.Properties.RouteKey)).toEqual(
+      expect.arrayContaining(['ANY /api/admin/{proxy+}', 'ANY /api/admin-auth/{proxy+}']),
+    );
   });
 });

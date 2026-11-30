@@ -1,8 +1,6 @@
 import { expect, it } from 'vitest';
 import { createMemoryStorage } from '../adapters/memory';
-import { createApp } from '../app';
-import { noopInvalidator } from '../cdn';
-import { DEFAULT_LIMITS } from '../config';
+import { createAdminApp } from './routes';
 import { MemoryRateLimiter } from '../rate-limit';
 import { sha256Hex } from '../ids';
 import { ADMIN_KEY, createAdminSession, resolveAdminSession, type Owner } from './sessions';
@@ -47,20 +45,17 @@ it('guards private routes with the admin bearer, including when the session expi
   const storage = createMemoryStorage(now);
   await storage.kv.set(ADMIN_KEY, owner);
   const { token } = await createAdminSession(storage.kv, owner, now());
-  const app = createApp({
-    ...storage,
+  const app = createAdminApp({
+    kv: storage.kv,
     now,
+    ip: () => 'unknown',
     config: {
-      stage: 'local',
-      siteUrl: origin,
-      siteName: 'Long Tweet',
-      signups: 'open',
-      limits: DEFAULT_LIMITS,
-      x: null,
+      origin,
+      enrollmentToken: () => Promise.resolve('synthetic-unused-admin-token'),
+      readContent: () =>
+        import('./content').then(({ readLocalContent }) => readLocalContent(storage.kv, now())),
     },
-    cdn: noopInvalidator,
     rateLimiter: new MemoryRateLimiter(now),
-    admin: { origin, enrollmentToken: () => Promise.resolve('synthetic-unused-admin-token') },
   });
   const get = (path: string, bearer?: string) =>
     app.request(origin + path, {

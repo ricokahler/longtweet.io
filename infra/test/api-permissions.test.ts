@@ -9,13 +9,30 @@ import {
 } from '@aws-sdk/client-cloudwatch';
 import { CostExplorerClient, GetCostAndUsageCommand } from '@aws-sdk/client-cost-explorer';
 import { GetSecretValueCommand, SecretsManagerClient } from '@aws-sdk/client-secrets-manager';
-import { GetParametersCommand, SSMClient } from '@aws-sdk/client-ssm';
+import {
+  BeginTransactionCommand,
+  CommitTransactionCommand,
+  ExecuteStatementCommand,
+  RDSDataClient,
+  RollbackTransactionCommand,
+} from '@aws-sdk/client-rds-data';
+import { SendMessageBatchCommand, SQSClient } from '@aws-sdk/client-sqs';
+import { GetParameterCommand, GetParametersCommand, SSMClient } from '@aws-sdk/client-ssm';
 import { App } from 'aws-cdk-lib';
 import { Template } from 'aws-cdk-lib/assertions';
 import { mockClient } from 'aws-sdk-client-mock';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { DynamoKeyValueStore } from '../../src/server/adapters/dynamodb';
 import { S3BlobStore } from '../../src/server/adapters/s3';
+import { NodejsFunction } from 'aws-cdk-lib/aws-lambda-nodejs';
+import { createMemoryStorage } from '../../src/server/adapters/memory';
+import { adminRuntime, adminSecret } from '../../src/server/admin/lambda';
+import { createAdminApp } from '../../src/server/admin/routes';
+import { readPostgresContent } from '../../src/server/owner-db/content';
+import { DataApi, OWNER_DATABASE } from '../../src/server/owner-db/data';
+import { ingestHandler } from '../../src/server/owner-db/ingest';
+import { migrate } from '../../src/server/owner-db/migrate';
+import { enqueueContent } from '../../src/server/owner-db/queue';
 import { createAdminMetrics } from '../../src/server/admin/metrics';
 import { ADMIN_KEY, createAdminSession } from '../../src/server/admin/sessions';
 import { createApp } from '../../src/server/app';
@@ -49,6 +66,10 @@ const CDK_CONTEXT = (
 let webAssetsDir: string;
 let stack: LongTweetStack;
 let grants: PolicyStatement[];
+let roles: Record<string, PolicyStatement[]>;
+let ownerEnv: Record<string, string>;
+let dbSecret: { resourceArn: string; secretArn: string; database: string };
+let queueArn: string;
 /** The function's environment variables, as tokens like {OriginSecret1234}. */
 let fnEnv: Record<string, string>;
 
@@ -64,23 +85,47 @@ beforeAll(() => {
     env: { account: '123456789012', region: DEPLOY_REGION },
   });
   const template = Template.fromStack(stack);
-  const fnId = stack.getLogicalId(stack.fn.node.defaultChild as never);
-  const fn = template.findResources('AWS::Lambda::Function')[fnId] as {
-    Properties: { Environment: { Variables: Record<string, unknown> } };
+  const readEnv = (fn: NodejsFunction) => {
+    const id = stack.getLogicalId(fn.node.defaultChild as never);
+    const resource = template.findResources('AWS::Lambda::Function')[id] as {
+      Properties: { Environment: { Variables: Record<string, unknown> } };
+    };
+    return Object.fromEntries(
+      Object.entries(resource.Properties.Environment.Variables).map(([name, value]) => [
+        name,
+        resolve(value),
+      ]),
+    );
   };
-  fnEnv = Object.fromEntries(
-    Object.entries(fn.Properties.Environment.Variables).map(([name, value]) => [
-      name,
-      resolve(value),
-    ]),
-  );
+  fnEnv = readEnv(stack.fn);
+  ownerEnv = readEnv(stack.admin);
+  dbSecret = {
+    resourceArn: ownerEnv.OWNER_CLUSTER_ARN ?? '',
+    secretArn: ownerEnv.OWNER_SECRET_ARN ?? '',
+    database: OWNER_DATABASE,
+  };
+  queueArn = resolve(stack.resolve(stack.ownerDb.queue.queueArn) as unknown);
   const roleId = stack.getLogicalId(stack.fn.role?.node.defaultChild as never);
   const policies = Object.values(template.findResources('AWS::IAM::Policy')) as Array<{
     Properties: { Roles: unknown; PolicyDocument: { Statement: PolicyStatement[] } };
   }>;
-  const identity = policies
-    .filter((p) => JSON.stringify(p.Properties.Roles).includes(`"${roleId}"`))
-    .flatMap((p) => p.Properties.PolicyDocument.Statement);
+  const grantsFor = (id: string) =>
+    policies
+      .filter((p) => JSON.stringify(p.Properties.Roles).includes(`"${id}"`))
+      .flatMap((p) => p.Properties.PolicyDocument.Statement);
+  const identity = grantsFor(roleId);
+  const functions: [string, NodejsFunction][] = [
+    ['admin', stack.admin],
+    ['relay', stack.ownerDb.node.findChild('OwnerStream') as NodejsFunction],
+    ['ingest', stack.ownerDb.node.findChild('OwnerIngest') as NodejsFunction],
+    ['schema', stack.ownerDb.node.findChild('OwnerSchema') as NodejsFunction],
+  ];
+  roles = Object.fromEntries(
+    functions.map(([name, fn]) => [
+      name,
+      grantsFor(stack.getLogicalId(fn.role?.node.defaultChild as never)),
+    ]),
+  );
   const bucketPolicy = Object.values(template.findResources('AWS::S3::BucketPolicy'))[0] as {
     Properties: { PolicyDocument: { Statement: PolicyStatement[] } };
   };
@@ -126,7 +171,13 @@ function iamRequests(call: Recorded, secrets: Record<string, string>): Request[]
     case 'DeleteItemCommand':
       return [{ action: 'dynamodb:DeleteItem', resource: arn.table() }];
     case 'UpdateItemCommand':
-      return [{ action: 'dynamodb:UpdateItem', resource: arn.table() }];
+      return [
+        {
+          action: 'dynamodb:UpdateItem',
+          resource: arn.table(),
+          context: { 'dynamodb:LeadingKeys': (input.Key as { pk?: { S?: string } })?.pk?.S ?? '' },
+        },
+      ];
     case 'QueryCommand':
       return [{ action: 'dynamodb:Query', resource: arn.table() }];
     case 'TransactWriteItemsCommand': {
@@ -202,6 +253,21 @@ function iamRequests(call: Recorded, secrets: Record<string, string>): Request[]
           context: { 'aws:RequestedRegion': DEPLOY_REGION },
         },
       ];
+    case 'GetParameterCommand':
+      return [{ action: 'ssm:GetParameter', resource: arn.parameter(String(input.Name)) }];
+    case 'ExecuteStatementCommand':
+    case 'BeginTransactionCommand':
+    case 'CommitTransactionCommand':
+    case 'RollbackTransactionCommand':
+      return [
+        {
+          action: `rds-data:${call.command.replace(/Command$/, '')}`,
+          resource: String(input.resourceArn),
+        },
+        { action: 'secretsmanager:GetSecretValue', resource: String(input.secretArn) },
+      ];
+    case 'SendMessageBatchCommand':
+      return [{ action: 'sqs:SendMessage', resource: queueArn }];
     case 'GetParametersCommand':
       return (input.Names as string[]).map((name) => ({
         action: 'ssm:GetParameters',
@@ -229,16 +295,6 @@ async function recordJourney(): Promise<{ calls: Recorded[]; secrets: Record<str
   const cloudfront = mockClient(cloudfrontClient);
   cloudfront.on(CreateInvalidationCommand).resolves({});
 
-  const watchClient = new CloudWatchClient({ region: DEPLOY_REGION });
-  const watch = mockClient(watchClient);
-  watch.on(GetMetricDataCommand).resolves({ MetricDataResults: [] });
-  watch.on(DescribeAlarmsCommand).resolves({
-    MetricAlarms: [{ AlarmName: 'LongTweet-staging-lambda-errors', StateValue: 'OK' }],
-  });
-  const ceClient = new CostExplorerClient({ region: DEPLOY_REGION });
-  const ce = mockClient(ceClient);
-  ce.on(GetCostAndUsageCommand).resolves({ ResultsByTime: [] });
-
   // Cold start: stage parameters and secrets.
   const ssmClient = new SSMClient({ region: 'us-east-1' });
   const ssm = mockClient(ssmClient);
@@ -249,11 +305,11 @@ async function recordJourney(): Promise<{ calls: Recorded[]; secrets: Record<str
   secretsMock.on(GetSecretValueCommand).resolves({ SecretString: enrollmentToken });
   // The secret ids the function gets in its environment (tokens here).
   const secretRefs: Record<string, string> = {};
-  for (const name of ['ORIGIN_SECRET_ARN', 'STATE_SECRET_ARN', 'ADMIN_ENROLLMENT_SECRET_ARN']) {
+  for (const name of ['ORIGIN_SECRET_ARN', 'STATE_SECRET_ARN']) {
     const ref = fnEnv[name] ?? '';
     expect(ref, name).toMatch(/^\{.+\}$/);
     secretRefs[ref] = ref;
-    if (name !== 'ADMIN_ENROLLMENT_SECRET_ARN') await loadOriginSecret(secretsClient, ref);
+    await loadOriginSecret(secretsClient, ref);
   }
   await loadStageParameters(ssmClient, fnEnv.SSM_PREFIX ?? '');
 
@@ -275,14 +331,6 @@ async function recordJourney(): Promise<{ calls: Recorded[]; secrets: Record<str
     }
     return Promise.resolve(Response.json({ id_str: '42', screen_name: 'someone' }));
   });
-  const metrics = createAdminMetrics({
-    stage: 'staging',
-    distributionId: 'E123',
-    billingViewArn: fnEnv.ADMIN_BILLING_VIEW_ARN,
-    cloudWatch: watchClient,
-    costExplorer: ceClient,
-    now: clock,
-  });
   const app = createApp({
     kv,
     blobs,
@@ -297,12 +345,6 @@ async function recordJourney(): Promise<{ calls: Recorded[]; secrets: Record<str
       signups: 'open',
       x: { consumerKey: 'ck', consumerSecret: 'cs' },
       limits: { ...DEFAULT_LIMITS, exportPartMaxPosts: 1 },
-    },
-    admin: {
-      origin: 'https://staging.example',
-      enrollmentToken: () =>
-        loadOriginSecret(secretsClient, fnEnv.ADMIN_ENROLLMENT_SECRET_ARN ?? ''),
-      metrics: () => Promise.resolve(metrics),
     },
     logger: silentLogger,
     fetch,
@@ -416,19 +458,10 @@ async function recordJourney(): Promise<{ calls: Recorded[]; secrets: Record<str
   now += 10 * 60_000;
   await runDeletionSweep({ kv, blobs, cdn }, silentLogger, 'staging', clock);
 
-  await ok(call('POST', '/api/admin-auth/enroll/options', { token: enrollmentToken }));
-  await ok(call('GET', '/api/admin/content'), 401);
-  const owner = { generation: 'policy-test-owner', keys: [] };
-  await kv.set(ADMIN_KEY, owner);
-  const { token } = await createAdminSession(kv, owner, now);
-  for (const route of ['content', 'traffic/24h', 'cost', 'health']) {
-    await ok(call('GET', `/api/admin/${route}`, undefined, token));
-  }
-
   const calls: Recorded[] = [
     ...dynamo.calls(),
     ...s3.calls(),
-    ...[...cloudfront.calls(), ...watch.calls(), ...ce.calls()].map((c) => {
+    ...cloudfront.calls().map((c) => {
       const command = c.args[0] as { constructor: { name: string }; input: unknown };
       return { command: command.constructor.name, input: command.input };
     }),
@@ -448,8 +481,6 @@ async function recordJourney(): Promise<{ calls: Recorded[]; secrets: Record<str
       calls.push({ command: 'GetObjectCommand', input: { Key: key } });
   }
   cloudfront.restore();
-  watch.restore();
-  ce.restore();
   ssm.restore();
   secretsMock.restore();
   return { calls, secrets: secretRefs };
@@ -476,9 +507,6 @@ describe('the API role allows every AWS call the API makes', () => {
       'CreateInvalidationCommand',
       'GetParametersCommand',
       'GetSecretValueCommand',
-      'GetMetricDataCommand',
-      'DescribeAlarmsCommand',
-      'GetCostAndUsageCommand',
     ]) {
       expect(commands, expected).toContain(expected);
     }
@@ -516,11 +544,11 @@ describe('the API role allows every AWS call the API makes', () => {
       ['cloudwatch:GetMetricData', '*', { 'aws:RequestedRegion': 'us-west-2' }],
       [
         'ce:GetCostAndUsage',
-        `${fnEnv.ADMIN_BILLING_VIEW_ARN ?? ''}-other`,
+        `${ownerEnv.ADMIN_BILLING_VIEW_ARN ?? ''}-other`,
         { 'aws:RequestedRegion': DEPLOY_REGION },
       ],
     ] as const) {
-      expect(isAllowed(grants, { action, resource, context })).toBe(false);
+      expect(isAllowed(roles.admin ?? [], { action, resource, context })).toBe(false);
     }
   });
 
@@ -541,5 +569,174 @@ describe('the API role allows every AWS call the API makes', () => {
       isAllowed(grants, { action: 'dynamodb:ConditionCheckItem', resource: arn.table() }),
     ).toBe(true);
     expect(() => iamRequests({ command: 'ScanCommand', input: {} }, {})).toThrow(/add it/);
+  });
+});
+
+describe('the owner roles grant only the AWS commands their functions use', () => {
+  const record = (args: { args: unknown[] }): Recorded => {
+    const command = args.args[0] as { constructor: { name: string }; input: unknown };
+    return { command: command.constructor.name, input: command.input };
+  };
+
+  function check(role: string, calls: Recorded[], secrets: Record<string, string> = {}) {
+    expect(calls.length).toBeGreaterThan(0);
+    for (const call of calls) {
+      for (const request of iamRequests(call, secrets)) {
+        expect(isAllowed(roles[role] ?? [], request), request.action).toBe(true);
+        if (request.action.startsWith('rds-data:') || request.action.startsWith('sqs:')) {
+          expect(isAllowed(grants, request), request.action).toBe(false);
+        }
+      }
+    }
+  }
+
+  it('checks the isolated admin API and its one rate-limit partition', async () => {
+    const watchClient = new CloudWatchClient({ region: DEPLOY_REGION });
+    const watch = mockClient(watchClient);
+    watch.on(GetMetricDataCommand).resolves({ MetricDataResults: [] });
+    watch.on(DescribeAlarmsCommand).resolves({
+      MetricAlarms: [{ AlarmName: 'LongTweet-staging-lambda-errors', StateValue: 'OK' }],
+    });
+    const ceClient = new CostExplorerClient({ region: DEPLOY_REGION });
+    const ce = mockClient(ceClient);
+    ce.on(GetCostAndUsageCommand).resolves({ ResultsByTime: [] });
+
+    const ssmClient = new SSMClient({ region: DEPLOY_REGION });
+    const ssm = mockClient(ssmClient);
+    ssm
+      .on(GetParameterCommand)
+      .resolves({ Parameter: { Value: '{"siteUrl":"https://staging.example"}' } });
+    const secretsClient = new SecretsManagerClient({ region: DEPLOY_REGION });
+    const secrets = mockClient(secretsClient);
+    const fakeToken = 'synthetic-owner-policy-token-unused';
+    secrets.on(GetSecretValueCommand).resolves({ SecretString: fakeToken });
+    const rds = new RDSDataClient({ region: DEPLOY_REGION });
+    const sql = mockClient(rds);
+    sql.on(ExecuteStatementCommand).resolves({ records: [[{ stringValue: '{}' }]] });
+    const dynamo = fakeDynamo();
+    const db = new DataApi(rds, dbSecret);
+    const { kv } = createMemoryStorage();
+    const owner = { generation: 'test-owner', keys: [] };
+    await kv.set(ADMIN_KEY, owner);
+    const { token } = await createAdminSession(kv, owner, Date.now());
+    const runtime = await adminRuntime(ssmClient, ownerEnv.RUNTIME_PARAMETER ?? '');
+    const origin = runtime.siteUrl ?? '';
+    const originSecret = await adminSecret(secretsClient, ownerEnv.ORIGIN_SECRET_ARN ?? '');
+    const metrics = createAdminMetrics({
+      stage: 'staging',
+      distributionId: 'E123',
+      billingViewArn: ownerEnv.ADMIN_BILLING_VIEW_ARN,
+      cloudWatch: watchClient,
+      costExplorer: ceClient,
+    });
+    const app = createAdminApp({
+      kv,
+      originSecret,
+      config: {
+        origin,
+        enrollmentToken: () =>
+          adminSecret(secretsClient, ownerEnv.ADMIN_ENROLLMENT_SECRET_ARN ?? ''),
+        readContent: (now) => readPostgresContent(db, now),
+        metrics: () => Promise.resolve(metrics),
+      },
+      rateLimiter: new DynamoRateLimiter({ client: dynamo.client, tableName: 'table' }),
+      ip: () => '203.0.113.7',
+      now: Date.now,
+    });
+    const headers = { 'x-origin-verify': originSecret, Authorization: `Bearer ${token}` };
+    const enroll = await app.request(origin + '/api/admin-auth/enroll/options', {
+      method: 'POST',
+      headers: { ...headers, Origin: origin, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ token: fakeToken }),
+    });
+    expect(enroll.status).toBe(200);
+    for (const route of ['content', 'traffic/24h', 'cost', 'health']) {
+      expect((await app.request(`${origin}/api/admin/${route}`, { headers })).status).toBe(200);
+    }
+    const refs: Record<string, string> = {};
+    for (const name of ['ORIGIN_SECRET_ARN', 'ADMIN_ENROLLMENT_SECRET_ARN']) {
+      const ref = ownerEnv[name] ?? '';
+      refs[ref] = ref;
+    }
+    const calls = [
+      ...dynamo.calls(),
+      ...[...secrets.calls(), ...ssm.calls(), ...watch.calls(), ...ce.calls(), ...sql.calls()].map(
+        record,
+      ),
+    ];
+    expect(calls.map((call) => call.command)).toEqual(
+      expect.arrayContaining([
+        'GetParameterCommand',
+        'GetSecretValueCommand',
+        'GetMetricDataCommand',
+        'GetCostAndUsageCommand',
+        'DescribeAlarmsCommand',
+        'ExecuteStatementCommand',
+        'UpdateItemCommand',
+      ]),
+    );
+    check('admin', calls, refs);
+    expect(
+      isAllowed(roles.admin ?? [], {
+        action: 'dynamodb:UpdateItem',
+        resource: arn.table(),
+        context: { 'dynamodb:LeadingKeys': 'users' },
+      }),
+    ).toBe(false);
+  });
+
+  it('checks the ingest, relay and schema SQL commands against separate roles', async () => {
+    const rds = new RDSDataClient({ region: DEPLOY_REGION });
+    const sql = mockClient(rds);
+    sql.on(ExecuteStatementCommand).resolves({});
+    sql.on(BeginTransactionCommand).resolves({ transactionId: 'policy-test-transaction' });
+    sql.on(CommitTransactionCommand).resolves({});
+    sql.on(RollbackTransactionCommand).resolves({});
+    const db = new DataApi(rds, dbSecret);
+    await ingestHandler(db)({ maintenance: true });
+    check('ingest', sql.calls().map(record));
+    sql.resetHistory();
+    await migrate(db, [{ id: 'policy-example', sql: 'SELECT 1' }]);
+    sql.on(ExecuteStatementCommand, { sql: 'SELECT failure' }).rejects(new Error('Fake SQL error'));
+    await expect(migrate(db, [{ id: 'policy-invalid', sql: 'SELECT failure' }])).rejects.toThrow(
+      'Fake SQL error',
+    );
+    expect(
+      sql
+        .calls()
+        .map(record)
+        .map((call) => call.command),
+    ).toEqual(
+      expect.arrayContaining([
+        'ExecuteStatementCommand',
+        'BeginTransactionCommand',
+        'CommitTransactionCommand',
+        'RollbackTransactionCommand',
+      ]),
+    );
+    check('schema', sql.calls().map(record));
+
+    const sqs = new SQSClient({ region: DEPLOY_REGION });
+    const queue = mockClient(sqs);
+    queue.on(SendMessageBatchCommand).resolves({});
+    await enqueueContent(
+      sqs,
+      'policy-test-queue',
+    )([
+      {
+        kind: 'account_created',
+        entity_id: 'test-writer',
+        provider: 'local',
+        created_at: '2026-11-30T12:00:00Z',
+        occurred_at: '2026-11-30T12:00:00Z',
+      },
+    ]);
+    check('relay', queue.calls().map(record));
+    expect(
+      isAllowed(roles.ingest ?? [], {
+        action: 'rds-data:BeginTransaction',
+        resource: dbSecret.resourceArn,
+      }),
+    ).toBe(false);
   });
 });

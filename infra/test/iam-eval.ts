@@ -67,7 +67,7 @@ function conditionsHold(statement: PolicyStatement, request: Request): boolean {
     for (const [key, expected] of Object.entries(entries)) {
       const actual = request.context?.[key];
       const patterns = list(expected).map(String);
-      if (operator === 'StringLike') {
+      if (operator === 'StringLike' || operator === 'ForAllValues:StringLike') {
         if (actual === undefined || !patterns.some((p) => wildcard(p, actual))) return false;
       } else if (operator === 'StringEquals') {
         if (actual === undefined || !patterns.includes(actual)) return false;

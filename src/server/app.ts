@@ -1,5 +1,3 @@
-import { changeAccountAnalytics } from './admin/content';
-import { adminRoutes, type AdminConfig } from './admin/routes';
 import { Hono, type Context, type MiddlewareHandler } from 'hono';
 import { bodyLimit } from 'hono/body-limit';
 import { matchedRoutes } from 'hono/route';
@@ -96,7 +94,6 @@ export interface AppDeps {
   kv: KeyValueStore;
   blobs: BlobStore;
   config: AppConfig;
-  admin?: AdminConfig;
   rateLimiter: RateLimiter;
   cdn: CdnInvalidator;
   /** Where "download all" archives go. Defaults to a local store served by this app. */
@@ -338,13 +335,6 @@ export function createApp(deps: AppDeps): Hono<AppEnv> {
     if (!result.allowed) throw new ApiError(429, 'rate_limited', result.retryAfterSeconds);
   }
 
-  if (deps.admin) {
-    app.route(
-      '/api',
-      adminRoutes({ kv, config: deps.admin, rateLimiter, ip: (c) => requestInfo(c).ip, now }),
-    );
-  }
-
   // Public ----------------------------------------------------------------
 
   // Uptime checks, no auth.
@@ -428,10 +418,7 @@ export function createApp(deps: AppDeps): Hono<AppEnv> {
       throw new ApiError(409, 'handle_taken');
     }
     try {
-      const created = await changeAccountAnalytics(kv, user, 'publish', {
-        write: { put: userKey(user.id), value: user, ifAbsent: true },
-      });
-      if (!created) throw new Error('Could not allocate a user id');
+      await kv.set<UserRecord>(userKey(user.id), user);
     } catch (error) {
       await kv.delete(handleKey('local', handle));
       throw error;
@@ -494,11 +481,7 @@ export function createApp(deps: AppDeps): Hono<AppEnv> {
       createdAt: nowIso(),
       lastSignInAt: nowIso(),
     };
-    if (
-      await changeAccountAnalytics(kv, fresh, 'publish', {
-        write: { put: userKey(id), value: fresh, ifAbsent: true },
-      })
-    ) {
+    if (await kv.setIfAbsent<UserRecord>(userKey(id), fresh)) {
       await kv.set<HandleRecord>(handleKey('x', identity.handle), { userId: id });
       return fresh;
     }

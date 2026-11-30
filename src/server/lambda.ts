@@ -4,7 +4,6 @@ import { HeadObjectCommand, S3Client } from '@aws-sdk/client-s3';
 import { GetSecretValueCommand, SecretsManagerClient } from '@aws-sdk/client-secrets-manager';
 import { GetParametersCommand, SSMClient } from '@aws-sdk/client-ssm';
 import { handle, type LambdaContext, type LambdaEvent } from '@hono/aws-lambda';
-import type { AdminMetrics } from './admin/metrics';
 import { DynamoKeyValueStore } from './adapters/dynamodb';
 import { S3BlobStore } from './adapters/s3';
 import { createApp, type RequestInfo, type RequestLike } from './app';
@@ -128,8 +127,6 @@ async function buildHandler() {
   const kv = new DynamoKeyValueStore({ client: dynamo, tableName });
   const blobs = new S3BlobStore({ client: s3, bucket });
   const logger = createJsonLogger({ stage });
-  const enrollmentSecret = process.env.ADMIN_ENROLLMENT_SECRET_ARN;
-  let metrics: Promise<AdminMetrics> | undefined;
   const app = createApp({
     kv,
     blobs,
@@ -140,22 +137,6 @@ async function buildHandler() {
     rateLimiter: new DynamoRateLimiter({ client: dynamo, tableName }),
     cdn,
     config,
-    ...(config.siteUrl && enrollmentSecret
-      ? {
-          admin: {
-            origin: config.siteUrl,
-            enrollmentToken: () => loadOriginSecret(secrets, enrollmentSecret),
-            metrics: () =>
-              (metrics ??= import('./admin/metrics').then(({ createAdminMetrics }) =>
-                createAdminMetrics({
-                  stage,
-                  distributionId: params.runtime.distributionId,
-                  billingViewArn: process.env.ADMIN_BILLING_VIEW_ARN,
-                }),
-              )),
-          },
-        }
-      : {}),
     logger,
     requestInfo: lambdaRequestInfo,
   });

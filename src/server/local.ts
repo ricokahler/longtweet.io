@@ -3,6 +3,8 @@ import http, { type IncomingMessage, type ServerResponse } from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { getRequestListener } from '@hono/node-server';
+import { createAdminApp } from './admin/routes';
+import { readLocalContent } from './admin/content';
 import { createFsStorage } from './adapters/fs';
 import { createApp, type RequestInfo, type RequestLike } from './app';
 import { deriveSealingKey } from './auth/sealed';
@@ -84,14 +86,6 @@ const enrollmentToken = process.env.ADMIN_ENROLLMENT_TOKEN;
 const app = createApp({
   ...storage,
   config,
-  ...(enrollmentToken
-    ? {
-        admin: {
-          origin: config.siteUrl ?? `http://localhost:${port}`,
-          enrollmentToken: () => Promise.resolve(enrollmentToken),
-        },
-      }
-    : {}),
   rateLimiter: new MemoryRateLimiter(),
   cdn: noopInvalidator,
   logger,
@@ -107,6 +101,20 @@ const app = createApp({
 // client disconnects is still counted until the app is done with it.
 const drain = new Drain();
 const api = getRequestListener(trackFetch(app.fetch, drain));
+const admin = enrollmentToken
+  ? createAdminApp({
+      kv: storage.kv,
+      config: {
+        origin: config.siteUrl ?? `http://localhost:${port}`,
+        enrollmentToken: () => Promise.resolve(enrollmentToken),
+        readContent: (now) => readLocalContent(storage.kv, now),
+      },
+      rateLimiter: new MemoryRateLimiter(),
+      ip: (c) => localRequestInfo(c).ip,
+      now: Date.now,
+    })
+  : null;
+const adminApi = admin ? getRequestListener(trackFetch(admin.fetch, drain)) : null;
 
 const CONTENT_TYPES: Record<string, string> = {
   '.html': 'text/html; charset=utf-8',
@@ -207,6 +215,7 @@ async function main() {
       const url = new URL(raw, 'http://localhost');
       const route = routeRequest(rawPath);
 
+      if (adminApi && /^\/api\/admin(?:-auth)?\//.test(rawPath)) return adminApi(req, res);
       if (route.kind === 'api') return api(req, res);
 
       if (route.kind === 'redirect') {

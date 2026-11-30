@@ -2,11 +2,13 @@ import { timingSafeEqual } from 'node:crypto';
 import type { AuthenticationResponseJSON, RegistrationResponseJSON } from '@simplewebauthn/server';
 import { Hono, type Context } from 'hono';
 import { bodyLimit } from 'hono/body-limit';
-import type { KeyValueStore, KvTransactOp } from '../adapters/types';
+import { ORIGIN_SECRET_HEADER } from '../../shared/constants';
+import type { KvTransactOp } from '../adapters/types';
 import { ApiError } from '../errors';
 import { newSecret, sha256Hex } from '../ids';
 import type { RateLimiter } from '../rate-limit';
-import { readContentStats } from './content';
+import { databaseResuming } from '../owner-db/data';
+import type { ContentStats } from './content';
 import type { AdminMetrics } from './metrics';
 import {
   ADMIN_KEY,
@@ -15,6 +17,7 @@ import {
   isSecret,
   resolveAdminSession,
   type AdminSession,
+  type AdminStore,
   type Owner,
 } from './sessions';
 
@@ -33,11 +36,13 @@ interface Challenge {
 export interface AdminConfig {
   origin: string;
   enrollmentToken: () => Promise<string>;
+  readContent: (now: number) => Promise<ContentStats>;
   metrics?: () => Promise<AdminMetrics>;
 }
 
 interface AdminDeps {
-  kv: KeyValueStore;
+  kv: AdminStore;
+  originSecret?: string;
   config: AdminConfig;
   rateLimiter: RateLimiter;
   ip: (c: Context) => string;
@@ -66,8 +71,39 @@ function credentialId(value: unknown): string | null {
   return typeof id === 'string' && /^[A-Za-z0-9_-]{1,1400}$/.test(id) ? id : null;
 }
 
-export function adminRoutes({ kv, config, rateLimiter, ip, now }: AdminDeps) {
+export function createAdminApp({ kv, config, rateLimiter, ip, now, originSecret }: AdminDeps) {
   const app = new Hono<Env>();
+  app.use('*', async (c, next) => {
+    c.header('Cache-Control', 'no-store');
+    c.header('X-Content-Type-Options', 'nosniff');
+    c.header('X-Robots-Tag', 'noindex, nofollow');
+    if (
+      originSecret &&
+      !timingSafeEqual(
+        Buffer.from(sha256Hex(c.req.header(ORIGIN_SECRET_HEADER) ?? ''), 'hex'),
+        Buffer.from(sha256Hex(originSecret), 'hex'),
+      )
+    )
+      throw new ApiError(403, 'forbidden');
+    await next();
+  });
+  app.onError((error, c) => {
+    if (databaseResuming(error)) {
+      c.header('Retry-After', '2');
+      return c.json({ error: 'database_waking' }, 503);
+    }
+    if (error.name === 'DatabaseUnavailableException' || error.name === 'ServiceUnavailableError') {
+      return c.json({ error: 'database_unavailable' }, 503);
+    }
+    if (error instanceof ApiError) {
+      if (error.retryAfterSeconds !== undefined)
+        c.header('Retry-After', String(error.retryAfterSeconds));
+      return c.json({ error: error.code }, error.status);
+    }
+    console.error('Owner API request failed', error.name);
+    return c.json({ error: 'internal' }, 500);
+  });
+  app.notFound((c) => c.json({ error: 'not_found' }, 404));
   const { origin, hostname: rpID } = new URL(config.origin);
   const webauthn = () => import('./passkeys');
 
@@ -170,7 +206,7 @@ export function adminRoutes({ kv, config, rateLimiter, ip, now }: AdminDeps) {
       }
       throw denied();
     } catch (error) {
-      await auditFailure(kind, knownId);
+      if (error instanceof ApiError) await auditFailure(kind, knownId);
       throw error;
     }
   }
@@ -243,12 +279,12 @@ export function adminRoutes({ kv, config, rateLimiter, ip, now }: AdminDeps) {
       }
       throw denied();
     } catch (error) {
-      await auditFailure(kind, registeredId);
+      if (error instanceof ApiError) await auditFailure(kind, registeredId);
       throw error;
     }
   }
 
-  app.use('/admin/*', async (c, next) => {
+  app.use('/api/admin/*', async (c, next) => {
     const session = await resolveAdminSession(kv, c.req.header('Authorization'), now);
     if (!session) throw new ApiError(401, 'unauthorized');
     c.set('admin', session);
@@ -256,9 +292,8 @@ export function adminRoutes({ kv, config, rateLimiter, ip, now }: AdminDeps) {
     await next();
   });
 
-  for (const path of ['/admin/*', '/admin-auth/*']) {
+  for (const path of ['/api/admin/*', '/api/admin-auth/*']) {
     app.use(path, async (c, next) => {
-      c.header('X-Robots-Tag', 'noindex, nofollow');
       if (c.req.method === 'POST' && c.req.header('Origin') !== origin) {
         throw new ApiError(400, 'bad_request');
       }
@@ -273,16 +308,16 @@ export function adminRoutes({ kv, config, rateLimiter, ip, now }: AdminDeps) {
     );
   }
 
-  app.post('/admin-auth/sign-in/options', async (c) => {
+  app.post('/api/admin-auth/sign-in/options', async (c) => {
     await limited(c);
     return c.json(await startAuthentication('sign-in'));
   });
-  app.post('/admin-auth/sign-in/verify', async (c) => {
+  app.post('/api/admin-auth/sign-in/verify', async (c) => {
     await limited(c);
     const owner = await checkedAuthentication(await json(c), 'sign-in');
     return c.json(await createAdminSession(kv, owner, now()));
   });
-  app.post('/admin-auth/enroll/options', async (c) => {
+  app.post('/api/admin-auth/enroll/options', async (c) => {
     await limited(c);
     const body = await json(c);
     try {
@@ -293,17 +328,17 @@ export function adminRoutes({ kv, config, rateLimiter, ip, now }: AdminDeps) {
         await startRegistration('enroll', owner?.generation ?? null, { enrollmentHash }),
       );
     } catch (error) {
-      await auditFailure('enroll', null);
+      if (error instanceof ApiError) await auditFailure('enroll', null);
       throw error;
     }
   });
-  app.post('/admin-auth/enroll/verify', async (c) => {
+  app.post('/api/admin-auth/enroll/verify', async (c) => {
     await limited(c);
     await finishRegistration(await json(c), 'enroll');
     return c.json({ ok: true });
   });
 
-  app.get('/admin/session', (c) => {
+  app.get('/api/admin/session', (c) => {
     const session = c.get('admin');
     return c.json({
       count: session.owner.keys.length,
@@ -311,15 +346,15 @@ export function adminRoutes({ kv, config, rateLimiter, ip, now }: AdminDeps) {
       expiresAt: session.value.expiresAt,
     });
   });
-  app.post('/admin/sign-out', async (c) => {
+  app.post('/api/admin/sign-out', async (c) => {
     await kv.delete(c.get('admin').key);
     return c.body(null, 204);
   });
-  app.post('/admin/passkeys/options', async (c) => {
+  app.post('/api/admin/passkeys/options', async (c) => {
     await limited(c);
     return c.json(await startAuthentication('reauth', c.get('admin')));
   });
-  app.post('/admin/passkeys/authorize', async (c) => {
+  app.post('/api/admin/passkeys/authorize', async (c) => {
     await limited(c);
     const session = c.get('admin');
     const owner = await checkedAuthentication(await json(c), 'reauth', session);
@@ -328,20 +363,22 @@ export function adminRoutes({ kv, config, rateLimiter, ip, now }: AdminDeps) {
       await startRegistration('add', owner.generation, { session: { ...session, owner } }),
     );
   });
-  app.post('/admin/passkeys/verify', async (c) => {
+  app.post('/api/admin/passkeys/verify', async (c) => {
     await limited(c);
     const owner = await finishRegistration(await json(c), 'add', c.get('admin'));
     return c.json({ count: owner.keys.length });
   });
-  app.get('/admin/content', async (c) => c.json(await readContentStats(kv, now())));
-  app.get('/admin/traffic/:range', async (c) => {
+  app.get('/api/admin/content', async (c) => c.json(await config.readContent(now())));
+  app.get('/api/admin/traffic/:range', async (c) => {
     const range = c.req.param('range');
     if (range !== '24h' && range !== '7d' && range !== '30d' && range !== '15mo')
       throw new ApiError(400, 'bad_request');
     return c.json((await (await config.metrics?.())?.traffic(range)) ?? null);
   });
-  app.get('/admin/cost', async (c) => c.json((await (await config.metrics?.())?.cost()) ?? null));
-  app.get('/admin/health', async (c) =>
+  app.get('/api/admin/cost', async (c) =>
+    c.json((await (await config.metrics?.())?.cost()) ?? null),
+  );
+  app.get('/api/admin/health', async (c) =>
     c.json((await (await config.metrics?.())?.health()) ?? null),
   );
 

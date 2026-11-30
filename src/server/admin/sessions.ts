@@ -2,6 +2,11 @@ import type { KeyValueStore } from '../adapters/types';
 import { newSecret, sha256Hex } from '../ids';
 import type { Passkey } from './passkeys';
 
+export type AdminStore = Pick<
+  KeyValueStore,
+  'get' | 'getVersioned' | 'set' | 'setIfVersion' | 'take' | 'transact' | 'delete'
+>;
+
 export const ADMIN_KEY = 'admin/owner';
 export const MAX_PASSKEYS = 5;
 const HOUR = 60 * 60_000;
@@ -26,7 +31,7 @@ export interface AdminSession {
 export const isSecret = (value: unknown): value is string =>
   typeof value === 'string' && /^[A-Za-z0-9_-]{43}$/.test(value);
 
-export async function createAdminSession(kv: KeyValueStore, owner: Owner, now: number) {
+export async function createAdminSession(kv: AdminStore, owner: Owner, now: number) {
   const token = newSecret();
   const expiresAt = now + HOUR;
   await kv.set<StoredSession>(
@@ -38,7 +43,7 @@ export async function createAdminSession(kv: KeyValueStore, owner: Owner, now: n
 }
 
 export async function resolveAdminSession(
-  kv: KeyValueStore,
+  kv: AdminStore,
   authorization: string | undefined,
   now: () => number,
 ): Promise<AdminSession | null> {

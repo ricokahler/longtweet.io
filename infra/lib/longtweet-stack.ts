@@ -26,6 +26,7 @@ import { PRODUCTION_STAGE, type StageConfig } from '../config';
 import { renderHealthFixture } from '../../src/shared/render/health-fixture';
 import { renderNotFoundPage } from '../../src/shared/render/not-found-page';
 import { HEALTH_FIXTURE_KEY } from '../../src/shared/routing';
+import { OwnerDatabase, ownerFunction } from './owner-database';
 import { viewerRequestCode, viewerResponseCode } from './edge-functions';
 import {
   APP_PREFIX,
@@ -69,6 +70,8 @@ export class LongTweetStack extends Stack {
   readonly config: StageConfig;
   /** The API Lambda (Hono app). */
   readonly fn: NodejsFunction;
+  readonly admin: NodejsFunction;
+  readonly ownerDb: OwnerDatabase;
   /** HTTP API in front of the Lambda, reached through CloudFront /api/*. */
   readonly api: apigw.HttpApi;
   /** Accounts, sessions, the post index and rate-limit counters. */
@@ -134,6 +137,7 @@ export class LongTweetStack extends Stack {
       partitionKey: { name: 'pk', type: dynamodb.AttributeType.STRING },
       sortKey: { name: 'sk', type: dynamodb.AttributeType.STRING },
       billingMode: dynamodb.BillingMode.PAY_PER_REQUEST,
+      stream: dynamodb.StreamViewType.NEW_AND_OLD_IMAGES,
       pointInTimeRecoverySpecification: { pointInTimeRecoveryEnabled: true },
       timeToLiveAttribute: 'ttl',
       encryption: dynamodb.TableEncryption.AWS_MANAGED,
@@ -213,8 +217,6 @@ export class LongTweetStack extends Stack {
         SSM_PREFIX: prefix,
         ORIGIN_SECRET_ARN: originSecret.secretArn,
         STATE_SECRET_ARN: stateSecret.secretArn,
-        ADMIN_ENROLLMENT_SECRET_ARN: adminEnrollment.secretArn,
-        ...(billingView ? { ADMIN_BILLING_VIEW_ARN: billingView } : {}),
         SITE_NAME: config.siteName,
         SIGNUPS: config.signups,
         ...(knownSiteUrl ? { SITE_URL: knownSiteUrl } : {}),
@@ -286,7 +288,7 @@ export class LongTweetStack extends Stack {
       new iam.PolicyStatement({
         sid: 'StageSecrets',
         actions: ['secretsmanager:GetSecretValue'],
-        resources: [originSecret.secretArn, stateSecret.secretArn, adminEnrollment.secretArn],
+        resources: [originSecret.secretArn, stateSecret.secretArn],
       }),
     );
     this.fn.addToRolePolicy(
@@ -299,7 +301,45 @@ export class LongTweetStack extends Stack {
       }),
     );
 
-    this.fn.addToRolePolicy(
+    this.ownerDb = new OwnerDatabase(this, 'OwnerDatabase', { stage, table: this.table, destroy });
+    this.admin = ownerFunction(this, 'OwnerApi', stage, 'src/server/admin/lambda.ts', {
+      environment: {
+        ...this.ownerDb.connection,
+        STAGE: stage,
+        TABLE_NAME: this.table.tableName,
+        RUNTIME_PARAMETER: `${prefix}/runtime`,
+        ORIGIN_SECRET_ARN: originSecret.secretArn,
+        ADMIN_ENROLLMENT_SECRET_ARN: adminEnrollment.secretArn,
+        ...(billingView ? { ADMIN_BILLING_VIEW_ARN: billingView } : {}),
+      },
+    });
+    this.admin.node.addDependency(this.ownerDb.schema);
+    this.ownerDb.grant(this.admin);
+    this.admin.addToRolePolicy(
+      new iam.PolicyStatement({
+        actions: ['secretsmanager:GetSecretValue'],
+        resources: [originSecret.secretArn, adminEnrollment.secretArn],
+      }),
+    );
+    this.admin.addToRolePolicy(
+      new iam.PolicyStatement({
+        actions: ['ssm:GetParameter'],
+        resources: [
+          `arn:${Aws.PARTITION}:ssm:${Aws.REGION}:${Aws.ACCOUNT_ID}:parameter${prefix}/runtime`,
+        ],
+      }),
+    );
+    this.admin.addToRolePolicy(
+      new iam.PolicyStatement({
+        actions: ['dynamodb:UpdateItem'],
+        resources: [this.table.tableArn],
+        conditions: {
+          'ForAllValues:StringLike': { 'dynamodb:LeadingKeys': ['ratelimit/admin-auth/*'] },
+        },
+      }),
+    );
+
+    this.admin.addToRolePolicy(
       new iam.PolicyStatement({
         sid: 'CloudFrontTraffic',
         actions: ['cloudwatch:GetMetricData'],
@@ -307,7 +347,7 @@ export class LongTweetStack extends Stack {
         conditions: { StringEquals: { 'aws:RequestedRegion': 'us-east-1' } },
       }),
     );
-    this.fn.addToRolePolicy(
+    this.admin.addToRolePolicy(
       new iam.PolicyStatement({
         sid: 'StageAlarms',
         actions: ['cloudwatch:DescribeAlarms'],
@@ -318,7 +358,7 @@ export class LongTweetStack extends Stack {
       }),
     );
     if (billingView) {
-      this.fn.addToRolePolicy(
+      this.admin.addToRolePolicy(
         new iam.PolicyStatement({
           sid: 'StageBillingView',
           actions: ['ce:GetCostAndUsage'],
@@ -344,6 +384,16 @@ export class LongTweetStack extends Stack {
       }),
       createDefaultStage: true,
     });
+    const ownerIntegration = new HttpLambdaIntegration('OwnerApiIntegration', this.admin, {
+      payloadFormatVersion: apigw.PayloadFormatVersion.VERSION_2_0,
+    });
+    for (const route of ['/api/admin/{proxy+}', '/api/admin-auth/{proxy+}']) {
+      this.api.addRoutes({
+        path: route,
+        methods: [apigw.HttpMethod.ANY],
+        integration: ownerIntegration,
+      });
+    }
     const defaultStage = this.api.defaultStage?.node.defaultChild as apigw.CfnStage | undefined;
     defaultStage?.addPropertyOverride('DefaultRouteSettings', {
       ThrottlingRateLimit: config.apiThrottle.rateLimit,
@@ -722,6 +772,7 @@ export class LongTweetStack extends Stack {
     // Outputs ---------------------------------------------------------------
 
     new CfnOutput(this, 'SiteUrl', { value: this.siteUrl, description: 'Open this in a browser' });
+    new CfnOutput(this, 'OwnerIngestQueueUrl', { value: this.ownerDb.queue.queueUrl });
     new CfnOutput(this, 'AdminEnrollmentSecretArn', { value: adminEnrollment.secretArn });
     new CfnOutput(this, 'DistributionId', { value: this.distribution.distributionId });
     new CfnOutput(this, 'DistributionDomainName', {

@@ -3,7 +3,6 @@ import { contentKey, pageKey, POST_CACHE_CONTROL } from '../../shared/constants'
 import { postUrl, renderPostPage } from '../../shared/render/post-page';
 import type { PostContent, PostRecord, PostSummary, UserPostRecord } from '../../shared/types';
 import type { CdnInvalidator } from '../cdn';
-import { changePostAnalytics } from '../admin/content';
 
 // Reading and writing posts. publishPost is the one way a post gets stored,
 // used by the API, the seed script and the migration of 2020 posts.
@@ -145,11 +144,7 @@ export async function publishPost(
     throw error;
   }
   const live: PostRecord = { ...claim, state: 'live' };
-  if (
-    !(await changePostAnalytics(stores.kv, live, 'publish', {
-      write: { put: postRecordKey(post.id), value: live, ifValue: claim },
-    }))
-  ) {
+  if (!(await stores.kv.setIfValue<StoredPost>(postRecordKey(post.id), claim, live))) {
     // Withdrawn while we wrote (account deletion, or the sweep). The id was
     // ours, so what is stored under it is what we wrote: remove it.
     await stores.blobs.delete(pageKey(post.id));
@@ -176,14 +171,7 @@ export async function rollBackPublish(
   await stores.blobs.delete(pageKey(post.id));
   await stores.cdn?.invalidatePosts([post.id]);
   await stores.blobs.delete(contentKey(post.id));
-  const record = await stores.kv.get<StoredPost>(postRecordKey(post.id));
-  if (isLive(record)) {
-    await changePostAnalytics(stores.kv, record, 'rollback', {
-      write: { put: postRecordKey(post.id), value: TOMBSTONE, ifValue: record },
-    });
-  } else if (isClaim(record)) {
-    await stores.kv.setIfValue<StoredPost>(postRecordKey(post.id), record, TOMBSTONE);
-  }
+  await stores.kv.set<StoredPost>(postRecordKey(post.id), TOMBSTONE);
   await stores.kv.delete(userPostKey(post.authorId, post.id));
   await stores.kv.delete(publishingKey(post.id));
 }
@@ -280,9 +268,7 @@ export async function readClaim(kv: KeyValueStore, postId: string): Promise<Owne
  * then the index entry goes.
  */
 export async function retirePost(kv: KeyValueStore, owned: OwnedPost): Promise<void> {
-  await changePostAnalytics(kv, owned.post, 'delete', {
-    write: { put: postRecordKey(owned.post.id), value: TOMBSTONE, ifValue: owned.post },
-  });
+  await kv.setIfVersion<StoredPost>(postRecordKey(owned.post.id), TOMBSTONE, owned.version);
   await kv.delete(userPostKey(owned.post.authorId, owned.post.id));
 }
 

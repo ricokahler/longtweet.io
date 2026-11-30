@@ -1,44 +1,40 @@
 import { DynamoDBClient } from '@aws-sdk/client-dynamodb';
+import { SQSClient } from '@aws-sdk/client-sqs';
 import { DynamoKeyValueStore } from '../src/server/adapters/dynamodb';
-import { createFsStorage } from '../src/server/adapters/fs';
-import { backfillContentStats } from '../src/server/admin/backfill';
-import { claimServerPid } from '../src/server/server-pid';
-import { args, fail, runCli, userPath } from './migration/cli/shared';
+import { backfillContentEvents } from '../src/server/admin/backfill';
+import { enqueueContent } from '../src/server/owner-db/queue';
+import { args, fail, runCli } from './migration/cli/shared';
 import { assertPlainTableName } from './migration/load/target';
 
 const usage =
-  'Usage: npm run backfill:analytics -- --data-dir <dir> | --table <new-stack-table> [--region <region>]';
+  'Usage: npm run backfill:analytics -- --table <new-stack-table> --queue <owner-ingest-queue-url> [--region <region>]';
 
 process.exitCode = await runCli(async () => {
-  const options = args(
+  const {
+    table,
+    queue,
+    region = 'us-east-1',
+  } = args(
     {
-      'data-dir': { type: 'string' },
       table: { type: 'string' },
+      queue: { type: 'string' },
       region: { type: 'string' },
     },
     usage,
   );
-  const dir = options['data-dir'];
-  const table = options.table;
-  if (Boolean(dir) === Boolean(table) || (dir && options.region)) fail(usage, 64);
-
-  if (table) {
-    assertPlainTableName(table);
-    const client = new DynamoDBClient({ region: options.region ?? 'us-east-1' });
-    try {
-      await backfillContentStats(new DynamoKeyValueStore({ client, tableName: table }));
-    } finally {
-      client.destroy();
-    }
-  } else if (dir) {
-    const path = userPath(dir);
-    const release = await claimServerPid(path, 0);
-    try {
-      await backfillContentStats(createFsStorage(path).kv);
-    } finally {
-      release();
-    }
+  if (!table || !queue) fail(usage, 64);
+  assertPlainTableName(table);
+  const dynamo = new DynamoDBClient({ region });
+  const sqs = new SQSClient({ region });
+  try {
+    await backfillContentEvents(
+      new DynamoKeyValueStore({ client: dynamo, tableName: table }),
+      enqueueContent(sqs, queue),
+    );
+  } finally {
+    dynamo.destroy();
+    sqs.destroy();
   }
-  console.log('Analytics backfill complete.');
+  console.log('Existing content events queued.');
   return 0;
 });

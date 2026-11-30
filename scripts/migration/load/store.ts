@@ -31,8 +31,6 @@ import type {
   KvTransactResult,
   Storage,
 } from '../../../src/server/adapters/types';
-import { changeAccountAnalytics, changePostAnalytics } from '../../../src/server/admin/content';
-import type { PostRecord, UserRecord } from '../../../src/shared/types';
 import { claimServerPid, DataDirInUseError } from '../../../src/server/server-pid';
 import { canonicalJson, sha256 } from '../util/common';
 import { LockLost } from './journal';
@@ -184,29 +182,6 @@ export function withMarker(value: unknown, marker: WriteMarker): unknown {
   return { ...(value as Record<string, unknown>), [MARKER_FIELD]: marker };
 }
 
-function isLivePost(value: unknown): value is PostRecord {
-  if (!value || typeof value !== 'object') return false;
-  const post = value as Partial<PostRecord>;
-  return (
-    !('deleted' in post) &&
-    post.state !== 'publishing' &&
-    typeof post.id === 'string' &&
-    typeof post.authorId === 'string' &&
-    typeof post.createdAt === 'string' &&
-    typeof post.lang === 'string'
-  );
-}
-
-function isAccount(value: unknown): value is UserRecord {
-  if (!value || typeof value !== 'object') return false;
-  const account = value as Partial<UserRecord>;
-  return (
-    (account.provider === 'x' || account.provider === 'local') &&
-    typeof account.id === 'string' &&
-    typeof account.createdAt === 'string'
-  );
-}
-
 /**
  * The migration's view of any of the app's storage adapters (memory, fs,
  * DynamoDB plus S3), through their own conditional operations: setIfAbsent,
@@ -240,52 +215,14 @@ export class AdapterMigrationStore implements MigrationStore {
   }
   kvReplace(key: string, expected: unknown, value: unknown, options: KvWriteOptions = {}) {
     const { fence, ...rest } = options;
-    const write: KvTransactOp = { put: key, value, ifValue: expected, ...rest };
-    return this.#replaceRecord(key, expected, write, fence, () =>
-      this.storage.kv.setIfValue(key, expected, value, rest),
-    );
+    return fence
+      ? this.#fenced({ put: key, value, ifValue: expected, ...rest }, fence)
+      : this.storage.kv.setIfValue(key, expected, value, rest);
   }
   kvDeleteIf(key: string, expected: unknown, options: Pick<KvWriteOptions, 'fence'> = {}) {
-    return this.#replaceRecord(
-      key,
-      expected,
-      { delete: key, ifValue: expected },
-      options.fence,
-      () => this.storage.kv.deleteIfValue(key, expected),
-    );
-  }
-  async #replaceRecord(
-    key: string,
-    expected: unknown,
-    write: KvTransactOp,
-    fence: Fence | undefined,
-    fallback: () => Promise<boolean>,
-  ) {
-    // A post or account may have been backfilled since the migration wrote
-    // it. Remove its counts with the same fenced write that removes or
-    // replaces the source. Backfill can then count any restored live record.
-    const guard = fence && { key: fence.key, equals: fence.equals };
-    let changed: boolean;
-    if (key.startsWith('posts/') && isLivePost(expected)) {
-      changed = await changePostAnalytics(this.storage.kv, expected, 'rollback', { write, guard });
-    } else if (key.startsWith('users/') && isAccount(expected)) {
-      changed = await changeAccountAnalytics(this.storage.kv, expected, 'rollback', {
-        write,
-        guard,
-      });
-    } else {
-      return fence ? this.#fenced(write, fence) : fallback();
-    }
-    if (
-      !changed &&
-      fence &&
-      canonicalJson(await this.kvGet(fence.key)) !== canonicalJson(fence.equals)
-    ) {
-      throw new LockLost(
-        `${fence.key} no longer holds this run's lock (it expired or a successor took it); stopping`,
-      );
-    }
-    return changed;
+    return options.fence
+      ? this.#fenced({ delete: key, ifValue: expected }, options.fence)
+      : this.storage.kv.deleteIfValue(key, expected);
   }
   kvTransact(ops: KvTransactOp[], conditions?: KvCondition[]) {
     return this.storage.kv.transact(ops, conditions);
