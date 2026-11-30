@@ -1,78 +1,160 @@
 Long Tweet: three design directions (exploration only, no app changes)
+Round 2: dark mode is first-class, a theme toggle, palettes derived with color2k from base colors,
+dark share cards, and the compose editor.
 
 Every direction renders the same post: Rico's 2020 post (legacy/blog.md, his text as written)
 plus a short "Addendum: what a post is made of" section inserted before his closing section
 break, so every element shows up: h3, ordered and unordered lists, inline code, a fenced code
 block, a long two-paragraph blockquote, a table, a link and an image with a caption.
 
+FILES (the same set for each prefix: a-signal, b-notebook, c-broadside)
+<prefix>.post.phone.light.png / .dark.png         post page, first screen, 390x844 at 2x (780x1688)
+<prefix>.post.desktop.light.png / .dark.png       post page, first screen, 1440x900
+<prefix>.elements.phone.light.png / .dark.png     the added section to the end of the page at 390
+                                                  wide, 2x: h2, h3, lists, inline code, image with
+                                                  caption, blockquote, code block, table, link,
+                                                  section break, footer
+<prefix>.elements.desktop.light.png / .dark.png   the same section at 1440 wide
+<prefix>.compose-write.phone.light.png / .dark.png    editor, Write tab, 390x844 at 2x
+<prefix>.compose-preview.phone.light.png / .dark.png  editor, Preview tab, 390x844 at 2x
+<prefix>.card.png                                 1200x630 share image (og:image), light
+<prefix>.card.dark.png                            1200x630 share image, dark variant
+<prefix>.x-preview.light.png                      mock of the post in a light X timeline, light card
+<prefix>.x-preview.dark.png                       mock of the post in a dark X timeline, dark card
+(The round 1 files keep their names. card.png is now the light card; c-broadside's light card is
+new, its old black card is now card.dark.png.)
+
+DARK MODE AND THE TOGGLE (all three)
+- Every color is a light-dark(light, dark) pair on :root with color-scheme: light dark, so the
+  page follows the system with no media query and no second copy of the palette.
+- The toggle sets color-scheme on <html> to the opposite of what is showing and remembers it on
+  this device (localStorage "theme"). A 240-byte inline script in <head> applies a stored choice
+  before the first paint, so there is no flash. Without script the button does nothing and the
+  page simply follows the system.
+- The toggle costs 345 bytes on the post page (script plus button) and is counted in the
+  overhead below. DESIGN.md says "There is no theme switch, so there is nothing to store on the
+  device"; this changes that (one stored preference, not a cookie).
+- light-dark() needs Chrome 123, Safari 17.5 or Firefox 120. Older browsers fall back to their
+  own default colors (black on white, or white on black), so text stays readable.
+- Share cards: X shows the same og:image in light and dark timelines, so a post gets one image.
+  The dark card is an alternative, not an automatic switch: pick one per direction site-wide, or
+  render the card in the theme the author had on when they published.
+
+PALETTES
+Only the base colors are picked. Every other value is computed at build time with color2k
+(mix, darken, lighten, readableColor, transparentize, getContrast), written as plain color2k
+calls so each one maps onto a Flair 1.0 theme function of the base colors. mix(a, b, w) is w of
+b. "until" means repeat the step until the contrast check passes; the step counts are the ones
+this build needed.
+
+================================================================================================
 A. SIGNAL (a-signal.*): modern editorial grotesk
-One system sans for everything, set big: a 36 to 64px title with tight tracking, 17 to 19px
-body at line height 1.65, white paper, near-black ink and a single cobalt accent that does all
-the signaling (links, list markers, the bar over the title, the quote rule, the section break).
-No ornament. It reads like a current feature page and is the most comfortable on a cheap phone,
-because a sans at this size stays crisp at low resolution. Risk: it looks like many modern blogs.
 
+One system sans for everything, set big: a 36 to 64px title with tight tracking, 17 to 19px body at line height 1.65, and a single cobalt accent that does all the signaling (links, list markers, the bar over the title, the quote rule, the section break). No ornament. It reads like a current feature page and is the most comfortable on a cheap phone, because a sans at this size stays crisp at low resolution. Dark mode is a blue-black, not gray, so the cobalt still feels like the same brand. Risk: it looks like many modern blogs.
+
+Toggle: Masthead, right side: a round outlined button with a half-filled circle, just left of Write (on compose, left of the @handle).
+
+Base colors: paper #ffffff, accent #2438d4
+
+Tokens (light / dark):
+  bg        #ffffff / #0f1019    light: paper (base). dark: mix(mix(readableColor(paper), accent, 0.06), paper, 0.05)
+  ink       #1b1c25 / #eeeeef    light: mix(mix(readableColor(paper), accent, 0.06), paper, 0.1). dark: mix(paper, bg, 0.07)
+  tint      #f2f3fc / #1f2028    light: mix(bg, accent, 0.06). dark: mix(bg, ink, 0.07)
+  ink-2     #696970 / #999a9e    mix(ink, bg, 0.38), then mix(c, ink, 0.1) until 4.5:1 on tint (steps: light 1, dark 0)
+  rule      #e1e1e3 / #2c2d35    mix(bg, ink, 0.13) (hairlines, decorative)
+  line      #929396 / #6d6d73    mix(bg, ink, 0.42), then mix(c, ink, 0.1) until 3:1 on bg (steps: light 1, dark 0)
+  a         #2438d4 / #7885e8    light: accent until 4.5:1 on tint. dark: accent, then 10 steps of lighten(c, 0.02) until 4.5:1 on tint
+  on-a      #ffffff / #000000    readableColor(a)
+
+Contrast, measured (WCAG ratio, target):
+  light  ink on bg 16.94, ink-2 on bg 5.45, ink-2 on tint 4.93, ink on tint 15.33, a on bg 8.10, a on tint 7.33, on-a on a 8.10, line on bg 3.07
+  dark   ink on bg 16.34, ink-2 on bg 6.74, ink-2 on tint 5.77, ink on tint 13.98, a on bg 5.70, a on tint 4.88, on-a on a 6.32, line on bg 3.69
+  Targets: 4.5 for text, 3 for control borders and the yellow on the band.
+
+Bytes: fixed overhead 3,871 B for a plain post (limit 4,096), 5,028 B with every conditional style (limit 5,120). Stylesheet 3,210 B (base 2,053 + conditional 1,157).
+
+================================================================================================
 B. NOTEBOOK (b-notebook.*): a writer's notebook that keeps Markdown visible
-The page is set in the system monospace on faint graph paper, and Markdown's own marks stay on
-the page in green: # before the title, ## and ### before headings (hung in the margin on wide
-screens), > before each quoted paragraph, - for bullets, backticks around inline code, --- for a
-section break. Code blocks are inverted panels, tables have dashed rules, and captions get a
-numbered reference like [1]. It says "written in Markdown" and suits technical posts. Cost:
-monospace is slower to read in long prose.
 
+The page is set in the system monospace on faint graph paper, and Markdown's own marks stay on the page in green: # before the title, ## and ### before headings (hung in the margin on wide screens), > before each quoted paragraph, - for bullets, backticks around inline code, --- for a section break. Code blocks are inverted panels, tables have dashed rules, and captions get a numbered reference like [1]. In dark mode the grid stays, a shade off the background. It says "written in Markdown" and suits technical posts. Cost: monospace is slower to read in long prose.
+
+Toggle: Masthead, right side: a square outlined button with the half-filled circle, left of Write (on compose, left of the @handle).
+
+Base colors: paper #f5f4ee, accent #1a6a43
+
+Tokens (light / dark):
+  bg        #f5f4ee / #0e1210    light: paper (base). dark: mix(mix(readableColor(paper), accent, 0.06), paper, 0.05)
+  ink       #1a1e1b / #e5e4de    light: mix(mix(readableColor(paper), accent, 0.06), paper, 0.1). dark: mix(paper, bg, 0.07)
+  tint      #e8e7e1 / #1d211e    light: mix(bg, ink, 0.06). dark: mix(bg, ink, 0.07)
+  ink-2     #656763 / #939490    mix(ink, bg, 0.38), then mix(c, ink, 0.1) until 4.5:1 on tint (steps: light 1, dark 0)
+  rule      #d9d8d3 / #2a2d2b    mix(bg, ink, 0.13) (hairlines, decorative)
+  line      #8c8e89 / #686a67    mix(bg, ink, 0.42), then mix(c, ink, 0.1) until 3:1 on bg (steps: light 1, dark 0)
+  a         #1a6a43 / #269c63    light: accent until 4.5:1 on tint. dark: accent, then 6 steps of lighten(c, 0.02) until 4.5:1 on tint
+  on-a      #ffffff / #000000    readableColor(a)
+  grid      #eae9e3 / #191c1a    mix(bg, ink, 0.05) (graph paper lines)
+  pre       #1a261f / #080a09    light: mix(ink, accent, 0.1). dark: mix(bg, readableColor(paper), 0.45)
+  pi        #f5f4ee / #e5e4de    code text. light: bg. dark: ink
+
+Contrast, measured (WCAG ratio, target):
+  light  ink on bg 15.30, ink on grid 13.86, ink-2 on bg 5.19, ink-2 on tint 4.61, ink on tint 13.61, a on bg 5.98, a on tint 5.32, pi on pre 14.21, on-a on a 6.59, line on bg 3.00
+  dark   ink on bg 14.81, ink on grid 13.49, ink-2 on bg 6.18, ink-2 on tint 5.34, ink on tint 12.79, a on bg 5.41, a on tint 4.67, pi on pre 15.58, on-a on a 6.02, line on bg 3.46
+  Targets: 4.5 for text, 3 for control borders and the yellow on the band.
+
+Bytes: fixed overhead 3,884 B for a plain post (limit 4,096), 5,112 B with every conditional style (limit 5,120). Stylesheet 3,243 B (base 2,015 + conditional 1,228).
+
+================================================================================================
 C. BROADSIDE (c-broadside.*): bold, high-contrast magazine
-A black masthead band with a yellow LT block as the mark, a huge black-weight serif title (40 to
-96px) and, on desktop, a two-column layout with the byline in a left rail under a heavy rule.
-Drop cap on the first paragraph, section heads numbered in yellow tags (01, 02), quotes as pull
-quotes between heavy rules with a yellow quote block, code in a dark panel with a yellow edge,
-reversed table heads. Yellow is only ever a fill behind black text, so contrast stays extreme in
-both modes. The most distinctive in a timeline, the loudest for a quiet post, and the closest to
-the byte limit.
 
-FILES (same set for each prefix a-signal, b-notebook, c-broadside)
-<prefix>.post.phone.light.png      post page, first screen, 390x844 at 2x (780x1688)
-<prefix>.post.phone.dark.png       same, dark mode
-<prefix>.post.desktop.light.png    post page, first screen, 1440x900
-<prefix>.post.desktop.dark.png     same, dark mode
-<prefix>.elements.phone.light.png  the added section to the end of the page at 390 wide, 2x:
-                                   h2, h3, lists, inline code, image with caption, blockquote,
-                                   code block, table, link, section break, footer
-<prefix>.elements.phone.dark.png   same, dark mode
-<prefix>.elements.desktop.light.png  same section at 1440 wide
-<prefix>.elements.desktop.dark.png   same, dark mode
-<prefix>.card.png                  the 1200x630 share image (og:image, summary_large_image)
-<prefix>.x-preview.light.png       mock of the post in an X timeline with that card, 598 wide at 2x
-<prefix>.x-preview.dark.png        same, X in dark mode
+A black masthead band with a yellow LT block as the mark, a huge black-weight serif title (40 to 96px) and, on desktop, a two-column layout with the byline in a left rail under a heavy rule. Drop cap on the first paragraph, section heads numbered in yellow tags (01, 02), quotes set large in italic against a thick yellow bar, code in a dark panel with a yellow edge, reversed table heads. Yellow is only ever a fill behind black text, so contrast stays extreme in both modes; in dark mode links get a translucent yellow highlighter. The most distinctive in a timeline, the loudest for a quiet post, and it sits exactly on the byte limit.
 
+Toggle: Inside the black masthead band: a white outlined square with the half-filled circle, left of WRITE (on compose, left of the @handle).
+
+Base colors: paper #ffffff, accent #ffd400
+
+Tokens (light / dark):
+  bg        #ffffff / #0d0d0d    light: paper (base). dark: mix(mix(readableColor(paper), accent, 0), paper, 0.05)
+  ink       #0a0a0a / #eeeeee    light: mix(mix(readableColor(paper), accent, 0), paper, 0.04). dark: mix(paper, bg, 0.07)
+  ink-2     #676767 / #999999    mix(ink, bg, 0.38), then mix(c, ink, 0.1) until 4.5:1 on tint (steps: light 0, dark 0)
+  u         #ffd400 / #ffd40073  link highlight. light: accent. dark: transparentize(accent, 0.55), the most opaque step of 0.05 that keeps ink at 4.5:1 on the blend over bg
+  hl        #ffd400              accent, both modes (fills only, never text)
+  on-hl     #000000              readableColor(accent)
+  band      #000000              masthead band: readableColor(paper), both modes
+  band-ink  #ffffff              readableColor(band)
+  pre       #1c1c1c              code panel: mix(readableColor(paper), paper, 0.11), both modes
+  pre-ink   #f4f4f4              mix(paper, pre, 0.05)
+  veil      #80808021            transparentize(mix(readableColor(paper), paper, 0.5), 0.87), one translucent gray for inline code and table rules in both modes
+
+Contrast, measured (WCAG ratio, target):
+  light  ink on bg 19.80, ink-2 on bg 5.66, ink on veil-flat 17.06, ink on u-flat 13.83, on-hl on hl 14.67, pre-ink on pre 15.49, bg on ink 19.80, band-ink on band 21.00, hl on band 14.67
+  dark   ink on bg 16.75, ink-2 on bg 6.82, ink on veil-flat 14.69, ink on u-flat 4.80, on-hl on hl 14.67, pre-ink on pre 15.49, bg on ink 16.75, band-ink on band 21.00, hl on band 14.67
+  Targets: 4.5 for text, 3 for control borders and the yellow on the band. "u-flat" and "veil-flat" are the translucent colors blended over bg.
+
+Bytes: fixed overhead 3,993 B for a plain post (limit 4,096), 5,116 B with every conditional style (limit 5,120). Stylesheet 3,295 B (base 2,172 + conditional 1,123).
+
+================================================================================================
 HARD RULES, MEASURED
-Fixed overhead (page bytes minus the article and the title twice; includes og:image and the
-summary_large_image tag, about 75 bytes the current page doesn't carry):
-  Signal     plain post 3,590 B   every conditional style 4,802 B   (limits 4,096 / 5,120)
-  Notebook   plain post 3,608 B   every conditional style 5,071 B
-  Broadside  plain post 3,760 B   every conditional style 5,109 B   (no headroom left)
-Stylesheets are split into base rules and conditional rules (headings, lists, quotes, code,
-images, tables, breaks), as the current page does.
-Contrast (WCAG, light and dark): every text pair is at least 4.5:1. Lowest text pairs:
-Signal 7.0, Notebook 5.3 (green on the code tint), Broadside 6.3 (text on the dark link
-highlight). Control borders are at least 3.3:1.
-320px: no direction scrolls sideways (page scrollWidth is 320). Wide code and tables scroll
-inside the column.
-System fonts only. No em dashes in any copy written for this (the ones on screen are in
-Rico's 2020 title and text). X is X everywhere.
+- One request, CSS inline. Fixed overhead = page bytes minus the article and the title twice. It
+  includes the toggle (345 B), og:image and the summary_large_image tag (about 75 B the current
+  page doesn't carry). All three are under both limits; Broadside has 4 bytes of headroom with every style.
+- Contrast: every text pair is at least 4.5:1 in light and dark (lowest: Signal 4.88 accent on
+  dark tint, Notebook 4.61 muted on tint, Broadside 4.80 text on the dark link highlight).
+- 320px: no page scrolls sideways (post and compose scrollWidth is 320).
+- System fonts only. No em dashes in any copy written for this (the ones on screen are in
+  Rico's 2020 title and text). X is X everywhere.
 
 NOTES
 - Fonts: this box only has DejaVu, so shots use Android's fonts (Roboto for system-ui, Noto Serif)
   injected by the screenshot script. Mono is DejaVu Sans Mono, which Menlo is built from.
-  Apple shows SF and Georgia, Windows Segoe UI and Georgia.
 - X shows a large card as the image with the domain in a dark chip over its bottom-left corner,
-  then "From longtweet.io" under it. It doesn't print the title, so the title has to be in the
-  image, and the bottom-left corner of every card is kept empty for the chip.
-- Adopting any of these cards means rendering one share image per post at publish time. Today
-  the post page sends a "summary" card with no image.
+  then "From longtweet.io" under it. It doesn't print the title, so the title is in the image and
+  the bottom-left corner of every card stays empty. Today posts send a "summary" card with no
+  image, so any of these needs one rendered image per post at publish time.
 - Captions assume the renderer turns a Markdown image title, ![alt](src "caption"), into
   <figure> and <figcaption>. markdown-it doesn't do that today.
+- The editor mockups reuse each direction's masthead and post styles (the preview is the post).
+  The app stylesheet is not under the post budget.
 
 RECOMMENDATION
-Signal. It is the easiest to read for a long post on a phone, has the most byte headroom
-(about 300 B under both limits), and the cobalt dot and bar are enough to be recognizable.
-If standing out in the timeline matters more, use Broadside's share card with Signal's page.
+Signal. It is the easiest to read for a long post on a phone, its dark mode keeps the brand, and
+it has the most byte headroom (at least 90 B under both limits, toggle included). If standing out in
+the timeline matters more, use Broadside's share card with Signal's page.
