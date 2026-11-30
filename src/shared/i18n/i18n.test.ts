@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   CATALOGS,
+  LOCALE_NAMES,
   LOCALES,
   matchLocale,
   parseAcceptLanguage,
@@ -70,25 +71,64 @@ describe('catalogs', () => {
 
 describe('translate', () => {
   it('interpolates and formats numbers in the locale', () => {
-    expect(translate('en', 'compose.charMax', { max: 300000 })).toBe('up to 300,000');
-    expect(translate('es', 'home.signedInAs', { handle: 'rico' })).toBe(
-      'Sesión iniciada como @rico.',
+    expect(translate('en', 'compose.charOver', { count: 300412, max: 300000 })).toBe(
+      '300,412 of 300,000 characters',
     );
-    expect(translate('fr', 'compose.charMax', { max: 300000 })).toMatch(/^maximum 300\s000$/u);
+    expect(translate('es', 'posts.signedInX', { handle: 'rico' })).toBe(
+      'Sesión iniciada como @rico en X.',
+    );
+    expect(translate('fr', 'compose.charOver', { count: 300412, max: 300000 })).toMatch(
+      /^300\s412 sur 300\s000 caractères$/u,
+    );
   });
 
   it('picks plural forms with Intl.PluralRules', () => {
-    expect(translate('en', 'posts.count', { count: 1 })).toBe('1 post');
-    expect(translate('en', 'posts.count', { count: 2 })).toBe('2 posts');
-    expect(translate('fr', 'posts.count', { count: 0 })).toBe('0 publication');
-    expect(translate('fr', 'posts.count', { count: 1000000 })).toMatch(/de publications$/);
-    expect(translate('pt-BR', 'posts.count', { count: 0 })).toBe('Nenhuma publicação');
-    expect(translate('pt-BR', 'posts.count', { count: 3 })).toBe('3 publicações');
-    expect(translate('es', 'posts.count', { count: 1 })).toBe('1 publicación');
+    expect(translate('en', 'compose.charCount', { count: 1 })).toBe('1 character');
+    expect(translate('en', 'compose.charCount', { count: 2 })).toBe('2 characters');
+    expect(translate('fr', 'compose.charCount', { count: 0 })).toBe('0 caractère');
+    expect(translate('fr', 'compose.charCount', { count: 1000000 })).toMatch(/de caractères$/);
+    expect(translate('pt-BR', 'compose.charCount', { count: 0 })).toBe('0 caracteres');
+    expect(translate('pt-BR', 'compose.charCount', { count: 1 })).toBe('1 caractere');
+    expect(translate('es', 'compose.charCount', { count: 1 })).toBe('1 carácter');
   });
 
   it('leaves unknown placeholders untouched', () => {
-    expect(translate('en', 'home.signedInAs')).toBe('Signed in as @{handle}.');
+    expect(translate('en', 'posts.signedInX')).toBe('Signed in as @{handle} on X.');
+  });
+});
+
+describe('copy rules (design/DESIGN.md, "Copy")', () => {
+  const englishTexts = englishKeys.flatMap((key) => {
+    const message = CATALOGS.en[key];
+    return (typeof message === 'string' ? [message] : Object.values(message)).map(
+      (text) => [key, text] as const,
+    );
+  });
+
+  it('never says please, sorry or oops', () => {
+    for (const [key, text] of englishTexts) {
+      expect(text, key).not.toMatch(/\b(please|sorry|oops)\b/i);
+    }
+  });
+
+  it('never counts users or posts', () => {
+    for (const [key, text] of englishTexts) {
+      expect(text, key).not.toMatch(/\{count\}\s+(posts?|users?|people|writers?)/i);
+      expect(text, key).not.toMatch(/\b(join|thousands of|millions of)\b/i);
+    }
+  });
+
+  it('keeps the line under the home buttons exactly as agreed', () => {
+    expect(CATALOGS.en['home.since']).toBe('Free since 2020. No ads, no cookies, no trackers.');
+  });
+
+  it('writes Português without the country in the language switcher', () => {
+    expect(LOCALE_NAMES).toEqual({
+      en: 'English',
+      es: 'Español',
+      fr: 'Français',
+      'pt-BR': 'Português',
+    });
   });
 });
 

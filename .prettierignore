@@ -7,3 +7,5 @@ eval-results/
 playwright-report/
 test-results/
 package-lock.json
+# The design reference, kept exactly as the design work left it.
+design/

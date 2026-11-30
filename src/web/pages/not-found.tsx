@@ -5,10 +5,12 @@ export function NotFound() {
   const { t } = useApp();
   useDocumentTitle(t('notFound.title'));
   return (
-    <div class="narrow">
-      <h1>{t('notFound.title')}</h1>
-      <p>{t('notFound.body')}</p>
-      <a href="/">{t('common.backHome')}</a>
+    <div class="state">
+      <h1 class="title">{t('notFound.title')}</h1>
+      <p class="copy">{t('notFound.body')}</p>
+      <a class="btn btn--secondary" href="/">
+        {t('notFound.home')}
+      </a>
     </div>
   );
 }

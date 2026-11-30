@@ -50,8 +50,9 @@ export var APP_ROUTES: string[] = [
   '/terms',
 ];
 
-// Single files at the site root, served from app/.
-export var ROOT_FILES: string[] = ['/favicon.svg', '/robots.txt'];
+// Single files at the site root, served from app/. /author.js is the author
+// controls that a post page loads for its signed-in author only.
+export var ROOT_FILES: string[] = ['/favicon.svg', '/robots.txt', '/author.js'];
 
 // Images at the site root that 2020 posts embed (for example the original
 // "on-demand static site generation" post). The migration copies them to

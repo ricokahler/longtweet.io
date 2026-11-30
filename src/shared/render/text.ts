@@ -13,6 +13,16 @@ export function escapeHtml(value: string): string {
   return value.replace(/[&<>"']/g, (c) => ESCAPES[c] ?? c);
 }
 
+/**
+ * Escapes text for element content only (never an attribute value): & < and
+ * > are all that can change its meaning there, so quotes and apostrophes
+ * stay one byte instead of five or six. Not for <script> or <style>, which
+ * the renderer never fills with user text.
+ */
+export function escapeText(value: string): string {
+  return value.replace(/[&<>]/g, (c) => ESCAPES[c] ?? c);
+}
+
 const ENTITIES: Record<string, string> = {
   amp: '&',
   lt: '<',
@@ -54,6 +64,37 @@ export function truncate(text: string, max: number): string {
   const lastSpace = cut.lastIndexOf(' ');
   const base = lastSpace > max * 0.6 ? cut.slice(0, lastSpace) : cut;
   return `${base.trimEnd()}…`;
+}
+
+/**
+ * Shortens text for an HTML attribute so that, once escaped, it is at most
+ * `maxBytes` bytes of UTF-8 and the text at most `maxChars` characters, on a
+ * word boundary where there is one, with "…" when cut. Returns the escaped
+ * value. Escaping can grow text a lot (a quote becomes six bytes), so the
+ * cap is checked on what is actually written.
+ */
+export function truncateEscaped(text: string, maxChars: number, maxBytes: number): string {
+  const encoder = new TextEncoder();
+  const escaped = (value: string) => escapeHtml(value);
+  const fits = (value: string) => encoder.encode(escaped(value)).length <= maxBytes;
+  const length = Array.from(text).length;
+  if (length <= maxChars && fits(text)) return escaped(text);
+  // The longest cut that fits. A longer cut never takes fewer bytes, so
+  // the search can halve.
+  let low = 1;
+  let high = Math.min(length, maxChars);
+  let best = '';
+  while (low <= high) {
+    const middle = (low + high) >> 1;
+    const candidate = truncate(text, middle);
+    if (fits(candidate)) {
+      best = candidate;
+      low = middle + 1;
+    } else {
+      high = middle - 1;
+    }
+  }
+  return escaped(best);
 }
 
 export const EXCERPT_LENGTH = 200;

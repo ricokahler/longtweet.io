@@ -9,6 +9,15 @@ export const STORAGE_KEYS = {
   xState: 'longtweet.x-state',
 } as const;
 
+/** The unpublished draft. It lives only on this device (design/DESIGN.md, "Draft status"). */
+export interface Draft {
+  title: string;
+  markdown: string;
+  lang: string;
+  /** ISO time of the last successful save. */
+  savedAt?: string;
+}
+
 export function readJson<T>(key: string): T | null {
   try {
     const raw = window.localStorage.getItem(key);
@@ -50,4 +59,15 @@ export function remove(key: string): void {
   } catch {
     // Ignore.
   }
+}
+
+export function readDraft(): Draft | null {
+  const draft = readJson<Partial<Draft>>(STORAGE_KEYS.draft);
+  if (!draft || typeof draft.markdown !== 'string') return null;
+  return {
+    title: typeof draft.title === 'string' ? draft.title : '',
+    markdown: draft.markdown,
+    lang: typeof draft.lang === 'string' ? draft.lang : '',
+    savedAt: typeof draft.savedAt === 'string' ? draft.savedAt : undefined,
+  };
 }

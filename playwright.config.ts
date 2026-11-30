@@ -36,6 +36,8 @@ export default defineConfig({
     timeout: 60_000,
     env: {
       DATA_DIR: dataDir,
+      // e2e/serve.ts writes its fixtures only in this mode.
+      E2E_FIXTURES: '1',
       PORT: String(E2E_PORT),
       HOST: '127.0.0.1',
       SITE_URL: E2E_BASE_URL,

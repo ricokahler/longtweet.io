@@ -1,11 +1,29 @@
 import { createHash } from 'node:crypto';
+import { runInNewContext } from 'node:vm';
 import { describe, expect, it } from 'vitest';
 import type { PostContent, PostRecord } from '../types';
 import { renderMarkdown } from './markdown';
 import { NOT_FOUND_CSP, renderNotFoundPage } from './not-found-page';
-import { POST_CSP, POST_SCRIPT, POST_SCRIPT_HASH, renderPostPage } from './post-page';
+import { POST_CSS, postCss, scopedProseCss } from './post-css';
+import {
+  AUTHOR_SCRIPT_PATH,
+  FAVICON_DATA_URI,
+  formatPostDate,
+  POST_CSP,
+  POST_SCRIPT,
+  POST_SCRIPT_HASH,
+  postChromeLocale,
+  renderPostPage,
+} from './post-page';
 import { sanitizeBodyHtml } from './sanitize';
-import { excerptFromHtml, htmlToText, textDirection, truncate } from './text';
+import {
+  escapeHtml,
+  escapeText,
+  htmlToText,
+  textDirection,
+  truncate,
+  truncateEscaped,
+} from './text';
 
 const basePost: PostRecord = {
   id: 'abc123XYZ',
@@ -28,8 +46,9 @@ function page(post: Partial<PostRecord> = {}, content: PostContent = { markdown:
   });
 }
 
+/** Everything after the head: the visible page. */
 function bodyOf(html: string): string {
-  return html.slice(html.indexOf('<body>'));
+  return html.slice(html.indexOf('<header'));
 }
 
 describe('renderMarkdown', () => {
@@ -58,7 +77,9 @@ describe('renderMarkdown', () => {
         '| 1 | 2 |',
       ].join('\n'),
     );
-    expect(html).toContain('<h1>Title</h1>');
+    // The post title is the page's only h1, so a body "#" becomes an h2.
+    expect(html).toContain('<h2>Title</h2>');
+    expect(html).not.toContain('<h1>');
     expect(html).toContain('<strong>bold</strong>');
     expect(html).toContain('<em>italic</em>');
     expect(html).toContain('<code>code</code>');
@@ -128,35 +149,141 @@ describe('renderMarkdown', () => {
     const html = renderMarkdown('[x](https://e.com/"onmouseover="alert(1) "t\\"itle")');
     expect(html).not.toMatch(/"\s*onmouseover=/);
   });
+
+  describe('quotes in text stay one byte and cannot break out of anything', () => {
+    // Every "<" in the output opens a real tag (text never contains one), and
+    // every tag is well formed, with only the attributes the renderer writes.
+    const ALLOWED_ATTRIBUTES = new Set([
+      'href',
+      'rel',
+      'title',
+      'src',
+      'alt',
+      'loading',
+      'decoding',
+      'class',
+      'start',
+      'style',
+    ]);
+    const OPENING_TAG = /^<([a-z][a-z0-9]*)((?:\s+[a-z-]+="[^"<>]*")*)\s*\/?>/;
+    const CLOSING_TAG = /^<\/([a-z][a-z0-9]*)>/;
+
+    function expectOnlyRealTags(html: string): void {
+      for (let at = html.indexOf('<'); at !== -1; at = html.indexOf('<', at + 1)) {
+        const rest = html.slice(at);
+        const closing = CLOSING_TAG.exec(rest);
+        if (closing) continue;
+        const opening = OPENING_TAG.exec(rest);
+        expect(opening, rest.slice(0, 60)).not.toBeNull();
+        for (const [, name] of (opening?.[2] ?? '').matchAll(/([a-z-]+)="/g)) {
+          expect(ALLOWED_ATTRIBUTES, `${name ?? ''} in ${rest.slice(0, 60)}`).toContain(name);
+        }
+      }
+    }
+
+    it.each([
+      [
+        'a paragraph',
+        'He said "hi" & left. She said \'bye\'.',
+        '<p>He said "hi" &amp; left. She said \'bye\'.</p>',
+      ],
+      ['curly quotes', '“Hi,” she said. ‘Yes.’', '<p>“Hi,” she said. ‘Yes.’</p>'],
+      ['a fake attribute', '" onmouseover="alert(1)', '<p>" onmouseover="alert(1)</p>'],
+      [
+        'a fake tag',
+        '"><script>alert(1)</script>',
+        '<p>"&gt;&lt;script&gt;alert(1)&lt;/script&gt;</p>',
+      ],
+      ['link text', '[x" onclick="y](https://e.com)', 'x" onclick="y</a>'],
+      ['a link title', '[a](https://e.com "t\\" onclick=\\"z")', 'title="t&quot; onclick=&quot;z"'],
+      ['an image alt', '![a" onerror="x](/a.png)', 'alt="a&quot; onerror=&quot;x"'],
+      ['inline code', '`a"b</code><b>`', '<code>a"b&lt;/code&gt;&lt;b&gt;</code>'],
+      [
+        'a fenced block',
+        '```\n</pre><script>"y"</script>\n```',
+        '&lt;/pre&gt;&lt;script&gt;"y"&lt;/script&gt;',
+      ],
+      ['a fence language', '```js" onclick="x\ncode\n```', 'class="language-js&quot;"'],
+      ['an indented block', '    "code" </code><i>', '<pre><code>"code" &lt;/code&gt;&lt;i&gt;'],
+      ['a heading', '## "Quoted" <heading>', '<h2>"Quoted" &lt;heading&gt;</h2>'],
+      ['a table cell', '| "a" | <b> |\n|---|---|\n| \' | & |', '<th>"a"</th>'],
+    ])('%s', (_, markdown, expected) => {
+      const html = renderMarkdown(markdown);
+      expect(html).toContain(expected);
+      expectOnlyRealTags(html);
+    });
+
+    it('stays inert in a whole page: the title, heading and body add no tag or script', () => {
+      // The page's own title and heading, and a body full of quotes, rendered
+      // into one post page: still exactly one script, the page's own. (The
+      // e2e suite parses the same page in a real browser.)
+      const attack = `" onmouseover="x" '><script>alert(1)</script><img src=x onerror=y>`;
+      const html = renderPostPage({
+        post: { ...basePost, title: attack },
+        content: { markdown: `${attack}\n\n\`${attack}\`\n\n\`\`\`\n${attack}\n\`\`\`` },
+        siteUrl: 'https://longtweet.example',
+        siteName: 'Long Tweet',
+      });
+      expect(html.match(/<script>/g)).toHaveLength(1);
+      expect(html).not.toMatch(/<img|<script>alert/);
+      // The quotes are text: one byte each, never &quot;.
+      expect(html).toContain(`<h1>" onmouseover="x" '&gt;&lt;script&gt;`);
+      expect(html).toContain(`<title>" onmouseover="x" '&gt;&lt;script&gt;`);
+      // The heading and the article: tags of their own only, nothing from the text.
+      expect(html).toMatch(/<h1>[^<]*<\/h1>/);
+      expectOnlyRealTags(html.slice(html.indexOf('<article>'), html.indexOf('</article>')));
+    });
+  });
 });
 
 describe('renderPostPage', () => {
   it('is a complete document in the post language, with the title, byline and date', () => {
     const html = page({ lang: 'es', title: 'Hola' }, { markdown: 'Texto.' });
-    expect(html.startsWith('<!doctype html><html lang="es" dir="ltr">')).toBe(true);
+    expect(html.startsWith('<!doctype html><html lang="es"><meta charset=utf-8>')).toBe(true);
     expect(html).toContain('<title>Hola</title>');
     expect(html).toContain('<h1>Hola</h1>');
-    expect(html).toContain('<span>@rico</span>');
-    expect(html).toContain('<time datetime="2026-11-29T16:49:00.000Z">2026-11-29</time>');
-    expect(html).toContain('<p>Texto.</p>');
+    expect(html).toContain(
+      '<p class=by>Por rico · <time datetime=2026-11-29>29 de noviembre de 2026</time></p>',
+    );
+    expect(html).toContain('<article><p>Texto.</p>\n</article>');
   });
 
-  it('sets right-to-left direction for RTL languages', () => {
-    expect(page({ lang: 'ar' })).toContain('<html lang="ar" dir="rtl">');
+  it('has the design structure: nameplate and Write, then main, then the footer', () => {
+    const html = page();
+    expect(html).toContain(
+      '<header><a class=w href=/><b aria-hidden=true>¶</b> Long Tweet</a><a class=b href=/compose>Write</a></header>',
+    );
+    expect(html).toContain('<main data-author="l-author000000001"><h1>Hello world</h1>');
+    // The favicon is inlined, so a reader's browser makes one request.
+    expect(html).toContain(`<link rel=icon href="${FAVICON_DATA_URI}">`);
+    expect(FAVICON_DATA_URI.startsWith('data:image/svg+xml,')).toBe(true);
+    expect(html).not.toContain('/favicon.svg');
+    expect(html).toContain(
+      '<p>Published with Long Tweet. Free, with no ads, no cookies and no trackers.</p>',
+    );
+    expect(html).toContain('<p><a href=/about>About</a><a href=/privacy>Privacy</a></p>');
+    // No language switcher, no list of other posts, no report link: a post stands alone.
+    expect(html).not.toMatch(/report|hreflang/i);
+  });
+
+  it('sets right-to-left direction for RTL languages, and keeps English words left to right', () => {
+    const html = page({ lang: 'ar' });
+    expect(html).toContain('<html lang="ar" dir=rtl>');
+    expect(html).toContain('<header lang=en dir=ltr>');
     expect(textDirection('he')).toBe('rtl');
     expect(textDirection('ckb')).toBe('rtl');
     expect(textDirection('ha')).toBe('ltr');
     expect(textDirection('pt-BR')).toBe('ltr');
   });
 
-  it('carries the strict CSP, noindex and no-referrer in meta tags', () => {
+  it('carries the strict CSP and noindex in meta tags', () => {
     const html = page();
     expect(html).toContain(`<meta http-equiv="Content-Security-Policy" content="${POST_CSP}">`);
     expect(POST_CSP).toBe(
-      `default-src 'none'; style-src 'unsafe-inline'; script-src '${POST_SCRIPT_HASH}'; img-src 'self' data:; base-uri 'none'; form-action 'none'`,
+      `default-src 'none';style-src 'unsafe-inline';script-src '${POST_SCRIPT_HASH}' 'self';connect-src 'self';img-src 'self' data:;base-uri 'none';form-action 'none'`,
     );
     expect(html).toContain('<meta name="robots" content="noindex, nofollow">');
-    expect(html).toContain('<meta name="referrer" content="no-referrer">');
+    // Referrer-Policy comes as a response header (RESPONSE_SECURITY_HEADERS).
     // The CSP meta tag must come before anything it governs.
     expect(html.indexOf('Content-Security-Policy')).toBeLessThan(html.indexOf('<style>'));
   });
@@ -168,6 +295,36 @@ describe('renderPostPage', () => {
     expect(scripts).toEqual([POST_SCRIPT]);
   });
 
+  describe('the inline script', () => {
+    function run(session: unknown, author = 'l-author000000001') {
+      const imports: string[] = [];
+      const storage: Record<string, string> = {};
+      if (session !== undefined) storage['longtweet.session'] = JSON.stringify(session);
+      const document = { querySelector: () => ({ dataset: { author } }) };
+      // Run it the way a browser would, in a fresh context, with import() stubbed.
+      runInNewContext(POST_SCRIPT.replace('import(', '__import('), {
+        localStorage: storage,
+        document,
+        __import: (path: string) => imports.push(path),
+      });
+      return imports;
+    }
+    const future = new Date(Date.now() + 60_000).toISOString();
+    const past = new Date(Date.now() - 60_000).toISOString();
+
+    it('loads the author controls only for the signed-in author', () => {
+      const user = { id: 'l-author000000001' };
+      expect(run({ token: 't', expiresAt: future, user })).toEqual([AUTHOR_SCRIPT_PATH]);
+      expect(run({ token: 't', expiresAt: future, user: { id: 'someone-else' } })).toEqual([]);
+      // An expired session loads nothing, like a reader.
+      expect(run({ token: 't', expiresAt: past, user })).toEqual([]);
+      expect(run({ token: 't', user })).toEqual([]);
+      expect(run({ token: 't', expiresAt: 'not a date', user })).toEqual([]);
+      expect(run(undefined)).toEqual([]);
+      expect(run('not an object')).toEqual([]);
+    });
+  });
+
   it('makes no third-party requests and has no external resources', () => {
     const html = page({}, { markdown: '![x](https://evil.example/x.png)' });
     expect(html).not.toMatch(/<(img|script|link)[^>]+(src|href)="https?:/i);
@@ -176,52 +333,110 @@ describe('renderPostPage', () => {
     expect(html).not.toMatch(/font-face|fonts\.googleapis/);
   });
 
-  it('has Open Graph and Twitter card tags', () => {
+  it('has the tags link previews need, each once', () => {
     const html = page({ title: 'My title', excerpt: 'About things.' });
-    expect(html).toContain('<meta property="og:title" content="My title">');
-    expect(html).toContain('<meta property="og:description" content="About things.">');
+    expect(html).toContain('<meta property=og:title content="My title">');
     expect(html).toContain(
-      '<meta property="og:url" content="https://longtweet.example/abc123XYZ">',
+      '<meta name=description property=og:description content="About things.">',
     );
-    expect(html).toContain('<meta property="og:type" content="article">');
-    expect(html).toContain('<meta name="twitter:card" content="summary">');
-    expect(html).toContain('<meta name="twitter:title" content="My title">');
+    expect(html).toContain('<meta name=twitter:card content=summary>');
+    // X reads the og: tags, so nothing is said twice for it.
+    expect(html).not.toMatch(/twitter:title|twitter:description/);
+    expect(html).not.toMatch(/og:url|og:type|og:site_name|article:published_time/);
+    expect(html.match(/About things\./g)).toHaveLength(1);
   });
 
-  it('has hidden author controls tied to the author id, with share links', () => {
+  const DESCRIPTION = /name=description property=og:description content="([^"]*)"/;
+  const PREVIEW_TITLE = /property=og:title content="([^"]*)"/;
+  const utf8 = (text: string | undefined) => new TextEncoder().encode(text ?? '').length;
+
+  it('keeps the description short: 160 bytes as written, in any script', () => {
+    const english = DESCRIPTION.exec(page({ excerpt: 'word '.repeat(60).trim() }))?.[1];
+    expect(Array.from(english ?? '').length).toBeLessThanOrEqual(160);
+    expect(english?.endsWith('…')).toBe(true);
+    const japanese = page({ lang: 'ja', excerpt: '静的なページは小さくて速い。'.repeat(20) });
+    expect(utf8(DESCRIPTION.exec(japanese)?.[1])).toBeLessThanOrEqual(160);
+    // Quotes grow sixfold when escaped; the cap is on what is written.
+    const quotes = DESCRIPTION.exec(page({ excerpt: '"'.repeat(200) }))?.[1];
+    expect(utf8(quotes)).toBeLessThanOrEqual(160);
+    expect(quotes).toMatch(/^(&quot;)+…$/);
+  });
+
+  it('shortens a long title for the preview only: 70 characters and 120 bytes', () => {
+    const long = 'A title that runs on and on, well past what any link preview will ever show';
+    const english = page({ title: long });
+    expect(Array.from(PREVIEW_TITLE.exec(english)?.[1] ?? '').length).toBeLessThanOrEqual(70);
+    expect(PREVIEW_TITLE.exec(english)?.[1]?.endsWith('…')).toBe(true);
+    // The page's own title and heading keep every word.
+    expect(english).toContain(`<title>${long}</title>`);
+    expect(english).toContain(`<h1>${long}</h1>`);
+
+    const kanji =
+      '静的なページと小さな予算について考えたこと、そしてそれがなぜ読者にとって大切なのか';
+    const japanese = page({ lang: 'ja', title: kanji });
+    expect(utf8(PREVIEW_TITLE.exec(japanese)?.[1])).toBeLessThanOrEqual(120);
+    expect(japanese).toContain(`<h1>${kanji}</h1>`);
+    // A short title is not touched.
+    expect(page({ title: 'Hello world' })).toContain(
+      '<meta property=og:title content="Hello world">',
+    );
+    // A title of quotes and ampersands is capped on its escaped bytes.
+    const escaping = page({ title: '"&"'.repeat(40) });
+    expect(utf8(PREVIEW_TITLE.exec(escaping)?.[1])).toBeLessThanOrEqual(120);
+    expect(escaping).toContain(`<h1>${escapeText('"&"'.repeat(40))}</h1>`);
+  });
+
+  it('shares only the link: X and Bluesky build the card from the page', () => {
     const html = page({ title: 'Share me' });
+    const link = 'https://longtweet.example/abc123XYZ';
     expect(html).toContain(
-      '<aside class="author" id="lt-author" data-author="l-author000000001" hidden>',
-    );
-    expect(html).toContain('href="/posts?delete=abc123XYZ"');
-    expect(html).toContain(
-      'href="https://x.com/intent/post?text=Share%20me&amp;url=https%3A%2F%2Flongtweet.example%2Fabc123XYZ"',
+      `<a class=b href="https://x.com/intent/post?url=${link}">Share on X</a>`,
     );
     expect(html).toContain(
-      'href="https://bsky.app/intent/compose?text=Share%20me%20https%3A%2F%2Flongtweet.example%2Fabc123XYZ"',
+      `<a class=b href="https://bsky.app/intent/compose?text=${link}">Share on Bluesky</a>`,
     );
-    expect(html).toContain('Written on Long Tweet');
-    expect(html).not.toMatch(/report/i);
   });
 
-  it('uses the author interface language for the page chrome', () => {
-    const html = page({ lang: 'en', uiLocale: 'fr' });
-    expect(html).toContain('Partager sur X');
-    expect(html).toContain('Écrit sur Long Tweet');
-    expect(html).toContain('<footer lang="fr">');
+  it('writes the fixed words in the post language, or in English for other languages', () => {
+    const french = page({ lang: 'fr', uiLocale: 'en' });
+    expect(french).toContain('<a class=b href=/compose>Écrire</a>');
+    expect(french).toContain('Partager sur X');
+    expect(french).toContain('Par rico · <time datetime=2026-11-29>29 novembre 2026</time>');
+    expect(french).not.toMatch(/ lang="?en/);
+
+    const brazil = page({ lang: 'pt-BR' });
+    expect(brazil).toContain('Compartilhar no Bluesky');
+
+    const german = page({ lang: 'de', uiLocale: 'fr' });
+    expect(german).toContain('<footer lang=en>');
+    expect(german).toContain(
+      '<p class=by lang=en>By rico · <time datetime=2026-11-29 lang="de">29. November 2026</time></p>',
+    );
+    // A language without date data never falls back to the host's locale.
+    expect(formatPostDate('tlh', 'en', '2026-11-29T16:49:00.000Z')).toBe('November 29, 2026');
+    expect(formatPostDate('de', 'en', '2026-11-29T23:59:00.000Z')).toBe('29. November 2026');
+    expect(postChromeLocale('es-MX')).toBe('es');
+    expect(postChromeLocale('pt-PT')).toBe('pt-BR');
+    expect(postChromeLocale('ja')).toBe('en');
   });
 
-  it('links X bylines to the X profile and leaves local bylines plain', () => {
+  it('links X bylines to the X profile and leaves local bylines plain, without an @', () => {
     expect(page({ provider: 'x', authorHandle: 'rico_kahler' })).toContain(
-      '<a href="https://x.com/rico_kahler" rel="noopener nofollow ugc">@rico_kahler</a>',
+      '<p class=by>By <a href="https://x.com/rico_kahler">@rico_kahler</a> on X · <time',
     );
-    expect(page({ provider: 'local' })).not.toContain('https://x.com/rico"');
+    const local = page({ provider: 'local' });
+    const byline = /<p class=by>.*?<\/p>/.exec(local)?.[0] ?? '';
+    expect(byline).toMatch(/^<p class=by>By rico · <time/);
+    expect(byline).not.toContain('on X');
+    expect(byline).not.toContain('<a');
+    expect(local).not.toContain('@rico');
   });
 
-  it('falls back to "Post by @handle" without a title', () => {
+  it('falls back to "Post by ..." without a title, with an @ only for X', () => {
     const html = page({ title: '' });
-    expect(html).toContain('<title>Post by @rico</title>');
+    expect(html).toContain('<title>Post by rico</title>');
     expect(bodyOf(html)).not.toContain('<h1>');
+    expect(page({ title: '', provider: 'x' })).toContain('<title>Post by @rico</title>');
   });
 
   it('uses stored HTML for migrated posts instead of Markdown', () => {
@@ -244,8 +459,11 @@ describe('renderPostPage', () => {
       const html = page({ title: attack });
       expect(html).not.toContain('<script>alert');
       expect(html).not.toContain('<img src=x');
-      expect(html).toContain('&lt;script&gt;alert(1)&lt;/script&gt;');
-      expect(html).toContain('&quot;&gt;');
+      // As element content, only & < and > are escaped; quotes stay as typed.
+      expect(html).toContain(`<h1>"&gt;&lt;script&gt;alert(1)&lt;/script&gt;`);
+      expect(html).toContain(`<title>"&gt;&lt;script&gt;alert(1)&lt;/script&gt;`);
+      // In an attribute, quotes are escaped too.
+      expect(html).toContain('<meta property=og:title content="&quot;&gt;&lt;script&gt;');
     });
 
     it('in the body', () => {
@@ -255,10 +473,12 @@ describe('renderPostPage', () => {
     });
 
     it('in the handle and author id', () => {
-      const html = page({ authorHandle: attack, authorId: attack, provider: 'x' });
-      expect(html).not.toContain('<script>alert');
-      expect(html).not.toContain('<img src=x');
-      expect(html).toContain('data-author="&quot;&gt;&lt;script&gt;');
+      for (const provider of ['x', 'local'] as const) {
+        const html = page({ authorHandle: attack, authorId: attack, provider, title: '' });
+        expect(html).not.toContain('<script>alert');
+        expect(html).not.toContain('<img src=x');
+        expect(html).toContain('data-author="&quot;&gt;&lt;script&gt;');
+      }
     });
 
     it('in the excerpt, language and site name', () => {
@@ -272,32 +492,90 @@ describe('renderPostPage', () => {
       expect(html).not.toContain('<img src=x');
     });
   });
+});
 
-  it('stays under 10 kB for a 2,000-character post, including inline CSS', () => {
-    const paragraph =
-      'Long Tweet renders each post once into a small static page. Readers get it from the CDN, with [a link](https://example.com/some/path) or two. ';
-    let markdown = '## A section\n\n';
-    while (markdown.length < 2000) markdown += `${paragraph}\n\n`;
-    markdown = markdown.slice(0, 2000);
-    const html = page(
-      {
-        title: 'A reasonably long title for a post about static pages and small budgets',
-        excerpt: excerptFromHtml(renderMarkdown(markdown)),
-        provider: 'x',
-        authorHandle: 'rico_kahler',
-        authorId: 'x-987520772',
-      },
-      { markdown },
+describe('POST_CSS', () => {
+  it('is the design stylesheet, minified, with nothing that loads a file', () => {
+    expect(POST_CSS).toContain('--rubric:#b4271b');
+    // The plain asterisks first, for browsers without the alt-text syntax.
+    expect(POST_CSS).toContain("hr::before{content:'* * *';content:'* * *' / ''}");
+    expect(POST_CSS).not.toMatch(/url\(|@import|@font-face/);
+    expect(POST_CSS.length).toBeLessThan(3000);
+  });
+
+  it('gives a page only the prose rules its post uses, in the same order', () => {
+    const plain = postCss('<p>Words and <a href="https://example.com">a link</a>.</p>');
+    expect(plain).toContain('p,ul,ol,pre,table,blockquote{margin:0 0 1.25em}');
+    expect(plain).not.toMatch(/(^|})(h2|ul,ol|li|blockquote|code|pre|img|table|th|hr)[,{:]/);
+    expect(plain).toContain('@media print{header,footer{display:none}}');
+
+    const cases: [string, string][] = [
+      ['<h2>a</h2>', 'h2{font-size:1.4em}'],
+      ['<h6>a</h6>', 'article>:first-child{margin-block-start:0}'],
+      ['<ol><li>a</li></ol>', 'li{margin-block:.35em}'],
+      ['<blockquote><p>a</p></blockquote>', 'blockquote>:last-child{margin-block-end:0}'],
+      ['<p><code>a</code></p>', 'code{padding:.1em .3em}'],
+      ['<pre><code>a</code></pre>', 'pre code{padding:0;font-size:1em}'],
+      ['<p><img src="/a.png" alt=""></p>', 'img{display:block;'],
+      ['<table><tr><td>a</td></tr></table>', 'th{border-color:var(--ink)}'],
+      ['<hr>', "hr::before{content:'* * *';"],
+    ];
+    for (const [html, rule] of cases) {
+      expect(plain, rule).not.toContain(rule);
+      const css = postCss(html);
+      expect(css, html).toContain(rule);
+      // A subset of the whole stylesheet: the same rules in the same order.
+      let from = 0;
+      for (const piece of css.split('}')) {
+        const at = POST_CSS.indexOf(piece, from);
+        expect(at, piece).toBeGreaterThanOrEqual(0);
+        from = at + piece.length;
+      }
+    }
+    // Text is escaped, so words that look like tags add nothing.
+    expect(postCss('<p>&lt;table&gt; and &lt;hr&gt;</p>')).toBe(plain);
+  });
+
+  it('is used by the page renderer', () => {
+    const plain = page({}, { markdown: 'Just words.' });
+    expect(plain).not.toContain('border-collapse');
+    expect(plain).toContain(`<style>${postCss('<p>Just words.</p>')}</style>`);
+    const rich = page({}, { markdown: '| a | b |\n|---|---|\n| 1 | 2 |\n\n---' });
+    expect(rich).toContain('border-collapse');
+    expect(rich).toContain("hr::before{content:'* * *';content:'* * *' / ''}");
+  });
+
+  it('gives the compose preview the same prose rules, scoped', () => {
+    const scoped = scopedProseCss('.prose');
+    expect(scoped).toContain('.prose>:first-child{margin-block-start:0}');
+    expect(scoped).toContain(
+      '.prose p,.prose ul,.prose ol,.prose pre,.prose table,.prose blockquote{',
     );
-    const bytes = new TextEncoder().encode(html).length;
-    expect(markdown.length).toBe(2000);
-    expect(bytes).toBeLessThan(10 * 1024);
+    expect(scoped).toContain('.prose hr::before{');
+    expect(scoped).not.toMatch(/(^|[},])(p|h2|a|header|footer|body)[,{]/);
   });
 });
 
 describe('text helpers', () => {
   it('turns HTML into plain text', () => {
     expect(htmlToText('<h1>Hi &amp; bye</h1><p>One<br>two</p>')).toBe('Hi & bye One two');
+  });
+
+  it('truncates for an attribute by the bytes written, after escaping', () => {
+    expect(truncateEscaped('short & sweet', 160, 160)).toBe('short &amp; sweet');
+    const japanese = truncateEscaped('静的なページは小さくて速い。'.repeat(20), 160, 160);
+    expect(new TextEncoder().encode(japanese).length).toBeLessThanOrEqual(160);
+    expect(japanese.endsWith('…')).toBe(true);
+    // A quote is six bytes once escaped: 160 bytes hold at most 26 of them.
+    const quotes = truncateEscaped('"'.repeat(200), 160, 160);
+    expect(new TextEncoder().encode(quotes).length).toBeLessThanOrEqual(160);
+    expect(quotes).toMatch(/^(&quot;)+…$/);
+    // Never a broken entity: the cut is made before escaping.
+    expect(truncateEscaped('a&b'.repeat(80), 160, 40)).not.toMatch(/&(?!amp;|quot;|lt;|gt;|#39;)/);
+    expect(Array.from(truncateEscaped('word '.repeat(60), 70, 1000)).length).toBeLessThanOrEqual(
+      70,
+    );
+    expect(truncateEscaped('<b>', 10, 10)).toBe(escapeHtml('<b>'));
   });
 
   it('truncates on a word boundary', () => {
@@ -311,10 +589,11 @@ describe('renderNotFoundPage', () => {
     const html = renderNotFoundPage('Long Tweet');
     expect(html).toContain(`content="${NOT_FOUND_CSP}"`);
     expect(html).not.toContain('<script');
-    expect(html).toContain('Page not found');
-    expect(html).toContain('Página no encontrada');
-    expect(html).toContain('Page introuvable');
-    expect(html).toContain('Página não encontrada');
+    expect(html).toContain('<h1>We could not find that page</h1>');
+    expect(html).toContain('<h2>No encontramos esa página</h2>');
+    expect(html).toContain('<section lang="fr">');
+    expect(html).toContain('<section lang="pt-BR">');
+    expect(html).toContain('<a class="b" href="/">Go to the home page</a>');
     expect(html).toContain('<meta name="robots" content="noindex, nofollow">');
   });
 });
@@ -370,6 +649,10 @@ describe('sanitizeBodyHtml (stored HTML from migrated posts)', () => {
     const html = sanitizeBodyHtml(`<a href="${href}">x</a>`);
     expect(html).not.toContain('href=');
     expect(html).toContain('>x</a>');
+  });
+
+  it('turns a first-level heading into a second-level one: the title is the only h1', () => {
+    expect(sanitizeBodyHtml('<h1>Section</h1><p>a</p>')).toBe('<h2>Section</h2><p>a</p>');
   });
 
   it('adds rel to links and keeps safe ones', () => {

@@ -1,80 +1,96 @@
 import { mkdirSync } from 'node:fs';
-import { expect, test, type Page } from '@playwright/test';
-import { SAMPLE_POSTS } from '../scripts/seed-posts';
-import type { SessionResponse } from '../src/shared/types';
+import { expect, test, type Browser, type Page } from '@playwright/test';
+import { DRAFT_EN, DRAFT_ES, fixtureSession, RICO_POST_ID, signIn } from './fixtures';
 
-// npm run screenshots: home, compose, post and my posts at phone (390x844)
-// and desktop (1440x900) sizes, saved to screenshots/.
+// npm run screenshots: the main screens at phone (390x844, 2x) and desktop
+// (1440x900) sizes, light and dark, plus home and compose in Spanish. Saved
+// to screenshots/<screen>.<phone|desktop>.<light|dark>.png, the same names
+// as design/screens, so the two can be compared side by side. The data is
+// shaped like the mockups: Rico's X account, five posts and a draft.
 
 const VIEWPORTS = [
-  { name: 'mobile', width: 390, height: 844 },
-  { name: 'desktop', width: 1440, height: 900 },
+  { name: 'phone', viewport: { width: 390, height: 844 }, deviceScaleFactor: 2 },
+  { name: 'desktop', viewport: { width: 1440, height: 900 }, deviceScaleFactor: 1 },
 ] as const;
+const SCHEMES = ['light', 'dark'] as const;
 
-test('capture screenshots', async ({ browser, request }) => {
+test('capture screenshots', async ({ browser }) => {
+  test.setTimeout(240_000);
   mkdirSync('screenshots', { recursive: true });
+  const session = fixtureSession();
 
-  const signUp = await request.post('/api/auth/local/sign-up', {
-    data: { handle: 'rico_demo', password: 'screenshot password' },
-  });
-  expect(signUp.status()).toBe(201);
-  const session = (await signUp.json()) as SessionResponse;
-  const ids: string[] = [];
-  for (const sample of [...SAMPLE_POSTS].reverse()) {
-    const response = await request.post('/api/posts', {
-      headers: { Authorization: `Bearer ${session.token}` },
-      data: {
-        title: sample.title,
-        markdown: sample.markdown,
-        lang: sample.lang,
-        uiLocale: sample.uiLocale,
-      },
-    });
-    expect(response.status()).toBe(201);
-    ids.push(((await response.json()) as { id: string }).id);
-  }
-  const englishPost = ids.at(-1);
+  for (const size of VIEWPORTS) {
+    for (const scheme of SCHEMES) {
+      const suffix = `${size.name}.${scheme}`;
+      const page = await newPage(browser, size, scheme);
+      const shot = async (name: string) => {
+        await page.evaluate(() => document.fonts.ready);
+        await page.screenshot({ path: `screenshots/${name}.${suffix}.png` });
+      };
 
-  for (const viewport of VIEWPORTS) {
-    const context = await browser.newContext({ viewport, locale: 'en-US', colorScheme: 'light' });
-    const page = await context.newPage();
-    const shot = async (name: string) => {
-      await page.waitForLoadState('networkidle');
-      await page.screenshot({ path: `screenshots/${name}-${viewport.name}.png`, fullPage: false });
-    };
+      // Signed out.
+      await page.goto('/?lang=en');
+      await expect(page.getByRole('heading', { level: 1 })).toBeVisible();
+      await shot('home');
 
-    await page.goto('/');
-    await shot('home');
+      await page.goto('/sign-in');
+      await expect(page.getByRole('button', { name: 'Continue with X' })).toBeVisible();
+      await shot('sign-in');
 
-    await signIn(page, session);
-    await page.goto('/compose');
-    await page.getByLabel('Title').fill('Notes from a long week');
-    await page
-      .getByLabel('Your post')
-      .fill(
-        'This week I finally wrote down why I keep coming back to long posts.\n\n## Why\n\nA thread is a conversation. A post is a **thought you finished**.\n\n- Write it once\n- Share the link\n- Done',
+      await page.goto(`/${RICO_POST_ID}`);
+      await expect(page.locator('h1')).toBeVisible();
+      await shot('post');
+
+      // Signed in as Rico, with a draft.
+      await signIn(page, session, DRAFT_EN);
+      await page.goto('/compose');
+      await expect(page.getByTestId('draft-status')).toHaveText('Draft saved on this device');
+      await shot('compose-write');
+
+      await page.getByRole('tab', { name: 'Preview' }).click();
+      await expect(page.locator('.editor__preview .post-title')).toHaveText(DRAFT_EN.title);
+      await shot('compose-preview');
+
+      await page.goto(`/${RICO_POST_ID}`);
+      await expect(page.getByRole('heading', { name: 'This is your post' })).toBeVisible();
+      await shot('post-author');
+
+      await page.goto('/posts');
+      await expect(page.locator('.postlist__item')).toHaveCount(5);
+      await expect(page.getByRole('heading', { name: 'You have a draft' })).toBeVisible();
+      await shot('my-posts');
+
+      // Spanish.
+      await signIn(page, session, DRAFT_ES);
+      await page.goto('/compose?lang=es');
+      await expect(page.getByTestId('draft-status')).toHaveText(
+        'Borrador guardado en este dispositivo',
       );
-    await expect(page.getByTestId('draft-status')).toHaveText('Draft saved on this device');
-    await shot('compose');
+      await shot('compose-es');
 
-    await page.goto(`/${englishPost ?? ''}`);
-    await expect(page.locator('#lt-author')).toBeVisible();
-    await shot('post');
+      await page.evaluate(() => localStorage.removeItem('longtweet.session'));
+      await page.goto('/?lang=es');
+      await expect(page.getByRole('heading', { level: 1 })).toHaveText(
+        'Escribe largo. Comparte el enlace.',
+      );
+      await shot('home-es');
 
-    await page.goto('/posts');
-    await expect(page.locator('.post-item')).toHaveCount(SAMPLE_POSTS.length);
-    await shot('my-posts');
-
-    await context.close();
+      await page.context().close();
+    }
   }
 });
 
-async function signIn(page: Page, session: SessionResponse): Promise<void> {
-  await page.evaluate((value) => {
-    window.localStorage.setItem(
-      'longtweet.session',
-      JSON.stringify({ token: value.token, expiresAt: value.expiresAt, user: value.user }),
-    );
-    window.localStorage.removeItem('longtweet.draft');
-  }, session);
+async function newPage(
+  browser: Browser,
+  size: (typeof VIEWPORTS)[number],
+  scheme: (typeof SCHEMES)[number],
+): Promise<Page> {
+  const context = await browser.newContext({
+    viewport: size.viewport,
+    deviceScaleFactor: size.deviceScaleFactor,
+    colorScheme: scheme,
+    reducedMotion: 'reduce',
+    locale: 'en-US',
+  });
+  return context.newPage();
 }

@@ -389,8 +389,11 @@ describe('posts', () => {
     });
     const page = new TextDecoder().decode((await storage.blobs.get(`posts/${id}`)) ?? undefined);
     expect(page).toContain('<html lang="es"');
-    expect(page).toContain('<h1>Hi</h1>');
-    expect(page).toContain('Écrit sur Long Tweet');
+    expect(page).toContain('<h1>My title</h1>');
+    // A "#" in the body is a second-level heading: the title is the only h1.
+    expect(page).toContain('<h2>Hi</h2>');
+    // The fixed words follow the post's language, not the author's interface.
+    expect(page).toContain('Publicado con Long Tweet');
   });
 
   it('validates title, body and language', async () => {

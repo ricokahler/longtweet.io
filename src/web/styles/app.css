@@ -1,495 +1,869 @@
-/* Layout ---------------------------------------------------------------- */
+/*
+ * Long Tweet app stylesheet
+ * -------------------------
+ * The components of design/app.css (see design/DESIGN.md, "Components"),
+ * plus the few pieces the running app needs that a static mockup does not
+ * (busy and empty states, the dialog and toast in motion, the masthead for
+ * every state). Load tokens.css, base.css and controls.css (buttons,
+ * panels, the toast and the dialog, shared with /author.js) first.
+ * Rendered Markdown in the compose preview gets the post page's own prose
+ * rules, scoped under .prose (virtual:prose.css, built from
+ * src/shared/render/post-css.ts).
+ *
+ * Rules of the house:
+ * - Logical properties only, so right-to-left works later.
+ * - Your words are set in serif. The interface speaks in sans.
+ * - Solid frames are public. Dashed frames are "only you can see this".
+ * - Every control is at least 44px tall.
+ * - No inline styles anywhere: the app's CSP allows only this stylesheet.
+ */
 
-.shell {
-  min-height: 100vh;
-  display: flex;
-  flex-direction: column;
+/* ---- Page column ------------------------------------------------------- */
+
+.page {
+  box-sizing: content-box;
+  max-inline-size: var(--measure);
+  margin-inline: auto;
+  padding-inline: var(--gutter);
+  font-size: var(--text-read); /* makes --measure mean 33em of reading text */
 }
 
-.container {
-  width: 100%;
-  max-width: var(--measure);
-  margin: 0 auto;
-  padding: 0 var(--space-4);
+@media (min-width: 40rem) {
+  .page {
+    padding-inline: var(--gutter-wide);
+  }
 }
 
 .main {
-  flex: 1;
-  padding-top: var(--space-8);
-  padding-bottom: var(--space-12);
+  min-block-size: 60vh;
+  padding-block-start: var(--space-6);
 }
 
-.main:focus {
-  outline: none;
+@media (min-width: 40rem) {
+  .main {
+    padding-block-start: var(--space-7);
+  }
+}
+
+/* Compose starts with the tabs, which bring their own height. */
+.main--compose {
+  padding-block-start: var(--space-4);
+}
+
+@media (min-width: 40rem) {
+  .main--compose {
+    padding-block-start: var(--space-5);
+  }
+}
+
+.visually-hidden {
+  position: absolute;
+  inline-size: 1px;
+  block-size: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+  border: 0;
 }
 
 .skip-link {
   position: absolute;
-  left: var(--space-2);
-  top: -3rem;
-  background: var(--color-surface);
-  padding: var(--space-2) var(--space-4);
-  border-radius: var(--radius);
+  inset-block-start: var(--space-2);
+  inset-inline-start: var(--space-2);
   z-index: 10;
+  display: inline-flex;
+  align-items: center;
+  min-block-size: var(--target);
+  padding: var(--space-2) var(--space-4);
+  border-radius: var(--radius-md);
+  background: var(--ink);
+  color: var(--on-ink);
+  font: var(--weight-medium) var(--text-sm) / 1 var(--font-sans);
+  transform: translateY(-200%);
 }
 
 .skip-link:focus {
-  top: var(--space-2);
+  transform: none;
 }
 
-.site-header {
-  border-bottom: 1px solid var(--color-border);
+/* A link turns rubric on hover; on the ink fill that would be unreadable. */
+.skip-link:hover {
+  color: var(--on-ink);
 }
 
-.header-row {
+/* ---- Links ------------------------------------------------------------- */
+
+/* Longhand properties on purpose: older Safari drops the shorthand. */
+a {
+  color: inherit;
+  text-decoration-line: underline;
+  text-decoration-color: var(--rubric);
+  text-decoration-thickness: 0.08em;
+  text-underline-offset: 0.2em;
+  transition: color var(--duration) var(--easing);
+}
+
+a:hover {
+  color: var(--rubric);
+}
+
+/* ---- Masthead ---------------------------------------------------------- */
+
+.masthead {
   display: flex;
+  flex-wrap: wrap; /* last resort: the nav drops to its own row before anything is cut off */
   align-items: center;
   justify-content: space-between;
-  gap: var(--space-4);
-  padding-top: var(--space-3);
-  padding-bottom: var(--space-3);
+  gap: 0 var(--space-4);
+  min-block-size: 4.25rem;
+  padding-block: var(--space-3);
+  border-block-end: var(--border) solid var(--ink);
 }
 
-.brand {
+.wordmark {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3em;
+  flex: none;
+  min-block-size: var(--target);
+  color: var(--ink);
+  font: var(--weight-bold) 1.125rem / 1 var(--font-serif);
+  text-decoration: none;
   white-space: nowrap;
-  font-weight: 700;
-  font-size: 1.15rem;
-  color: var(--color-text);
-  text-decoration: none;
 }
 
-.nav-list,
-.footer-links {
+.wordmark:hover {
+  color: var(--ink);
+}
+
+.wordmark__mark {
+  color: var(--rubric);
+}
+
+.nav {
   display: flex;
-  flex-wrap: wrap;
-  justify-content: flex-end;
   align-items: center;
-  gap: var(--space-4);
-  list-style: none;
-  margin: 0;
-  padding: 0;
+  gap: var(--space-2);
+  min-inline-size: 0;
+  margin-inline-start: auto;
 }
 
-.nav-list a:not(.button)[aria-current='page'] {
-  font-weight: 600;
-  text-decoration: none;
-}
-
-.site-footer {
-  border-top: 1px solid var(--color-border);
-  color: var(--color-muted);
-  font-size: var(--text-small);
-}
-
-.footer-row {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: var(--space-4);
-  padding-top: var(--space-6);
-  padding-bottom: var(--space-6);
-}
-
-.footer-links a {
-  color: var(--color-muted);
-}
-
-.tagline {
-  flex-basis: 100%;
-  margin: 0;
-}
-
-.language-switcher {
+.nav__link {
   display: inline-flex;
   align-items: center;
-  gap: var(--space-2);
-}
-
-@media (max-width: 480px) {
-  .header-row {
-    gap: var(--space-2);
-  }
-
-  .nav-list {
-    gap: var(--space-3);
-    font-size: var(--text-small);
-  }
-
-  .nav-list .button {
-    padding: var(--space-1) var(--space-3);
-  }
-}
-
-/* Controls -------------------------------------------------------------- */
-
-.button,
-.link-button {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: var(--space-2);
-  border-radius: var(--radius-pill);
-  cursor: pointer;
+  min-inline-size: var(--target);
+  min-block-size: var(--target);
+  padding-inline: var(--space-2);
+  font: var(--weight-medium) var(--text-sm) / 1.2 var(--font-sans);
   text-decoration: none;
-  font-weight: 600;
-  font-size: var(--text-small);
 }
 
-.button {
-  padding: var(--space-2) var(--space-4);
-  border: 1px solid var(--color-border);
-  background: var(--color-surface);
-  color: var(--color-text);
+/* A handle never pushes the Write button off the page. */
+.nav__handle {
+  display: block;
+  max-inline-size: 11rem;
+  overflow: hidden;
+  line-height: var(--target);
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
-.button:hover {
-  border-color: var(--color-muted);
+@media (max-width: 29.99rem) {
+  .nav__handle {
+    max-inline-size: 7.5rem;
+  }
 }
 
-.button:disabled {
-  cursor: not-allowed;
-  opacity: 0.55;
+/* ---- Headings and prose on app pages ------------------------------------ */
+
+.title {
+  margin-block: 0 var(--space-3);
+  font: var(--weight-bold) var(--text-2xl) / var(--leading-tight) var(--font-serif);
+  letter-spacing: -0.01em;
+  text-wrap: balance;
 }
 
-.button-primary {
-  background: var(--color-primary);
-  border-color: var(--color-primary);
-  color: var(--color-on-primary);
+.display {
+  margin-block: var(--space-4) var(--space-5);
+  font: var(--weight-bold) var(--text-3xl) / 1.04 var(--font-serif);
+  letter-spacing: -0.02em;
+  text-wrap: balance;
 }
 
-.button-primary:hover:not(:disabled) {
-  background: var(--color-primary-hover);
-  border-color: var(--color-primary-hover);
+.heading {
+  margin-block: var(--space-7) var(--space-3);
+  font: var(--weight-bold) var(--text-xl) / var(--leading-snug) var(--font-serif);
+  text-wrap: balance;
 }
 
-.button-x {
-  background: var(--color-x);
-  border-color: var(--color-x);
-  color: var(--color-on-x);
-  width: 100%;
+.lede,
+.copy {
+  margin-block: 0 var(--space-5);
+  font: var(--text-read) / var(--leading-read) var(--font-serif);
 }
 
-.button-danger {
-  color: var(--color-danger);
+.lede {
+  font-size: calc(var(--text-read) * 1.1);
+  line-height: 1.5;
 }
 
-.button-large {
-  padding: var(--space-3) var(--space-6);
-  font-size: var(--text-base);
-}
-
-.link-button {
-  border: none;
-  background: none;
-  padding: 0;
-  color: var(--color-link);
-  text-decoration: underline;
-  font-weight: 400;
-  font-size: inherit;
-}
-
-.field {
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-1);
-  margin-bottom: var(--space-4);
-}
-
-.field label {
-  font-weight: 600;
-  font-size: var(--text-small);
-}
-
-.field-inline {
-  flex-direction: row;
-  align-items: center;
-  gap: var(--space-2);
+.meta {
   margin: 0;
+  color: var(--ink-2);
+  font: var(--text-sm) / var(--leading-ui) var(--font-sans);
 }
 
-input,
-select,
-textarea {
-  border: 1px solid var(--color-border);
-  border-radius: var(--radius);
-  background: var(--color-surface);
-  padding: var(--space-2) var(--space-3);
-}
-
-input[aria-invalid='true'],
-textarea[aria-invalid='true'] {
-  border-color: var(--color-danger);
-}
-
-.hint {
-  color: var(--color-muted);
-  font-size: var(--text-small);
+.fine {
   margin: 0;
-}
-
-.hint-error {
-  color: var(--color-danger);
-}
-
-.muted {
-  color: var(--color-muted);
+  color: var(--ink-2);
+  font: var(--text-xs) / var(--leading-ui) var(--font-sans);
 }
 
 .mono {
   font-family: var(--font-mono);
+  font-size: 0.92em;
 }
 
-.notice {
-  border-radius: var(--radius);
-  padding: var(--space-3) var(--space-4);
-  margin: 0 0 var(--space-4);
+/* ---- Fields ------------------------------------------------------------ */
+
+.field {
+  display: grid;
+  gap: var(--space-2);
+  margin-block-end: var(--space-4);
 }
 
-.notice-error {
-  background: var(--color-danger-bg);
-  color: var(--color-danger);
+.label {
+  font: var(--weight-medium) var(--text-sm) / var(--leading-snug) var(--font-sans);
 }
 
-.notice-ok {
-  background: var(--color-ok-bg);
-  color: var(--color-ok);
+.input,
+.select {
+  inline-size: 100%;
+  min-block-size: var(--target);
+  padding: var(--space-2) var(--space-3);
+  border: var(--border) solid var(--line);
+  border-radius: var(--radius-md);
+  background: var(--paper-raised);
+  color: var(--ink);
+  font: var(--text-md) / 1.4 var(--font-sans);
+  transition: border-color var(--duration) var(--easing);
 }
 
-.card {
-  background: var(--color-surface);
-  border: 1px solid var(--color-border);
-  border-radius: var(--radius);
-  padding: var(--space-6);
-  margin-bottom: var(--space-6);
-  box-shadow: var(--shadow);
+.input::placeholder,
+.editor__title::placeholder,
+.editor__body::placeholder {
+  color: var(--ink-3);
+  opacity: 1;
 }
 
-.card h2 {
-  margin-top: 0;
+.input:hover,
+.select:hover {
+  border-color: var(--ink-2);
 }
 
-.narrow {
-  max-width: 28rem;
+.input:focus-visible,
+.select:focus-visible {
+  border-color: var(--ink);
+  outline-offset: 1px;
 }
 
-.status {
-  color: var(--color-muted);
+.input[aria-invalid='true'] {
+  border-color: var(--rubric);
+  box-shadow: inset 0 0 0 1px var(--rubric);
 }
 
-/* Home ------------------------------------------------------------------ */
-
-.hero h1 {
-  font-size: clamp(2rem, 6vw, 2.8rem);
+.select {
+  appearance: none;
+  padding-inline-end: var(--space-6);
 }
 
-.lead {
-  font-size: 1.2rem;
+.select-wrap {
+  position: relative;
+  display: block;
 }
 
-.hero-actions {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: var(--space-4);
-  margin: var(--space-6) 0;
+/* Chevron drawn with borders so it follows the text color in both themes.
+   Its two borders are physical on purpose: a down arrow points down in
+   every writing direction. Only its position is logical. */
+.select-wrap::after {
+  content: '';
+  position: absolute;
+  inset-block-start: 50%;
+  inset-inline-end: 0.95rem;
+  inline-size: 0.5rem;
+  block-size: 0.5rem;
+  border-bottom: 1.5px solid var(--ink);
+  border-right: 1.5px solid var(--ink);
+  transform: translateY(-70%) rotate(45deg);
+  pointer-events: none;
 }
 
-.points {
-  padding-left: 1.2rem;
-}
-
-.points li + li {
-  margin-top: var(--space-2);
-}
-
-/* Sign in --------------------------------------------------------------- */
-
-.segmented {
-  display: inline-flex;
-  border: 1px solid var(--color-border);
-  border-radius: var(--radius-pill);
-  padding: 2px;
-  margin-bottom: var(--space-4);
-}
-
-.segmented button {
-  border: none;
-  background: none;
-  padding: var(--space-1) var(--space-4);
-  border-radius: var(--radius-pill);
-  cursor: pointer;
-}
-
-.segmented button[aria-pressed='true'] {
-  background: var(--color-primary);
-  color: var(--color-on-primary);
-}
-
-.form input {
-  width: 100%;
+.hint {
+  color: var(--ink-2);
+  font: var(--text-xs) / var(--leading-ui) var(--font-sans);
 }
 
 .divider {
-  text-align: center;
-  color: var(--color-muted);
-  margin: var(--space-4) 0 0;
-}
-
-/* Compose --------------------------------------------------------------- */
-
-.compose-head {
   display: flex;
-  flex-wrap: wrap;
-  align-items: baseline;
-  justify-content: space-between;
-  gap: var(--space-2);
+  align-items: center;
+  gap: var(--space-4);
+  margin-block: var(--space-5);
+  color: var(--ink-2);
+  font: var(--text-sm) / 1 var(--font-sans);
 }
 
-.input-title {
-  font-size: 1.4rem;
-  font-weight: 600;
+.divider::before,
+.divider::after {
+  content: '';
+  flex: 1;
+  border-block-start: var(--border) solid var(--rule);
 }
+
+/* ---- Tabs (Write / Preview) --------------------------------------------- */
 
 .tabs {
   display: flex;
-  gap: var(--space-1);
-  border-bottom: 1px solid var(--color-border);
-  margin-bottom: var(--space-3);
+  gap: var(--space-5);
+  margin: 0;
+  border-block-end: var(--border) solid var(--rule);
 }
 
-.tabs [role='tab'] {
-  border: none;
+.tab {
+  min-inline-size: var(--target);
+  min-block-size: var(--target);
+  margin-block-end: -1px;
+  padding: 0 var(--space-1);
+  border: 0;
+  border-block-end: var(--border-thick) solid transparent;
   background: none;
-  padding: var(--space-2) var(--space-4);
+  color: var(--ink-2);
+  font: var(--weight-medium) var(--text-sm) / 1.2 var(--font-sans);
   cursor: pointer;
-  border-bottom: 3px solid transparent;
-  margin-bottom: -1px;
-  color: var(--color-muted);
-  font-weight: 600;
 }
 
-.tabs [role='tab'][aria-selected='true'] {
-  color: var(--color-text);
-  border-bottom-color: var(--color-primary);
+.tab:hover {
+  color: var(--ink);
 }
 
-.input-body {
-  width: 100%;
-  min-height: 22rem;
-  resize: vertical;
-  line-height: var(--leading);
+.tab[aria-selected='true'] {
+  border-block-end-color: var(--ink);
+  color: var(--ink);
+}
+
+/* ---- Compose editor ----------------------------------------------------- */
+
+.editor {
+  margin-block-start: var(--space-4);
+  border: var(--border) solid var(--line);
+  border-radius: var(--radius-md);
+  background: var(--paper-raised);
+}
+
+.editor__title,
+.editor__body {
+  display: block;
+  inline-size: 100%;
+  margin: 0;
+  border: 0;
+  background: transparent;
+  color: var(--ink);
+}
+
+.editor__title {
+  /* A one-row textarea that grows, so a long title wraps instead of hiding. */
+  resize: none;
+  overflow: hidden;
+  padding: var(--space-4) var(--space-4) var(--space-3);
+  border-block-end: var(--border) solid var(--rule);
+  border-start-start-radius: var(--radius-md);
+  border-start-end-radius: var(--radius-md);
+  font: var(--weight-bold) var(--text-xl) / var(--leading-snug) var(--font-serif);
+}
+
+.editor__body {
+  min-block-size: 22rem;
   padding: var(--space-4);
+  font: var(--text-read) / var(--leading-read) var(--font-serif);
+  resize: vertical;
 }
 
-.preview {
-  min-height: 22rem;
-  border: 1px dashed var(--color-border);
-  border-radius: var(--radius);
-  padding: var(--space-4) var(--space-6);
+/* Focus is drawn inside the sheet so it is never clipped. */
+.editor__title:focus-visible,
+.editor__body:focus-visible {
+  outline: var(--border-thick) solid var(--focus);
+  outline-offset: -2px;
 }
 
-.preview-title {
-  margin-top: 0;
+.editor__preview {
+  padding: var(--space-5) var(--space-4);
 }
 
-.compose-meta {
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: space-between;
-  gap: var(--space-2);
-  margin: var(--space-2) 0 var(--space-6);
-}
-
-.compose-actions {
+.editor__bar {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
+  gap: var(--space-1) var(--space-4);
+  padding: var(--space-2) var(--space-4);
+  border-block-start: var(--border) solid var(--rule);
+  border-end-start-radius: var(--radius-md);
+  border-end-end-radius: var(--radius-md);
+  background: var(--paper-tint);
+}
+
+@media (min-width: 40rem) {
+  .editor__title,
+  .editor__body {
+    padding-inline: var(--space-5);
+  }
+
+  .editor__preview {
+    padding: var(--space-6) var(--space-5);
+  }
+
+  .editor__bar {
+    padding-inline: var(--space-5);
+  }
+}
+
+/* The same title and byline as the post page, for the preview. */
+.post-title {
+  margin: 0 0 0.75rem;
+  font: var(--weight-bold) var(--text-2xl) / var(--leading-tight) var(--font-serif);
+  letter-spacing: -0.01em;
+  text-wrap: balance;
+}
+
+.by {
+  margin: 0 0 2rem;
+  color: var(--ink-2);
+  font: var(--text-sm) / var(--leading-ui) var(--font-sans);
+}
+
+.prose {
+  font: var(--text-read) / var(--leading-read) var(--font-serif);
+}
+
+/* ---- Inline status ("Draft saved") -------------------------------------- */
+
+.status {
+  display: inline-flex;
+  align-items: flex-start;
+  gap: var(--space-2);
+  margin: 0;
+  color: var(--ink-2);
+  font: var(--text-xs) / var(--leading-ui) var(--font-sans);
+}
+
+.status--error {
+  color: var(--rubric);
+  font-weight: var(--weight-medium);
+}
+
+.count {
+  margin: 0;
+  color: var(--ink-2);
+  font: var(--text-xs) / var(--leading-ui) var(--font-sans);
+  font-variant-numeric: tabular-nums;
+}
+
+/* ---- Details ("Formatting help") ---------------------------------------- */
+
+.help {
+  margin-block: var(--space-3) var(--space-5);
+  font: var(--text-sm) / var(--leading-ui) var(--font-sans);
+}
+
+.help summary {
+  display: inline-flex;
+  align-items: center;
+  min-block-size: var(--target);
+  color: var(--ink-2);
+  font-weight: var(--weight-medium);
+  cursor: pointer;
+}
+
+.help__table {
+  inline-size: 100%;
+  margin-block: var(--space-2) 0;
+  border-collapse: collapse;
+}
+
+.help__table th,
+.help__table td {
+  padding: var(--space-2) 0;
+  border-block-start: var(--border) solid var(--rule);
+  font-weight: var(--weight-regular);
+  text-align: start;
+  vertical-align: baseline;
+}
+
+.help__table th {
+  inline-size: 55%;
+  padding-inline-end: var(--space-4);
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+}
+
+/* ---- Publish row --------------------------------------------------------- */
+
+.publish {
+  display: grid;
   gap: var(--space-4);
-  margin-bottom: var(--space-3);
+  align-items: end;
 }
 
-/* Posts ----------------------------------------------------------------- */
-
-.page-head {
-  margin-bottom: var(--space-6);
+.publish .field {
+  margin: 0;
 }
 
-.page-head h1 {
-  margin-bottom: var(--space-1);
+@media (min-width: 30rem) {
+  .publish {
+    grid-template-columns: minmax(0, 16rem) 1fr;
+  }
+
+  .publish .btn {
+    justify-self: end;
+    min-inline-size: 9rem;
+  }
 }
 
-.post-list {
-  list-style: none;
-  margin: 0 0 var(--space-8);
+/* ---- My posts ------------------------------------------------------------ */
+
+.postlist {
+  margin: var(--space-5) 0 0;
   padding: 0;
-  border-top: 1px solid var(--color-border);
+  border-block-start: var(--border) solid var(--rule);
+  list-style: none;
 }
 
-.post-item {
+.postlist__item {
+  border-block-end: var(--border) solid var(--rule);
+}
+
+.postlist__link {
+  display: block;
+  padding-block: var(--space-4);
+  color: inherit;
+  text-decoration: none;
+}
+
+.postlist__title {
+  display: block;
+  font: var(--weight-bold) var(--text-lg) / var(--leading-snug) var(--font-serif);
+  text-wrap: balance;
+}
+
+.postlist__title--untitled {
+  font-weight: var(--weight-regular);
+}
+
+.postlist__link:hover .postlist__title {
+  text-decoration-line: underline;
+  text-decoration-color: var(--rubric);
+  text-decoration-thickness: 0.08em;
+  text-underline-offset: 0.2em;
+}
+
+.postlist__meta {
   display: flex;
   flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: var(--space-3);
-  padding: var(--space-4) 0;
-  border-bottom: 1px solid var(--color-border);
+  gap: 0 var(--space-4);
+  margin-block-start: var(--space-1);
+  color: var(--ink-2);
+  font: var(--text-xs) / var(--leading-ui) var(--font-sans);
 }
 
-.post-item-text {
-  min-width: 0;
-  flex: 1 1 16rem;
+/* ---- Home ---------------------------------------------------------------- */
+
+.specimen {
+  margin: var(--space-7) 0 0;
 }
 
-.post-item-title {
-  font-weight: 600;
-  color: var(--color-text);
+.specimen__sheet {
+  padding: var(--space-5) var(--space-4) 0;
+  border: var(--border) solid var(--line);
+  border-radius: var(--radius-md);
+  background: var(--paper-raised);
+  overflow: hidden;
 }
 
-.post-item-actions,
-.account-actions {
-  display: flex;
-  flex-wrap: wrap;
-  gap: var(--space-2);
+.specimen__url {
+  display: block;
+  margin-block-end: var(--space-4);
+  padding-block-end: var(--space-3);
+  border-block-end: var(--border) solid var(--rule);
+  color: var(--ink-2);
+  font: var(--text-xs) / 1.4 var(--font-mono);
 }
+
+.specimen__title {
+  margin: 0 0 var(--space-2);
+  font: var(--weight-bold) var(--text-xl) / 1.2 var(--font-serif);
+  text-wrap: balance;
+}
+
+.specimen__sheet .by {
+  margin-block-end: var(--space-4);
+  font-size: var(--text-xs);
+}
+
+.specimen__text {
+  margin: 0 0 1em;
+  font: 1rem / 1.6 var(--font-serif);
+}
+
+/* The sample text runs off the sheet, like a page seen through a window. */
+.specimen__text:last-child {
+  max-block-size: 4.2em;
+  margin: 0;
+  overflow: hidden;
+  -webkit-mask-image: linear-gradient(#000 30%, transparent);
+  mask-image: linear-gradient(#000 30%, transparent);
+}
+
+.specimen figcaption {
+  margin-block-start: var(--space-3);
+  color: var(--ink-2);
+  font: var(--text-xs) / var(--leading-ui) var(--font-sans);
+}
+
+@media (min-width: 40rem) {
+  .specimen__sheet {
+    padding: var(--space-6) var(--space-6) 0;
+  }
+}
+
+.principles {
+  display: grid;
+  gap: var(--space-5) var(--space-6);
+  margin: var(--space-5) 0 0;
+}
+
+@media (min-width: 40rem) {
+  .principles {
+    grid-template-columns: 1fr 1fr;
+  }
+}
+
+.principles dt {
+  margin-block-end: var(--space-1);
+  padding-block-start: var(--space-3);
+  border-block-start: var(--border) solid var(--ink);
+  font: var(--weight-bold) var(--text-lg) / var(--leading-snug) var(--font-serif);
+}
+
+.principles dd {
+  margin: 0;
+  color: var(--ink-2);
+  font: var(--text-sm) / 1.55 var(--font-sans);
+}
+
+.steps {
+  margin: var(--space-5) 0 0;
+  padding: 0;
+  list-style: none;
+  counter-reset: step;
+}
+
+.steps li {
+  position: relative;
+  min-block-size: 3rem;
+  margin-block-end: var(--space-5);
+  padding-inline-start: 3.25rem;
+  counter-increment: step;
+}
+
+.steps li::before {
+  content: counter(step);
+  position: absolute;
+  inset-block-start: -0.35rem;
+  inset-inline-start: 0;
+  color: var(--rubric);
+  font: var(--weight-bold) 2.5rem / 1 var(--font-serif);
+}
+
+.steps strong {
+  display: block;
+  font: var(--weight-bold) var(--text-lg) / var(--leading-snug) var(--font-serif);
+}
+
+.steps span {
+  color: var(--ink-2);
+  font: var(--text-sm) / 1.55 var(--font-sans);
+}
+
+/* ---- Empty and small states ---------------------------------------------- */
 
 .empty {
-  padding: var(--space-6) 0;
+  padding-block: var(--space-6);
+  border-block: var(--border) solid var(--rule);
 }
 
-/* Prose (preview, about, privacy, terms) -------------------------------- */
-
-.prose blockquote {
-  margin: var(--space-6) 0;
-  padding-left: var(--space-4);
-  border-left: 3px solid var(--color-border);
-  color: var(--color-muted);
+.empty__title {
+  margin: 0 0 var(--space-2);
+  font: var(--weight-bold) var(--text-xl) / var(--leading-snug) var(--font-serif);
 }
 
-.prose code {
-  background: var(--color-code-bg);
-  padding: 0.1em 0.3em;
-  border-radius: 4px;
-  font-size: 0.9em;
+.empty .copy {
+  margin-block-end: var(--space-4);
+  color: var(--ink-2);
 }
 
-.prose pre {
-  background: var(--color-code-bg);
-  padding: var(--space-4);
-  border-radius: var(--radius);
-  overflow-x: auto;
+/* ---- Footer ---------------------------------------------------------------- */
+
+.footer {
+  margin-block-start: var(--space-8);
+  padding-block: var(--space-4) var(--space-6);
+  border-block-start: var(--border) solid var(--rule);
+  color: var(--ink-2);
+  font: var(--text-sm) / var(--leading-ui) var(--font-sans);
 }
 
-.prose pre code {
-  background: none;
+.footer__links,
+.langs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0 var(--space-5);
+  margin: 0;
   padding: 0;
+  list-style: none;
 }
 
-.prose img {
-  max-width: 100%;
+.footer__links a,
+.langs a,
+.langs [aria-current] {
+  display: inline-flex;
+  align-items: center;
+  min-inline-size: var(--target);
+  min-block-size: var(--target);
 }
 
-.page-text li + li {
-  margin-top: var(--space-2);
+.footer__links {
+  margin-block-end: var(--space-2);
+}
+
+.langs a {
+  text-decoration-color: transparent;
+}
+
+.langs a:hover {
+  text-decoration-color: var(--rubric);
+}
+
+.langs [aria-current] {
+  color: var(--ink);
+  font-weight: var(--weight-medium);
+}
+
+.langs [aria-current]::before {
+  content: '';
+  inline-size: 0.4rem;
+  block-size: 0.4rem;
+  margin-inline-end: var(--space-2);
+  border-radius: 50%;
+  background: var(--rubric);
+}
+
+.footer__colophon {
+  max-inline-size: 34rem;
+  margin: 0;
+}
+
+/* ---- App only ----------------------------------------------------------- */
+/* Pieces the mockups show with inline styles or do not need, written as
+   classes because the app's CSP allows no inline styles. */
+
+/* The skip link moves focus here; the outline would only frame the page. */
+.main:focus {
+  outline: none;
+}
+
+.stack-4 {
+  margin-block-start: var(--space-4);
+}
+
+.stack-5 {
+  margin-block-start: var(--space-5);
+}
+
+/* Home */
+
+.home__since {
+  margin-block-start: var(--space-4);
+}
+
+/* Sign in: a short form, narrow and at the start of the column. */
+
+.narrow {
+  max-inline-size: 24rem;
+}
+
+.form-title {
+  margin: 0 0 var(--space-4);
+  font: var(--weight-medium) var(--text-md) / var(--leading-snug) var(--font-sans);
+}
+
+.signin__x-note {
+  margin-block-start: var(--space-3);
+}
+
+.signin .panel--error {
+  margin-block-end: var(--space-5);
+}
+
+/* Compose: the error panel sits above the tabs, where the problem is. */
+
+.compose__error {
+  margin-block-end: var(--space-4);
+}
+
+.editor__empty {
+  margin: 0;
+  color: var(--ink-2);
+  font: var(--text-sm) / var(--leading-ui) var(--font-sans);
+}
+
+.editor__body[aria-invalid='true'] {
+  box-shadow: inset 0 0 0 2px var(--rubric);
+}
+
+/* My posts */
+
+.posts__panel {
+  margin-block-start: var(--space-5);
+}
+
+.postlist__link:hover {
+  color: inherit;
+}
+
+.account__text {
+  margin-block-end: var(--space-4);
+}
+
+.loading {
+  margin-block: var(--space-6);
+}
+
+/* Prose pages (about, privacy, terms) read like a post. */
+
+.prose-page .meta {
+  margin-block-end: var(--space-5);
+}
+
+/* The editor fields grow with their text where the browser can do it in CSS
+   (the compose page measures them itself elsewhere). */
+.editor__title,
+.editor__body {
+  field-sizing: content;
+}
+
+.help__table thead th {
+  padding-block-start: 0;
+  border-block-start: 0;
+  color: var(--ink-2);
+  font: var(--weight-medium) var(--text-xs) / var(--leading-ui) var(--font-sans);
 }
