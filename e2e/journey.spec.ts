@@ -2,10 +2,9 @@ import { readFileSync } from 'node:fs';
 import http from 'node:http';
 import { expect, test, type Download, type Page } from '@playwright/test';
 import { strFromU8, unzipSync } from 'fflate';
-import { createFsStorage } from '../src/server/adapters/fs';
-import { publishPost } from '../src/server/posts/store';
 import { POST_CSP } from '../src/shared/render/post-page';
 import { E2E_BASE_URL, e2eDataDir } from './env';
+import { LEGACY_BODY_HTML } from './fixtures';
 
 // The writer's journey and the reader's view, against the real local server.
 
@@ -195,30 +194,12 @@ test('the interface follows the browser language on a first visit', async ({ bro
 });
 
 test('old-style 9-character URLs route to posts', async ({ request }) => {
-  // A post shaped like a migrated 2020 post, at the id of a real old link.
-  const storage = createFsStorage(e2eDataDir());
-  await publishPost(
-    storage,
-    { siteUrl: E2E_BASE_URL, siteName: 'Long Tweet' },
-    {
-      id: '3hiz8afxa',
-      authorId: 'x-987520772',
-      authorHandle: 'ricokahler',
-      provider: 'x',
-      title: 'longtweet.io: a use case for on-demand static site generation',
-      lang: 'en',
-      langSource: 'detected',
-      uiLocale: 'en',
-      createdAt: '2020-07-15T05:16:50.753Z',
-      excerpt: 'How do you make a highly scalable, highly performant blogging service?',
-      source: 'legacy-2020',
-    },
-    { markdown: '', bodyHtml: '<p>On-demand static site generation.</p>' },
-  );
+  // The e2e server starts with a post shaped like a migrated 2020 post
+  // (e2e/fixtures.ts), at the id of a real old link.
   const response = await request.get('/3hiz8afxa');
   expect(response.status()).toBe(200);
   const html = await response.text();
-  expect(html).toContain('<p>On-demand static site generation.</p>');
+  expect(html).toContain(LEGACY_BODY_HTML);
   expect(html).toContain('<time datetime="2020-07-15T05:16:50.753Z">2020-07-15</time>');
   // A trailing slash redirects to the canonical URL.
   const slash = await request.get('/3hiz8afxa/', { maxRedirects: 0 });

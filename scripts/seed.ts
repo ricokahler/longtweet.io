@@ -1,5 +1,6 @@
 import path from 'node:path';
 import { createFsStorage } from '../src/server/adapters/fs';
+import { claimServerPid } from '../src/server/server-pid';
 import type { Storage } from '../src/server/adapters/types';
 import { hashPassword } from '../src/server/auth/password';
 import { newPostId, randomId } from '../src/server/ids';
@@ -10,7 +11,9 @@ import type { HandleRecord, PostRecord, UserRecord } from '../src/shared/types';
 import { SAMPLE_POSTS } from './seed-posts';
 
 // npm run seed: a demo account with a few sample posts, for local
-// development. Writes to DATA_DIR (default ./data). Safe to run again.
+// development. Writes to DATA_DIR (default ./data). Safe to run again. It
+// holds the data directory's lock while it writes, so it refuses to run
+// while a local server uses the same directory (stop the server first).
 
 export const DEMO_HANDLE = 'demo';
 export const DEMO_PASSWORD = 'demo-password';
@@ -67,7 +70,14 @@ async function main(): Promise<void> {
   const port = process.env.PORT ?? '3000';
   const siteUrl = (process.env.SITE_URL || `http://localhost:${port}`).replace(/\/+$/, '');
   const siteName = process.env.SITE_NAME?.trim() || 'Long Tweet';
-  const result = await seed(createFsStorage(dataDir), { siteUrl, siteName });
+  // Port 0: not a server, but the directory is in use all the same.
+  const release = await claimServerPid(dataDir, 0);
+  let result: Awaited<ReturnType<typeof seed>>;
+  try {
+    result = await seed(createFsStorage(dataDir), { siteUrl, siteName });
+  } finally {
+    release();
+  }
   console.log(result.created ? 'Seeded demo data.' : 'Demo data already exists.');
   console.log(`Data directory: ${dataDir}`);
   console.log(`Sign in as "${DEMO_HANDLE}" with password "${DEMO_PASSWORD}".`);

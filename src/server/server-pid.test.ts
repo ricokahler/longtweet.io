@@ -4,7 +4,6 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
-import { createShutdown, Drain } from './lifecycle';
 import { claimServerPid, DataDirInUseError, readServerPid, SERVER_PID_FILE } from './server-pid';
 
 const dirs: string[] = [];
@@ -145,79 +144,5 @@ describe('.server.pid', () => {
     );
     release();
     expect(readServerPid(dir)).toMatchObject({ pid: process.ppid });
-  });
-});
-
-describe('shutdown', () => {
-  it('stops new work, waits for work in flight, and releases the lock last', async () => {
-    const dir = dataDir();
-    const release = await claimServerPid(dir, 3000);
-    const drain = new Drain();
-    const events: string[] = [];
-    let finishRequest: () => void = () => undefined;
-    void drain.track(new Promise<void>((resolve) => (finishRequest = resolve)));
-    let finishSweep: () => void = () => undefined;
-    void drain.track(new Promise<void>((resolve) => (finishSweep = resolve)));
-    const shutdown = createShutdown({
-      stopNewWork: () => {
-        events.push('stop new work');
-      },
-      drain,
-      closeRest: () => {
-        events.push('close the rest');
-      },
-      release: () => {
-        events.push('release');
-        release();
-      },
-      exit: (code) => events.push(`exit ${code}`),
-    });
-    const stopping = shutdown();
-    await new Promise((resolve) => setTimeout(resolve, 30));
-    // Work is still in flight: the lock is held.
-    expect(events).toEqual(['stop new work']);
-    expect(readServerPid(dir)?.pid).toBe(process.pid);
-    finishRequest();
-    await new Promise((resolve) => setTimeout(resolve, 30));
-    expect(events).toEqual(['stop new work']);
-    expect(readServerPid(dir)?.pid).toBe(process.pid);
-    finishSweep();
-    await stopping;
-    expect(events).toEqual(['stop new work', 'close the rest', 'release', 'exit 0']);
-    expect(readServerPid(dir)).toBeNull();
-  });
-
-  it('a second signal while draining stops at once, still releasing the lock', async () => {
-    const dir = dataDir();
-    const release = await claimServerPid(dir, 3000);
-    const drain = new Drain();
-    void drain.track(new Promise<void>(() => undefined));
-    const exits: number[] = [];
-    const shutdown = createShutdown({
-      stopNewWork: () => undefined,
-      drain,
-      release,
-      exit: (code) => exits.push(code),
-    });
-    void shutdown();
-    await new Promise((resolve) => setTimeout(resolve, 10));
-    expect(readServerPid(dir)?.pid).toBe(process.pid);
-    await shutdown();
-    expect(exits).toEqual([1]);
-    expect(readServerPid(dir)).toBeNull();
-  });
-
-  it('releases the lock even if closing the rest fails', async () => {
-    const dir = dataDir();
-    const release = await claimServerPid(dir, 3000);
-    const shutdown = createShutdown({
-      stopNewWork: () => undefined,
-      drain: new Drain(),
-      closeRest: () => Promise.reject(new Error('vite would not close')),
-      release,
-      exit: () => undefined,
-    });
-    await expect(shutdown()).rejects.toThrow('vite would not close');
-    expect(readServerPid(dir)).toBeNull();
   });
 });

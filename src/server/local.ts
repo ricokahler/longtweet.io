@@ -10,7 +10,7 @@ import { noopInvalidator } from './cdn';
 import { baseConfigFromEnv, type AppConfig } from './config';
 import { createJsonLogger } from './logger';
 import { MemoryRateLimiter } from './rate-limit';
-import { createShutdown, Drain } from './lifecycle';
+import { createShutdown, DEFAULT_DRAIN_TIMEOUT_MS, Drain, trackFetch } from './lifecycle';
 import { claimServerPid } from './server-pid';
 import { runDeletionSweep } from './sweeper';
 import { POST_CACHE_CONTROL, RESPONSE_SECURITY_HEADERS, ROBOTS_NOINDEX } from '../shared/constants';
@@ -93,7 +93,10 @@ const app = createApp({
   // Like the Lambda's HeadObject: the fixture page is in storage.
   checkFixture: async () => (await storage.blobs.get(HEALTH_FIXTURE_KEY)) !== null,
 });
-const api = getRequestListener(app.fetch);
+// Work in flight is counted from the app's own promise, so a request whose
+// client disconnects is still counted until the app is done with it.
+const drain = new Drain();
+const api = getRequestListener(trackFetch(app.fetch, drain));
 
 const CONTENT_TYPES: Record<string, string> = {
   '.html': 'text/html; charset=utf-8',
@@ -157,7 +160,6 @@ async function main() {
     process.exit(1);
   }
   process.on('exit', () => releasePid());
-  const drain = new Drain();
 
   // What the deploy's custom resource does on AWS: write the uptime fixture
   // to posts/healthchk, where /healthchk reads it like any post. Only when
@@ -185,8 +187,6 @@ async function main() {
   }
 
   const server = http.createServer((req, res) => {
-    // In flight until the response is done (or the client went away).
-    void drain.track(new Promise<void>((resolve) => res.on('close', resolve)));
     void (async () => {
       // Route the raw path, exactly as CloudFront sees it: URL parsing would
       // resolve "/assets/../content/x" to "/content/x" before routing.
@@ -277,7 +277,7 @@ async function main() {
   // owner did not come back. Errors are already in the sweep's log line.
   const sweeper = setInterval(() => {
     void drain
-      .track(runDeletionSweep({ ...storage, cdn: noopInvalidator }, logger, 'local'))
+      .track(() => runDeletionSweep({ ...storage, cdn: noopInvalidator }, logger, 'local'))
       .catch(() => undefined);
   }, SWEEP_INTERVAL_MS);
   sweeper.unref();
@@ -292,7 +292,9 @@ async function main() {
     drain,
     closeRest: () => vite?.close(),
     release: () => releasePid(),
+    // The exit handler releases the lock if a path gives up waiting.
     exit: (code) => process.exit(code),
+    drainTimeoutMs: Number(process.env.SHUTDOWN_TIMEOUT_MS) || DEFAULT_DRAIN_TIMEOUT_MS,
     log: (message) => console.log(message),
   });
   process.on('SIGINT', () => void shutdown());
