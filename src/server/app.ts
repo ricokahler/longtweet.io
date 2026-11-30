@@ -19,9 +19,10 @@ import { dummyPasswordHash, hashPassword, verifyPassword } from './auth/password
 import { seal, unseal } from './auth/sealed';
 import {
   bearerToken,
-  createSession,
+  createSession as createSessionRecord,
   resolveSession,
   revokeSession,
+  SessionRefusedError,
   type SessionDeps,
 } from './auth/sessions';
 import {
@@ -302,6 +303,16 @@ export function createApp(deps: AppDeps): Hono<AppEnv> {
     };
   }
   const signedIn = requireUser();
+
+  /** A session for this generation of the account; refused while it is being deleted. */
+  async function createSession(deps: SessionDeps, user: UserRecord) {
+    try {
+      return await createSessionRecord(deps, user);
+    } catch (error) {
+      if (error instanceof SessionRefusedError) throw new ApiError(409, 'account_deleting');
+      throw error;
+    }
+  }
 
   async function limitAuth(c: Context): Promise<void> {
     const ip = requestInfo(c).ip;

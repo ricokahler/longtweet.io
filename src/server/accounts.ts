@@ -6,7 +6,7 @@ import { randomUUID } from 'node:crypto';
 import {
   mapLimit,
   publishingKey,
-  readOwnedPost,
+  readClaim,
   retirePost,
   rollBackPublish,
   userPostKey,
@@ -14,6 +14,7 @@ import {
   withdrawPost,
   type OwnedPost,
 } from './posts/store';
+import type { UserPostRecord } from '../shared/types';
 import { contentKey, pageKey } from '../shared/constants';
 import type { HandleRecord, PostRecord, UserRecord } from '../shared/types';
 
@@ -403,16 +404,27 @@ async function deletionRun(
   let left = budget.maxItems;
   let worked = false;
   const mayContinue = () => left > 0 && !(worked && budget.expired());
-  const remove = (ids: readonly string[]) =>
-    removePosts(stores, job, ids, holdLease).then(onRemoved);
+  // Posts this run could not finish (a record that changed under it): the
+  // job is not done until a later run has.
+  let unfinished = 0;
+  const remove = async (ids: readonly string[], source: PostSource) => {
+    const outcome = await removePosts(stores, job, ids, source, holdLease);
+    onRemoved(outcome.removed);
+    unfinished += outcome.unfinished.size;
+    return outcome;
+  };
   let stalled = Object.keys(user.publishing ?? {});
   while (stalled.length > 0) {
     if (!mayContinue()) return MORE;
     const ids = stalled.slice(0, Math.min(BATCH, left));
     stalled = stalled.slice(ids.length);
-    await remove(ids);
+    const outcome = await remove(ids, 'publishing');
     await holdLease();
-    await forgetPublishes(kv, userId, ids);
+    await forgetPublishes(
+      kv,
+      userId,
+      ids.filter((id) => !outcome.unfinished.has(id)),
+    );
     left -= ids.length;
     worked = true;
   }
@@ -426,12 +438,16 @@ async function deletionRun(
     const page = await kv.listPage(prefix, { limit: Math.min(BATCH, Math.max(left, 1)), after });
     if (page.keys.length === 0) break;
     if (!mayContinue()) return MORE;
-    await remove(page.keys.map((key) => key.slice(prefix.length)));
+    await remove(
+      page.keys.map((key) => key.slice(prefix.length)),
+      'index',
+    );
     left -= page.keys.length;
     worked = true;
     if (page.next === null) break;
     after = page.next;
   }
+  if (unfinished > 0) return MORE;
 
   // 4. The account itself.
   for (;;) {
@@ -454,67 +470,111 @@ async function deletionRun(
   return { done: true };
 }
 
+/** Where a post id came from: the user record's in-flight publishes, or the post index. */
+type PostSource = 'publishing' | 'index';
+
 /**
- * Removes the posts among `ids` that belong to this account, and takes every
- * id off the account's index. Returns how many posts were removed.
+ * What to do with one post id.
+ *   claim     a record of this account (live or publishing): delete it
+ *   leftover  no record any more (a tombstone), but the index entry, or the
+ *             in-flight publish, says the id was this account's: its page
+ *             and body may still be there and must go
+ *   foreign   another author's record: only this account's stale entry goes
+ *   keep      another generation of the account (same user id, later
+ *             createdAt): nothing is touched
+ *   done      nothing left to do
+ */
+type Plan =
+  | { kind: 'claim'; claim: OwnedPost }
+  | { kind: 'leftover' }
+  | { kind: 'foreign' }
+  | { kind: 'keep' }
+  | { kind: 'done' };
+
+async function planPost(
+  kv: KeyValueStore,
+  job: DeletionRecord,
+  id: string,
+  source: PostSource,
+): Promise<Plan> {
+  const userId = job.userId;
+  const otherGeneration = (createdAt: string | undefined) =>
+    createdAt !== undefined && createdAt !== job.userCreatedAt;
+  const claim = await readClaim(kv, id);
+  if (claim) {
+    if (claim.post.authorId !== userId) return { kind: 'foreign' };
+    if (otherGeneration(claim.post.authorCreatedAt)) return { kind: 'keep' };
+    return { kind: 'claim', claim };
+  }
+  const entry = await kv.get<UserPostRecord>(userPostKey(userId, id));
+  if (entry)
+    return otherGeneration(entry.authorCreatedAt) ? { kind: 'keep' } : { kind: 'leftover' };
+  // From this generation's own user record: its publish may have left objects.
+  return source === 'publishing' ? { kind: 'leftover' } : { kind: 'done' };
+}
+
+/**
+ * Removes this account's posts among `ids`. A post's index entry is its
+ * cleanup entry: it goes only after the page and the body are confirmed
+ * gone, whatever happened to the record before (a tombstone never takes the
+ * entry with it). Returns how many posts were removed and which ids could
+ * not be finished in this run.
  */
 async function removePosts(
   stores: AccountStores,
   job: DeletionRecord,
   ids: readonly string[],
+  source: PostSource,
   holdLease: () => Promise<void>,
-): Promise<number> {
+): Promise<{ removed: number; unfinished: Set<string> }> {
   const { kv, blobs, cdn } = stores;
   const userId = job.userId;
   // Proof of ownership, read now: this account's author id, and this
   // account's user record (not a later one with the same id). Ids are never
   // reused, so what is stored under an id this account claimed is its own.
-  const claims = await mapLimit(ids, 5, (id) =>
-    readOwnedPost(kv, id, userId, {
-      includePublishing: true,
-      authorCreatedAt: job.userCreatedAt,
-    }),
-  );
-  const owned = claims.filter((claim): claim is OwnedPost => claim !== null);
+  const plans = await mapLimit(ids, 5, (id) => planPost(kv, job, id, source));
   await holdLease();
+
   // A publish that never finished is withdrawn first, so a publisher still
-  // at work sees its switch to live fail and removes what it writes. Its
-  // marker stays until the end: if this run stops midway, the sweep
-  // finishes removing that post.
-  const publishing = owned.filter((claim) => claim.post.state === 'publishing');
-  const withdrawn = await mapLimit(publishing, 5, (claim) => withdrawPost(kv, claim));
-  const gone = new Set(publishing.filter((_, i) => !withdrawn[i]).map((c) => c.post.id));
-  const removable = owned.filter((claim) => !gone.has(claim.post.id));
-  await mapLimit(removable, 5, async ({ post }) => {
-    await blobs.delete(pageKey(post.id));
-    await blobs.delete(contentKey(post.id));
+  // at work sees its switch to live fail and removes what it writes.
+  const unfinished = new Set<string>();
+  const live: OwnedPost[] = [];
+  const objectsOnly: string[] = [];
+  await mapLimit([...ids.entries()], 5, async ([index, id]) => {
+    const plan = plans[index];
+    if (plan?.kind === 'leftover') objectsOnly.push(id);
+    if (plan?.kind !== 'claim') return;
+    if (plan.claim.post.state !== 'publishing') {
+      live.push(plan.claim);
+    } else if (await withdrawPost(kv, plan.claim)) {
+      objectsOnly.push(id);
+    } else {
+      unfinished.add(id);
+    }
   });
-  if (removable.length > 0) await cdn.invalidatePosts(removable.map(({ post }) => post.id));
-  await mapLimit(removable, 5, async (claim) => {
-    const id = claim.post.id;
+  const targets = [...live.map((claim) => claim.post.id), ...objectsOnly];
+  await mapLimit(targets, 5, async (id) => {
+    await blobs.delete(pageKey(id));
+    await blobs.delete(contentKey(id));
+  });
+  if (targets.length > 0) await cdn.invalidatePosts(targets);
+  await mapLimit(targets, 5, async (id) => {
     if ((await blobs.get(pageKey(id))) || (await blobs.get(contentKey(id)))) {
       throw new Error('A post object is still there after deleting it');
     }
   });
+
+  // Both objects are gone: now the record and the cleanup entry may go.
   await holdLease();
-  await mapLimit(removable, 5, async (claim) => {
-    if (claim.post.state === 'publishing') {
-      await kv.delete(userPostKey(userId, claim.post.id));
-      await kv.delete(publishingKey(claim.post.id));
-    } else {
-      await retirePost(kv, claim);
-    }
-  });
-  // No claim by this account (never stored, already deleted, or another
-  // account's post): its page and body are not ours to touch, and its index
-  // entry goes only if no account under this user id still has that post (a
-  // later account with the same id keeps its own entries).
-  const unclaimed = ids.filter((_, index) => claims[index] === null);
-  await mapLimit(unclaimed, 5, async (id) => {
-    if (await readOwnedPost(kv, id, userId, { includePublishing: true })) return;
+  await mapLimit(live, 5, (claim) => retirePost(kv, claim));
+  await mapLimit(objectsOnly, 5, async (id) => {
     await kv.delete(userPostKey(userId, id));
+    await kv.delete(publishingKey(id));
   });
-  return removable.length;
+  // Another author's post: its objects are not ours; only our stale entry goes.
+  const foreign = ids.filter((_, index) => plans[index]?.kind === 'foreign');
+  await mapLimit(foreign, 5, (id) => kv.delete(userPostKey(userId, id)));
+  return { removed: targets.length, unfinished };
 }
 
 // The scheduled sweeper ------------------------------------------------------

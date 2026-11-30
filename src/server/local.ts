@@ -10,6 +10,7 @@ import { noopInvalidator } from './cdn';
 import { baseConfigFromEnv, type AppConfig } from './config';
 import { createJsonLogger } from './logger';
 import { MemoryRateLimiter } from './rate-limit';
+import { claimServerPid } from './server-pid';
 import { runDeletionSweep } from './sweeper';
 import { POST_CACHE_CONTROL, RESPONSE_SECURITY_HEADERS, ROBOTS_NOINDEX } from '../shared/constants';
 import { renderNotFoundPage } from '../shared/render/not-found-page';
@@ -245,7 +246,19 @@ async function main() {
     });
   });
 
+  // Tells tools that write to the data directory (the migration) that a
+  // server is using it. Removed on SIGINT, SIGTERM and a normal exit.
+  let releasePid: () => void = () => undefined;
+  process.on('exit', () => releasePid());
   server.listen(port, host, () => {
+    try {
+      releasePid = claimServerPid(dataDir, port);
+    } catch (error) {
+      console.error(error instanceof Error ? error.message : error);
+      server.close();
+      process.exitCode = 1;
+      return;
+    }
     console.log(
       `Long Tweet (${dev ? 'dev' : 'local'}) on http://${host === '0.0.0.0' ? 'localhost' : host}:${port}`,
     );
@@ -260,6 +273,7 @@ async function main() {
   sweeper.unref();
 
   const shutdown = () => {
+    releasePid();
     clearInterval(sweeper);
     server.close();
     void vite?.close();

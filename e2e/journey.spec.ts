@@ -348,6 +348,15 @@ test('uptime checks: the health route and the fixture post page', async ({ reque
   const health = await request.get('/api/health');
   expect(health.status()).toBe(200);
   expect(await health.json()).toEqual({ ok: true, stage: 'local' });
+  // The server says it is using its data directory (the migration checks this).
+  const pidFile = JSON.parse(readFileSync(`${e2eDataDir()}/.server.pid`, 'utf8')) as {
+    pid: number;
+    port: number;
+    startedAt: string;
+  };
+  expect(pidFile.port).toBe(Number(new URL(E2E_BASE_URL).port));
+  expect(() => process.kill(pidFile.pid, 0)).not.toThrow();
+  expect(Date.parse(pidFile.startedAt)).not.toBeNaN();
   // The deep check reads the table and the fixture page: only ok or not.
   const deep = await request.get('/api/health?deep=1');
   expect(deep.status()).toBe(200);

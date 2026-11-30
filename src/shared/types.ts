@@ -46,6 +46,13 @@ export interface HandleRecord {
 
 export interface SessionRecord {
   userId: string;
+  /**
+   * createdAt of the user record the session was made for: the account's
+   * generation. A later account under the same user id (signing in with X
+   * again after deleting) has another one, so this session does not work
+   * for it.
+   */
+  userCreatedAt: string;
   expiresAt: string;
 }
 
@@ -99,6 +106,13 @@ export interface PostContent {
 }
 
 export interface UserPostRecord {
+  /**
+   * createdAt of the author's user record: which account (generation) this
+   * entry belongs to. Account deletion keeps the entry until the post's
+   * page and body are confirmed gone, and never touches another
+   * generation's entries.
+   */
+  authorCreatedAt?: string;
   createdAt: string;
 }
 

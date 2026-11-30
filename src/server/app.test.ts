@@ -375,9 +375,13 @@ describe('posts', () => {
       uiLocale: 'fr',
       langSource: 'author',
       excerpt: 'Hi Body',
+      state: 'live',
+      authorCreatedAt: user.createdAt,
     });
+    // The index entry names the account generation it belongs to.
     expect(await storage.kv.get(`user-posts/${user.id}/${id}`)).toEqual({
       createdAt: '2026-11-29T12:00:00.000Z',
+      authorCreatedAt: user.createdAt,
     });
     const content = await storage.blobs.get(`content/${id}.json`);
     expect(JSON.parse(new TextDecoder().decode(content ?? undefined))).toEqual({
@@ -1784,6 +1788,189 @@ describe('account deletion: one worker at a time, and no new account until it is
     clock.advance(31_000);
     expect((await call('DELETE', '/api/me', { token })).status).toBe(204);
     await signUp('rico');
+  });
+});
+
+describe('cleanup entries and session generations', () => {
+  it('a withdrawn publish whose objects failed to delete is finished by the retry, never skipped', async () => {
+    let pageWritten: () => void = () => undefined;
+    const written = new Promise<void>((resolve) => (pageWritten = resolve));
+    const { call, signUp, publish, storage, clock } = setup(
+      {},
+      {},
+      {
+        // The page is online, then the publisher dies before going live.
+        afterPut: async (key) => {
+          if (key.startsWith('posts/')) {
+            pageWritten();
+            await new Promise(() => undefined);
+          }
+        },
+      },
+    );
+    const { token, user } = await signUp('rico');
+    void publish(token);
+    await written;
+    const [entry] = await storage.kv.list(`user-posts/${user.id}/`);
+    const id = entry?.split('/').at(-1) ?? '';
+    expect(await storage.blobs.get(`posts/${id}`)).not.toBeNull();
+
+    expect((await call('DELETE', '/api/me', { token })).status).toBe(202);
+    clock.advance(31_000);
+    // The record is withdrawn (now a tombstone), then deleting the page fails.
+    let failing = true;
+    const remove = storage.blobs.delete.bind(storage.blobs);
+    vi.spyOn(storage.blobs, 'delete').mockImplementation(async (key) => {
+      if (failing && key === `posts/${id}`) throw new Error('S3 hiccup');
+      await remove(key);
+    });
+    expect((await call('DELETE', '/api/me', { token })).status).toBe(500);
+    expect(await storage.kv.get(`posts/${id}`)).toEqual({ deleted: true });
+    expect(await storage.blobs.get(`posts/${id}`)).not.toBeNull();
+    // The tombstone did not take the cleanup entry with it.
+    expect(await storage.kv.list(`user-posts/${user.id}/`)).toEqual([entry]);
+
+    // While the page cannot be deleted, the account deletion does not finish.
+    expect((await call('DELETE', '/api/me', { token })).status).toBe(500);
+    expect(await storage.kv.get(`users/${user.id}`)).not.toBeNull();
+
+    failing = false;
+    expect((await call('DELETE', '/api/me', { token })).status).toBe(204);
+    expect(storage.blobs.keys()).toEqual([]);
+    expect(await storage.kv.list(`user-posts/${user.id}/`)).toEqual([]);
+    expect(await storage.kv.list('publishing/')).toEqual([]);
+    expect(await storage.kv.get(`users/${user.id}`)).toBeNull();
+  });
+
+  it('a live post whose page failed to delete stays on the list until it is gone', async () => {
+    const { call, signUp, publish, storage } = setup();
+    const { token, user } = await signUp('rico');
+    const { id } = (await (await publish(token)).json()) as { id: string };
+    let failing = true;
+    const remove = storage.blobs.delete.bind(storage.blobs);
+    vi.spyOn(storage.blobs, 'delete').mockImplementation(async (key) => {
+      if (failing && key === `content/${id}.json`) throw new Error('S3 hiccup');
+      await remove(key);
+    });
+    expect((await call('DELETE', '/api/me', { token })).status).toBe(500);
+    expect(await storage.kv.list(`user-posts/${user.id}/`)).toHaveLength(1);
+    failing = false;
+    expect((await call('DELETE', '/api/me', { token })).status).toBe(204);
+    expect(storage.blobs.keys()).toEqual([]);
+  });
+
+  function xAccount() {
+    const fetchMock = vi.fn<FetchLike>((url) => {
+      if (url === REQUEST_TOKEN_URL) {
+        return Promise.resolve(
+          new Response('oauth_token=req&oauth_token_secret=s&oauth_callback_confirmed=true'),
+        );
+      }
+      if (url === ACCESS_TOKEN_URL) {
+        return Promise.resolve(
+          new Response('oauth_token=u&oauth_token_secret=us&user_id=42&screen_name=someone'),
+        );
+      }
+      return Promise.resolve(Response.json({ id_str: '42', screen_name: 'someone' }));
+    });
+    const context = setup({ x: { consumerKey: 'ck', consumerSecret: 'cs' } }, { fetch: fetchMock });
+    const signInWithX = async () => {
+      const { state } = (await (
+        await context.call('POST', '/api/auth/x/start', { body: {} })
+      ).json()) as { state: string };
+      return context.call('POST', '/api/auth/x/callback', {
+        body: { state, oauthToken: 'req', oauthVerifier: 'v' },
+      });
+    };
+    return { ...context, signInWithX };
+  }
+
+  it('a sign-in that finishes after the account was deleted and created again gets no session', async () => {
+    const { call, storage, clock, signInWithX } = xAccount();
+    const first = (await (await signInWithX()).json()) as SessionResponse;
+
+    // A second sign-in reads the account, then stalls right before it
+    // writes its session.
+    let reached: () => void = () => undefined;
+    let release: () => void = () => undefined;
+    const atSession = new Promise<void>((resolve) => (reached = resolve));
+    const resume = new Promise<void>((resolve) => (release = resolve));
+    let armed = true;
+    const transact = storage.kv.transact.bind(storage.kv);
+    vi.spyOn(storage.kv, 'transact').mockImplementation(async (ops, conditions) => {
+      if (armed && ops.some((op) => 'put' in op && op.put.startsWith('sessions/'))) {
+        armed = false;
+        reached();
+        await resume;
+      }
+      return transact(ops, conditions);
+    });
+    const late = signInWithX();
+    await atSession;
+
+    // Meanwhile the account is deleted, and the same X user signs up again.
+    expect((await call('DELETE', '/api/me', { token: first.token })).status).toBe(204);
+    clock.advance(1000);
+    const again = (await (await signInWithX()).json()) as SessionResponse;
+    expect(again.user.id).toBe('x-42');
+    expect(again.user.createdAt).not.toBe(first.user.createdAt);
+
+    // The late sign-in resumes: its account is gone, so no session.
+    release();
+    const response = await late;
+    expect(response.status).toBe(409);
+    expect(await response.json()).toEqual({ error: 'account_deleting' });
+    expect(await storage.kv.list('user-sessions/x-42/')).toHaveLength(1);
+    expect((await call('GET', '/api/me', { token: again.token })).status).toBe(200);
+  });
+
+  it('a session made for an earlier account under the same user id does not open the new one', async () => {
+    const { call, storage, clock, signInWithX } = xAccount();
+    const first = (await (await signInWithX()).json()) as SessionResponse;
+    const [oldEntry] = await storage.kv.list('user-sessions/x-42/');
+    const tokenHash = oldEntry?.split('/').at(-1) ?? '';
+    const oldSession = await storage.kv.get(`sessions/${tokenHash}`);
+    expect(oldSession).toMatchObject({ userId: 'x-42', userCreatedAt: first.user.createdAt });
+
+    expect((await call('DELETE', '/api/me', { token: first.token })).status).toBe(204);
+    clock.advance(1000);
+    const again = (await (await signInWithX()).json()) as SessionResponse;
+    // As if the old session had survived the deletion (written late, say).
+    await storage.kv.set(`sessions/${tokenHash}`, oldSession);
+    expect((await call('GET', '/api/me', { token: first.token })).status).toBe(401);
+    expect(await storage.kv.get(`sessions/${tokenHash}`)).toBeNull();
+    expect((await call('GET', '/api/me', { token: again.token })).status).toBe(200);
+  });
+
+  it('does not make a session for an account that is being deleted', async () => {
+    const pageWrite: { release: () => void } = { release: () => undefined };
+    const open = new Promise<void>((resolve) => (pageWrite.release = resolve));
+    let reached: () => void = () => undefined;
+    const atPage = new Promise<void>((resolve) => (reached = resolve));
+    const { call, signUp, publish, storage } = setup(
+      {},
+      {},
+      {
+        beforePut: async (key) => {
+          if (key.startsWith('posts/')) {
+            reached();
+            await open;
+          }
+        },
+      },
+    );
+    const { token, user } = await signUp('rico');
+    const inFlight = publish(token);
+    await atPage;
+    expect((await call('DELETE', '/api/me', { token })).status).toBe(202);
+    const sessions = await storage.kv.list(`user-sessions/${user.id}/`);
+    const signIn = await call('POST', '/api/auth/local/sign-in', {
+      body: { handle: 'rico', password: 'a good password' },
+    });
+    expect(signIn.status).toBe(409);
+    expect(await storage.kv.list(`user-sessions/${user.id}/`)).toEqual(sessions);
+    pageWrite.release();
+    await inFlight;
   });
 });
 

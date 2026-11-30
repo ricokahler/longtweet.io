@@ -124,6 +124,7 @@ export async function publishPost(
     await stores.kv.set<PublishingMarker>(publishingKey(post.id), marker);
     await stores.kv.set<UserPostRecord>(userPostKey(post.authorId, post.id), {
       createdAt: post.createdAt,
+      ...(post.authorCreatedAt === undefined ? {} : { authorCreatedAt: post.authorCreatedAt }),
     });
     await stores.blobs.put(contentKey(post.id), body, {
       contentType: 'application/json; charset=utf-8',
@@ -217,6 +218,13 @@ export async function readOwnedPost(
     return null;
   }
   return { post, version: stored.version };
+}
+
+/** The post's record if it is claimed (live or publishing), by whoever; null for a tombstone or nothing. */
+export async function readClaim(kv: KeyValueStore, postId: string): Promise<OwnedPost | null> {
+  const stored = await kv.getVersioned<StoredPost>(postRecordKey(postId));
+  if (!stored || !isClaim(stored.value)) return null;
+  return { post: stored.value, version: stored.version };
 }
 
 /**
