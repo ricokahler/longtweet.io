@@ -97,6 +97,7 @@ export interface BlobPutOptions {
 }
 
 export interface BlobWriteOptions extends BlobPutOptions {
+  abortSignal?: AbortSignal;
   ifNoneMatch?: '*';
   ifMatch?: string;
 }

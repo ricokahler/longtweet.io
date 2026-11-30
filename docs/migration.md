@@ -214,7 +214,11 @@ Run the production import before cutover. New posts or deletions after cutover m
 
 ## Residual risk
 
-The tool sends S3 PUTs one at a time for the whole run. It rereads the DynamoDB fence immediately before each PUT, including retries, and checks it again after the request. S3 and DynamoDB cannot share an atomic fence. At takeover, at most one PUT from the displaced runner can be in flight and land later. A timeout or other unknown PUT outcome stops the run and leaves that write uncertain. If the fence is lost during a PUT, the runner also stops before committing the post. The ledger checks the runner’s fence before recording outcomes and preserves confirmed outcomes when a late uncertainty report arrives.
+The tool sends one S3 PUT at a time and rereads the DynamoDB fence immediately before and after each attempt. S3 and DynamoDB cannot share an atomic fence. Across all takeovers of the same run, at most one displaced PUT can still land after a takeover. A timeout or other unknown outcome stops the run before another PUT.
+
+Before sending an attempt, the tool records its start on the database clock. Every successor waits for all unsettled PUTs in the ledger before sending another. Seeing the write ID in S3 settles delivery. The version still has to pass the normal checks before the migration can use it as a confirmed write. If S3 has no matching version, the tool waits 15 minutes from the recorded start and lists versions again before clearing the gate. The window exceeds the one-minute request deadline and the total of up to three attempts. During the window, resume exits with the database-clock retry time.
+
+If the runner loses its fence after a PUT, it stops before committing the post. The ledger uses the runner’s fence to preserve outcomes already confirmed by a successor.
 
 These checks also limit stale writes:
 

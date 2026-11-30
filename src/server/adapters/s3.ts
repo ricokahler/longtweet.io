@@ -130,7 +130,10 @@ export class S3BlobStore implements BlobStore {
     options: BlobWriteOptions,
   ): Promise<PutObjectCommandOutput | null> {
     try {
-      return await this.#client.send(this.#putCommand(key, body, options));
+      return await this.#client.send(
+        this.#putCommand(key, body, options),
+        options.abortSignal ? { abortSignal: options.abortSignal } : undefined,
+      );
     } catch (error) {
       // If-Match on a missing object answers 404 (or 403): also "not your version".
       if (isConditionFailure(error)) return null;

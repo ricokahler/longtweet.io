@@ -1,17 +1,18 @@
 import { writeFile } from 'node:fs/promises';
 import { CloudFormationClient, DescribeStacksCommand } from '@aws-sdk/client-cloudformation';
-import type { GetObjectCommandInput } from '@aws-sdk/client-s3';
+import { PutObjectCommand, type GetObjectCommandInput, type S3Client } from '@aws-sdk/client-s3';
 import { DynamoDBClient, DescribeBackupCommand } from '@aws-sdk/client-dynamodb';
 import { RDSClient, DescribeDBClusterSnapshotsCommand } from '@aws-sdk/client-rds';
 import { mockClient } from 'aws-sdk-client-mock';
 import { beforeAll, expect, it, vi } from 'vitest';
 import path from 'node:path';
-import { MIGRATION_LOCK_KEY } from '../../../src/server/maintenance';
+import { MIGRATION_LOCK_KEY, MIGRATION_LOCK_TOKEN_KEY } from '../../../src/server/maintenance';
 import { readMigrationRuns } from '../../../src/server/owner-db/migration-runs';
 import { fakeDynamo, fakeS3 } from '../../../tests/aws-fakes';
 import { migrateCli } from '../cli/migrate';
 import { rollbackCli } from '../cli/rollback';
 import { verifyBackups, type ApplyWindow } from '../load/backups';
+import { PUT_SETTLE_MS } from '../load/ledger';
 import { MigrationLock } from '../load/lock';
 import { awsStore, kvWriteId } from '../load/store';
 import { userPostKey } from '../target/model';
@@ -31,9 +32,10 @@ const snapshotDate = '2020-07-20T00:00:00.000Z';
 const first = 'AaLedger1';
 const second = 'BbLedger2';
 let postgres: Awaited<ReturnType<typeof ledgerDb>>;
+let databaseTime = applyAt;
 
 beforeAll(async () => {
-  postgres = await ledgerDb(() => applyAt);
+  postgres = await ledgerDb(() => databaseTime);
 }, 30_000);
 
 async function target(label: string) {
@@ -372,14 +374,11 @@ it.each([
   const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
   try {
     let pageSeq: number | null = null;
-    postgres.failQueries((sql, values) => {
+    postgres.failQueries((_sql, values) => {
       const intent = values.get('intent');
       if (typeof intent === 'string' && intent.includes(`"store":"blob","key":"posts/${first}"`))
         pageSeq = Number(values.get('seq'));
-      return (
-        sql.includes('UPDATE migration_writes') &&
-        (kind === 'DynamoDB claim' || pageSeq === values.get('seq'))
-      );
+      return values.has('outcome') && (kind === 'DynamoDB claim' || pageSeq === values.get('seq'));
     });
     expect(await t.run(snapshot, ...t.backup)).toBe(2);
     const id = t.runId();
@@ -515,6 +514,140 @@ it('a resumed runner sends no S3 PUT after a successor takes its lock', async ()
   }
 });
 
+function probePuts(
+  client: S3Client,
+  beforePut: (key: string, signal?: AbortSignal) => Promise<void>,
+) {
+  return new Proxy(client, {
+    get(target, prop) {
+      if (prop === 'send') {
+        return async (
+          command: Parameters<S3Client['send']>[0],
+          options?: { abortSignal?: AbortSignal },
+        ) => {
+          if (command instanceof PutObjectCommand && command.input.Key) {
+            await beforePut(command.input.Key, options?.abortSignal);
+          }
+          return target.send(command, options);
+        };
+      }
+      return Reflect.get(target, prop, target) as unknown;
+    },
+  });
+}
+
+it('two successive takeovers share one pending PUT and the third runner waits', async () => {
+  const t = await target('pending-put-takeovers');
+  const snapshot = await t.snapshot('source');
+  const submitted: string[] = [];
+  let releasePut!: () => void;
+  const allowLanding = new Promise<void>((resolve) => {
+    releasePut = resolve;
+  });
+  let enteredPut!: () => void;
+  const putInFlight = new Promise<void>((resolve) => {
+    enteredPut = resolve;
+  });
+  const client = probePuts(t.s3.client, async (key) => {
+    submitted.push(key);
+    if (submitted.length === 1) {
+      enteredPut();
+      await allowLanding;
+    }
+  });
+  t.deps.aws.s3 = () => client;
+  const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+  const old = t.run(snapshot, ...t.backup);
+  try {
+    await putInFlight;
+    const id = t.runId();
+    const ledger = postgres.ledger();
+    const key = must(submitted[0]);
+    const pending = must((await ledger.entries(id)).find((entry) => entry.store === 'blob'));
+    const retry = new Date(applyAt + PUT_SETTLE_MS).toISOString();
+    expect(Date.parse(must(pending.putStartedAt))).toBe(applyAt);
+    const firstFence = must(await ledger.run(id)).writeFence;
+    const oldLock = await t.store.kvGet(MIGRATION_LOCK_KEY);
+    expect(await t.store.kvDeleteIf(MIGRATION_LOCK_KEY, oldLock)).toBe(true);
+    expect(await t.run(snapshot, '--resume', id)).toBe(2);
+    expect(must(await ledger.run(id)).writeFence).toBe(firstFence + 1);
+    expect(await t.run(snapshot, '--resume', id)).toBe(2);
+    expect(await t.store.kvGet(MIGRATION_LOCK_TOKEN_KEY)).toEqual({ token: firstFence + 2 });
+    expect(submitted).toEqual([key]);
+    expect(errors).toHaveBeenLastCalledWith(expect.stringContaining(`Retry at or after ${retry}`));
+    expect(await t.store.blobVersions(key)).toHaveLength(0);
+
+    releasePut();
+    expect(await old).toBe(2);
+    expect(submitted).toEqual([key]);
+    const landed = must(await t.store.blobGet(key));
+    expect(landed.writeId).toBe(pending.writeId);
+    expect(await t.store.blobVersions(key)).toHaveLength(1);
+
+    expect(await t.run(snapshot, '--resume', id)).toBe(0);
+    expect(await t.store.blobGet(key)).toEqual(landed);
+    expect((await ledger.entries(id)).find((entry) => entry.seq === pending.seq)).toMatchObject({
+      status: 'done',
+      versionId: landed.versionId,
+    });
+  } finally {
+    releasePut();
+    await old;
+    errors.mockRestore();
+  }
+});
+
+it('checks for a missing version after the settle window on the database clock', async () => {
+  const t = await target('pending-put-expiry');
+  const snapshot = await t.snapshot('source', 'First', [first]);
+  const submitted: string[] = [];
+  const client = probePuts(t.s3.client, (key, signal) => {
+    submitted.push(key);
+    expect(signal).toBeInstanceOf(AbortSignal);
+    if (submitted.length === 1) {
+      return Promise.reject(Object.assign(new Error('PUT timed out'), { name: 'TimeoutError' }));
+    }
+    return Promise.resolve();
+  });
+  t.deps.aws.s3 = () => client;
+  const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+  try {
+    expect(await t.run(snapshot, ...t.backup)).toBe(2);
+    const id = t.runId();
+    const ledger = postgres.ledger();
+    const key = must(submitted[0]);
+    const entry = must((await ledger.entries(id)).find((e) => e.store === 'blob'));
+    expect(entry.status).toBe('ambiguous');
+    databaseTime = applyAt + PUT_SETTLE_MS - 1;
+    expect(await t.run(snapshot, '--resume', id)).toBe(2);
+    expect(submitted).toEqual([key]);
+    expect(errors).toHaveBeenLastCalledWith(
+      expect.stringContaining(
+        `Retry at or after ${new Date(applyAt + PUT_SETTLE_MS).toISOString()}`,
+      ),
+    );
+
+    databaseTime++;
+    const before = t.s3.calls().length;
+    expect(await t.run(snapshot, '--resume', id)).toBe(0);
+    expect((await ledger.entries(id)).find((e) => e.seq === entry.seq)).toMatchObject({
+      status: 'not-applied',
+      putSettled: true,
+    });
+    const calls = t.s3.calls().slice(before);
+    const check = calls.findIndex(
+      ({ command, input }) =>
+        command === 'ListObjectVersionsCommand' && (input as { Prefix?: string }).Prefix === key,
+    );
+    expect(check).toBeGreaterThanOrEqual(0);
+    expect(check).toBeLessThan(calls.findIndex(({ command }) => command === 'PutObjectCommand'));
+    expect(await t.store.blobVersions(key)).toHaveLength(1);
+  } finally {
+    databaseTime = applyAt;
+    errors.mockRestore();
+  }
+});
+
 it('a late fence-loss handler cannot undo a successor’s confirmed outcome or completed run', async () => {
   const t = await target('late-fence-outcome');
   const snapshot = await t.snapshot('source', 'First', [first]);
@@ -531,10 +664,10 @@ it('a late fence-loss handler cannot undo a successor’s confirmed outcome or c
   let late: Promise<void> | undefined;
   try {
     let pageSeq = 0;
-    postgres.failQueries((sql, values) => {
+    postgres.failQueries((_sql, values) => {
       if (String(values.get('intent')).includes(`"store":"blob","key":"${key}"`))
         pageSeq = Number(values.get('seq'));
-      return sql.includes('UPDATE migration_writes') && values.get('seq') === pageSeq;
+      return values.has('outcome') && values.get('seq') === pageSeq;
     });
     expect(await t.run(snapshot, ...t.backup)).toBe(2);
     const id = t.runId();
@@ -542,9 +675,9 @@ it('a late fence-loss handler cannot undo a successor’s confirmed outcome or c
     const oldFence = must(await ledger.run(id)).writeFence;
     const oldJournal = await ledger.journal(id, oldFence);
     const page = must(await t.store.blobGet(key));
-    postgres.failQueries(async (sql, values) => {
+    postgres.failQueries(async (_sql, values) => {
       if (
-        sql.includes('UPDATE migration_writes') &&
+        values.has('outcome') &&
         values.get('fence') === oldFence &&
         values.get('status') === 'ambiguous'
       ) {
@@ -659,7 +792,7 @@ it('resumes after an uncertain write without overwriting or rolling back the unc
   const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
   try {
     // The first DynamoDB claim lands. Postgres loses the outcome.
-    postgres.failQueries((sql) => sql.includes('UPDATE migration_writes'));
+    postgres.failQueries((_sql, values) => values.has('outcome'));
     expect(await t.run(snapshot, ...t.backup)).toBe(2);
     const id = t.runId();
     expect(errors).toHaveBeenLastCalledWith(expect.stringContaining('No further target writes'));

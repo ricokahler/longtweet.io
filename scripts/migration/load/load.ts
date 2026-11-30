@@ -753,11 +753,12 @@ async function writeBlob(
   lock: RunLock | undefined,
   checkpoint: BlobAttempt,
 ): Promise<BlobVersion | null> {
-  const options = { ...op.options, writeId };
   let version: BlobVersion | null;
   // The SDK does not retry S3 writes (store.ts): a retry would skip the lease
   // check and could create a second version.
   for (let attempt = 1; ; attempt++) {
+    await checkpoint.journal.beginPut?.(checkpoint.seq);
+    const options = { ...op.options, writeId, abortSignal: AbortSignal.timeout(S3_PUT_TIMEOUT_MS) };
     // The fence read and lease check precede each PUT, including retries.
     await verifyPutFence(lock, checkpoint);
     checkpoint.journal.assertAvailable?.();
@@ -796,6 +797,7 @@ async function writeBlob(
 
 /** How often the run sends one S3 PUT or DELETE before it gives up on it. */
 export const BLOB_REQUEST_ATTEMPTS = 3;
+const S3_PUT_TIMEOUT_MS = 60_000;
 
 /**
  * Deletes exactly one version, never with a stale lease: the lease and the

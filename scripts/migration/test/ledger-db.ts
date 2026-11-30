@@ -43,7 +43,13 @@ export async function ledgerDb(clock?: () => number) {
       return { records: [[{ stringValue: JSON.stringify(new Date(clock()).toISOString()) }]] };
     }
     const names: string[] = [];
-    const sql = input.sql.replace(/(?<!:):([a-z_][a-z_0-9]*)/g, (match, name: string) => {
+    const statement = clock
+      ? input.sql.replaceAll(
+          'clock_timestamp()',
+          `CAST('${new Date(clock()).toISOString()}' AS timestamptz)`,
+        )
+      : input.sql;
+    const sql = statement.replace(/(?<!:):([a-z_][a-z_0-9]*)/g, (match, name: string) => {
       if (!values.has(name)) return match;
       if (!names.includes(name)) names.push(name);
       return `$${names.indexOf(name) + 1}`;

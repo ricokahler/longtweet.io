@@ -192,6 +192,7 @@ export async function runMigration(opts: RunOptions): Promise<RunResult> {
           opts.target,
           opts.journal,
           opts.lock,
+          ledger,
         )
       : null;
   const blocked = await ledger?.db.uncertainUnits(opts.targetDescription);

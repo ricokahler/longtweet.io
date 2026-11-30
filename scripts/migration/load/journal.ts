@@ -90,6 +90,8 @@ export interface OutcomeLine {
 
 export interface JournalEntry extends Omit<IntentLine, 'type'> {
   status: EntryStatus;
+  putStartedAt?: string;
+  putSettled?: boolean;
   reason?: string;
   versionId?: string;
   predecessorVersionId?: string;
@@ -105,6 +107,8 @@ export class LedgerUnavailable extends StopRun {}
 
 export type WriteJournal = Pick<RunJournal, 'runId' | 'intent' | 'outcome' | 'backup'> & {
   assertAvailable?: () => void;
+  /** Persist the database time of a PUT attempt before it can be sent. */
+  beginPut?: (seq: number) => Promise<void>;
 };
 
 /** The run's lock is no longer its own (expired, or a successor took it): stop at once. */

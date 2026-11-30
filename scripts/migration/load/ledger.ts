@@ -14,6 +14,9 @@ import {
 import type { TargetSpec } from './target';
 import { isAddressableVersion } from './store';
 
+/** Allows more than three one-minute PUT deadlines before a final version check. */
+export const PUT_SETTLE_MS = 15 * 60_000;
+
 export interface BackupProof {
   dynamodb: string;
   aurora: string;
@@ -320,19 +323,46 @@ export class MigrationLedger {
     let after = 0;
     for (;;) {
       const rows = await this.#execute(
-        `SELECT intent::text, outcome::text FROM migration_writes
+        `SELECT intent::text, outcome::text, to_json(put_started_at)::text, put_settled::text
+         FROM migration_writes
          WHERE run_id = :id AND seq > :after ORDER BY seq LIMIT 100`,
         { id, after },
       );
       const page = rows.records ?? [];
       if (page.length === 0) return all;
-      for (const [a, b] of page) {
+      for (const [a, b, started, settled] of page) {
         const intent = JSON.parse(a?.stringValue ?? '') as IntentLine;
         const outcome = b?.stringValue ? (JSON.parse(b.stringValue) as OutcomeLine) : null;
-        all.push({ ...intent, ...outcome, status: outcome?.status ?? 'ambiguous' });
+        const putStartedAt = JSON.parse(started?.stringValue ?? 'null') as string | null;
+        all.push({
+          ...intent,
+          ...outcome,
+          status: outcome?.status ?? 'ambiguous',
+          ...(putStartedAt ? { putStartedAt } : {}),
+          ...(settled?.stringValue === 'true' ? { putSettled: true } : {}),
+        });
         after = intent.seq;
       }
     }
+  }
+
+  async settlePut(id: string, seq: number, fence: number, settlement: 'visible' | 'absent') {
+    const result = await this.#execute(
+      `WITH owned AS (${ownedRun})
+       UPDATE migration_writes SET put_settled = true,
+         outcome = CASE WHEN :settlement = 'absent' AND outcome->>'versionId' IS NULL
+           THEN jsonb_build_object('type', 'outcome', 'seq', seq, 'status', 'not-applied',
+             'reason', CASE WHEN put_started_at IS NULL THEN 'PUT was never armed'
+                           ELSE 'No matching S3 version after the settle window' END)
+           ELSE outcome END
+       WHERE run_id = :id AND seq = :seq AND intent->>'store' = 'blob'
+         AND NOT put_settled AND (outcome IS NULL OR outcome->>'status' = 'ambiguous')
+         AND EXISTS (SELECT 1 FROM owned)
+         AND (:settlement = 'visible' OR put_started_at IS NULL
+           OR clock_timestamp() >= put_started_at + CAST(:settle_ms AS integer) * interval '1 millisecond')`,
+      { id, seq, fence, settlement, settle_ms: PUT_SETTLE_MS },
+    );
+    if (!result.numberOfRecordsUpdated) throw new LockLost('The pending PUT could not be settled');
   }
 
   async journal(id: string, fence: number): Promise<WriteJournal> {
@@ -368,6 +398,23 @@ export class MigrationLedger {
         );
         if (!insert.numberOfRecordsUpdated) throw new LockLost('The apply journal was superseded');
         return { seq: next, writeId };
+      },
+      beginPut: async (seq) => {
+        const result = await this.#execute(
+          `WITH owned AS (${ownedRun})
+           UPDATE migration_writes SET put_started_at = clock_timestamp()
+           WHERE run_id = :id AND seq = :seq AND intent->>'store' = 'blob'
+             AND outcome IS NULL AND NOT put_settled AND EXISTS (SELECT 1 FROM owned)
+             AND NOT EXISTS (
+               SELECT 1 FROM migration_writes AS pending
+               WHERE pending.run_id = :id AND pending.seq <> :seq
+                 AND pending.put_started_at IS NOT NULL AND NOT pending.put_settled
+                 AND (pending.outcome IS NULL OR pending.outcome->>'status' = 'ambiguous')
+             )`,
+          { id, seq, fence },
+        );
+        if (!result.numberOfRecordsUpdated)
+          throw new LockLost('A PUT is already pending or this apply run was superseded');
       },
       outcome: async (seq, status, extra) => {
         await this.#execute(

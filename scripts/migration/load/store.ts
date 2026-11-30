@@ -23,7 +23,6 @@ import { GetBucketVersioningCommand, paginateListObjectsV2, S3Client } from '@aw
 import { createFsStorage, DynamoKeyValueStore, S3BlobStore } from '../../../src/server/adapters';
 import { fsRecoveryPending } from '../../../src/server/adapters/fs';
 import type {
-  BlobPutOptions,
   BlobStore,
   BlobWriteOptions as AdapterWriteOptions,
   KvCondition,
@@ -88,7 +87,10 @@ export function isAddressableVersion(versionId: string | undefined | null): bool
   return typeof versionId === 'string' && versionId !== '' && versionId !== NULL_VERSION_ID;
 }
 
-export interface BlobWriteOptions extends Omit<BlobPutOptions, 'metadata'> {
+export interface BlobWriteOptions extends Omit<
+  AdapterWriteOptions,
+  'metadata' | 'ifMatch' | 'ifNoneMatch'
+> {
   writeId?: string;
 }
 
@@ -303,7 +305,7 @@ export class AdapterMigrationStore implements MigrationStore {
   }
 }
 
-function putOptions({ writeId, ...rest }: BlobWriteOptions): BlobPutOptions {
+function putOptions({ writeId, ...rest }: BlobWriteOptions): AdapterWriteOptions {
   return { ...rest, ...(writeId ? { metadata: { [WRITE_ID_METADATA]: writeId } } : {}) };
 }
 
