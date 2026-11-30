@@ -2,6 +2,12 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { CloudFrontClient, CreateInvalidationCommand } from '@aws-sdk/client-cloudfront';
+import {
+  CloudWatchClient,
+  DescribeAlarmsCommand,
+  GetMetricDataCommand,
+} from '@aws-sdk/client-cloudwatch';
+import { CostExplorerClient, GetCostAndUsageCommand } from '@aws-sdk/client-cost-explorer';
 import { GetSecretValueCommand, SecretsManagerClient } from '@aws-sdk/client-secrets-manager';
 import { GetParametersCommand, SSMClient } from '@aws-sdk/client-ssm';
 import { App } from 'aws-cdk-lib';
@@ -10,6 +16,8 @@ import { mockClient } from 'aws-sdk-client-mock';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { DynamoKeyValueStore } from '../../src/server/adapters/dynamodb';
 import { S3BlobStore } from '../../src/server/adapters/s3';
+import { createAdminMetrics } from '../../src/server/admin/metrics';
+import { ADMIN_KEY, createAdminSession } from '../../src/server/admin/sessions';
 import { createApp } from '../../src/server/app';
 import { ACCESS_TOKEN_URL, REQUEST_TOKEN_URL, type FetchLike } from '../../src/server/auth/x';
 import { CloudFrontInvalidator } from '../../src/server/cdn';
@@ -49,7 +57,7 @@ beforeAll(() => {
   mkdirSync(path.join(webAssetsDir, 'assets'));
   writeFileSync(path.join(webAssetsDir, 'index.html'), '<!doctype html><title>t</title>');
   writeFileSync(path.join(webAssetsDir, '404.html'), '<!doctype html><title>404</title>');
-  const config = stageConfig('staging');
+  const config = { ...stageConfig('staging'), adminCostExplorer: true };
   stack = new LongTweetStack(new App({ context: CDK_CONTEXT }), stackName(config.stage), {
     config,
     webAssetsDir,
@@ -96,6 +104,8 @@ const arn = {
   table: () => `{${stack.getLogicalId(stack.table.node.defaultChild as never)}.Arn}`,
   bucket: () => `{${stack.getLogicalId(stack.bucket.node.defaultChild as never)}.Arn}`,
   distribution: () => resolve(stack.resolve(stack.distribution.distributionArn) as unknown),
+  alarm: (name: string) =>
+    `arn:{AWS::Partition}:cloudwatch:{AWS::Region}:{AWS::AccountId}:alarm:${name}`,
   parameter: (name: string) =>
     `arn:{AWS::Partition}:ssm:{AWS::Region}:{AWS::AccountId}:parameter${name}`,
 };
@@ -168,6 +178,30 @@ function iamRequests(call: Recorded, secrets: Record<string, string>): Request[]
       return [{ action: 's3:ListBucketVersions', resource: arn.bucket(), context: tls }];
     case 'CreateInvalidationCommand':
       return [{ action: 'cloudfront:CreateInvalidation', resource: arn.distribution() }];
+    case 'GetMetricDataCommand':
+      return [
+        {
+          action: 'cloudwatch:GetMetricData',
+          resource: '*',
+          context: { 'aws:RequestedRegion': DEPLOY_REGION },
+        },
+      ];
+    case 'DescribeAlarmsCommand':
+      return [
+        {
+          action: 'cloudwatch:DescribeAlarms',
+          resource: arn.alarm(`${String(input.AlarmNamePrefix)}lambda-errors`),
+          context: { 'aws:ResourceTag/longtweet:stage': 'staging' },
+        },
+      ];
+    case 'GetCostAndUsageCommand':
+      return [
+        {
+          action: 'ce:GetCostAndUsage',
+          resource: String(input.BillingViewArn),
+          context: { 'aws:RequestedRegion': DEPLOY_REGION },
+        },
+      ];
     case 'GetParametersCommand':
       return (input.Names as string[]).map((name) => ({
         action: 'ssm:GetParameters',
@@ -195,20 +229,31 @@ async function recordJourney(): Promise<{ calls: Recorded[]; secrets: Record<str
   const cloudfront = mockClient(cloudfrontClient);
   cloudfront.on(CreateInvalidationCommand).resolves({});
 
-  // Cold start: stage parameters and both secrets.
+  const watchClient = new CloudWatchClient({ region: DEPLOY_REGION });
+  const watch = mockClient(watchClient);
+  watch.on(GetMetricDataCommand).resolves({ MetricDataResults: [] });
+  watch.on(DescribeAlarmsCommand).resolves({
+    MetricAlarms: [{ AlarmName: 'LongTweet-staging-lambda-errors', StateValue: 'OK' }],
+  });
+  const ceClient = new CostExplorerClient({ region: DEPLOY_REGION });
+  const ce = mockClient(ceClient);
+  ce.on(GetCostAndUsageCommand).resolves({ ResultsByTime: [] });
+
+  // Cold start: stage parameters and secrets.
   const ssmClient = new SSMClient({ region: 'us-east-1' });
   const ssm = mockClient(ssmClient);
   ssm.on(GetParametersCommand).resolves({ Parameters: [] });
   const secretsClient = new SecretsManagerClient({ region: 'us-east-1' });
   const secretsMock = mockClient(secretsClient);
-  secretsMock.on(GetSecretValueCommand).resolves({ SecretString: 'secret' });
+  const enrollmentToken = 'synthetic-admin-token-for-policy-test';
+  secretsMock.on(GetSecretValueCommand).resolves({ SecretString: enrollmentToken });
   // The secret ids the function gets in its environment (tokens here).
   const secretRefs: Record<string, string> = {};
-  for (const name of ['ORIGIN_SECRET_ARN', 'STATE_SECRET_ARN']) {
+  for (const name of ['ORIGIN_SECRET_ARN', 'STATE_SECRET_ARN', 'ADMIN_ENROLLMENT_SECRET_ARN']) {
     const ref = fnEnv[name] ?? '';
     expect(ref, name).toMatch(/^\{.+\}$/);
     secretRefs[ref] = ref;
-    await loadOriginSecret(secretsClient, ref);
+    if (name !== 'ADMIN_ENROLLMENT_SECRET_ARN') await loadOriginSecret(secretsClient, ref);
   }
   await loadStageParameters(ssmClient, fnEnv.SSM_PREFIX ?? '');
 
@@ -230,6 +275,14 @@ async function recordJourney(): Promise<{ calls: Recorded[]; secrets: Record<str
     }
     return Promise.resolve(Response.json({ id_str: '42', screen_name: 'someone' }));
   });
+  const metrics = createAdminMetrics({
+    stage: 'staging',
+    distributionId: 'E123',
+    billingViewArn: fnEnv.ADMIN_BILLING_VIEW_ARN,
+    cloudWatch: watchClient,
+    costExplorer: ceClient,
+    now: clock,
+  });
   const app = createApp({
     kv,
     blobs,
@@ -245,6 +298,12 @@ async function recordJourney(): Promise<{ calls: Recorded[]; secrets: Record<str
       x: { consumerKey: 'ck', consumerSecret: 'cs' },
       limits: { ...DEFAULT_LIMITS, exportPartMaxPosts: 1 },
     },
+    admin: {
+      origin: 'https://staging.example',
+      enrollmentToken: () =>
+        loadOriginSecret(secretsClient, fnEnv.ADMIN_ENROLLMENT_SECRET_ARN ?? ''),
+      metrics: () => Promise.resolve(metrics),
+    },
     logger: silentLogger,
     fetch,
     now: clock,
@@ -253,6 +312,7 @@ async function recordJourney(): Promise<{ calls: Recorded[]; secrets: Record<str
   const call = async (method: string, url: string, body?: unknown, token?: string) => {
     const headers: Record<string, string> = {};
     if (body !== undefined) headers['Content-Type'] = 'application/json';
+    if (method === 'POST') headers.Origin = 'https://staging.example';
     if (token) headers.Authorization = `Bearer ${token}`;
     return app.request(`https://staging.example${url}`, {
       method,
@@ -356,10 +416,19 @@ async function recordJourney(): Promise<{ calls: Recorded[]; secrets: Record<str
   now += 10 * 60_000;
   await runDeletionSweep({ kv, blobs, cdn }, silentLogger, 'staging', clock);
 
+  await ok(call('POST', '/api/admin-auth/enroll/options', { token: enrollmentToken }));
+  await ok(call('GET', '/api/admin/content'), 401);
+  const owner = { generation: 'policy-test-owner', keys: [] };
+  await kv.set(ADMIN_KEY, owner);
+  const { token } = await createAdminSession(kv, owner, now);
+  for (const route of ['content', 'traffic/24h', 'cost', 'health']) {
+    await ok(call('GET', `/api/admin/${route}`, undefined, token));
+  }
+
   const calls: Recorded[] = [
     ...dynamo.calls(),
     ...s3.calls(),
-    ...cloudfront.calls().map((c) => {
+    ...[...cloudfront.calls(), ...watch.calls(), ...ce.calls()].map((c) => {
       const command = c.args[0] as { constructor: { name: string }; input: unknown };
       return { command: command.constructor.name, input: command.input };
     }),
@@ -379,6 +448,8 @@ async function recordJourney(): Promise<{ calls: Recorded[]; secrets: Record<str
       calls.push({ command: 'GetObjectCommand', input: { Key: key } });
   }
   cloudfront.restore();
+  watch.restore();
+  ce.restore();
   ssm.restore();
   secretsMock.restore();
   return { calls, secrets: secretRefs };
@@ -405,11 +476,19 @@ describe('the API role allows every AWS call the API makes', () => {
       'CreateInvalidationCommand',
       'GetParametersCommand',
       'GetSecretValueCommand',
+      'GetMetricDataCommand',
+      'DescribeAlarmsCommand',
+      'GetCostAndUsageCommand',
     ]) {
       expect(commands, expected).toContain(expected);
     }
-    const transact = calls.find((c) => c.command === 'TransactWriteItemsCommand');
-    expect(JSON.stringify(transact?.input)).toContain('ConditionCheck');
+    expect(
+      calls.some(
+        (c) =>
+          c.command === 'TransactWriteItemsCommand' &&
+          JSON.stringify(c.input).includes('ConditionCheck'),
+      ),
+    ).toBe(true);
 
     const denied = calls.flatMap((c) =>
       iamRequests(c, secrets)
@@ -420,6 +499,29 @@ describe('the API role allows every AWS call the API makes', () => {
         ),
     );
     expect(denied).toEqual([]);
+  });
+
+  it('restricts alarms by stage and Region and costs to the selected billing view', () => {
+    for (const [action, resource, context] of [
+      [
+        'cloudwatch:DescribeAlarms',
+        arn.alarm('LongTweet-production-lambda-errors'),
+        { 'aws:ResourceTag/longtweet:stage': 'production' },
+      ],
+      [
+        'cloudwatch:DescribeAlarms',
+        arn.alarm('LongTweet-staging-other-lambda-errors'),
+        { 'aws:ResourceTag/longtweet:stage': 'staging-other' },
+      ],
+      ['cloudwatch:GetMetricData', '*', { 'aws:RequestedRegion': 'us-west-2' }],
+      [
+        'ce:GetCostAndUsage',
+        `${fnEnv.ADMIN_BILLING_VIEW_ARN ?? ''}-other`,
+        { 'aws:RequestedRegion': DEPLOY_REGION },
+      ],
+    ] as const) {
+      expect(isAllowed(grants, { action, resource, context })).toBe(false);
+    }
   });
 
   it('would catch a missing grant (the check is not vacuous)', () => {

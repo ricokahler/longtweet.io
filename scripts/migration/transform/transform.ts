@@ -133,7 +133,24 @@ export async function capturePublish(
     getVersioned: () => Promise.resolve(null),
     setIfVersion: unexpected('kv.setIfVersion'),
     take: unexpected('kv.take'),
-    transact: unexpected('kv.transact'),
+    async transact(writes, checks = []) {
+      const [transition, ...additional] = writes;
+      // Capture the live record. Analytics depend on the target's data and
+      // are backfilled after the migration, so they are outside this plan.
+      if (
+        !transition ||
+        !('put' in transition) ||
+        transition.put !== `posts/${post.id}` ||
+        transition.ifValue === undefined ||
+        checks.length ||
+        additional.some((write) => !('put' in write) || !write.put.startsWith('analytics-'))
+      ) {
+        return unexpected('kv.transact')();
+      }
+      return (await kv.setIfValue(transition.put, transition.ifValue, transition.value))
+        ? { ok: true }
+        : { ok: false, index: 0, reason: 'op' };
+    },
   };
   const blobs: BlobStore = {
     put: (key, body, options) => {

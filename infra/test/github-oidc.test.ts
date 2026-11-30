@@ -327,15 +327,18 @@ describe('GitHubOidcStack', () => {
       for (const sid of ['CreateTaggedDistribution', 'CreateTaggedApi', 'ApiParts']) {
         expect(policy.find((s) => s.Sid === sid)).toBeUndefined();
       }
-      // Only the two secrets (matched by name as well) still use the tag.
+      // Only the secrets (matched by name as well) still use the tag.
       const tagScoped = policy.filter((s) => /aws:(Request|Resource)Tag/.test(json(s.Condition)));
       expect(tagScoped.map((s) => s.Sid)).toEqual(['CreateStageSecrets', 'StageSecrets']);
     });
 
-    it('reaches the two secrets only by name and by the stage tag', () => {
-      const names = ['OriginSecret*', 'StateSecret*', 'LongTweet-production-*'].map(
-        (name) => `arn:aws:secretsmanager:us-east-1:${ACCOUNT}:secret:${name}`,
-      );
+    it('reaches the secrets only by name and by the stage tag', () => {
+      const names = [
+        'OriginSecret*',
+        'StateSecret*',
+        'AdminEnrollmentSecret*',
+        'LongTweet-production-*',
+      ].map((name) => `arn:aws:secretsmanager:us-east-1:${ACCOUNT}:secret:${name}`);
       expect(statement(policy, 'CreateStageSecrets')).toMatchObject({
         Action: ['secretsmanager:CreateSecret', 'secretsmanager:TagResource'],
         Resource: names,
@@ -440,14 +443,23 @@ describe('GitHubOidcStack', () => {
     const pinned = boundary(synthStage('production', { domain: DOMAIN, pins: PINS }), 'production');
 
     it('allows only stage resources, lists and creates, and service keys through their service', () => {
-      expect(onStar(pinned)).toEqual(['ListAndCreate', 'ServiceKeys']);
+      expect(onStar(pinned)).toEqual(['DashboardTraffic', 'ListAndCreate', 'ServiceKeys']);
+      expect(statement(pinned, 'DashboardTraffic')).toMatchObject({
+        Action: 'cloudwatch:GetMetricData',
+        Resource: '*',
+        Condition: { StringEquals: { 'aws:RequestedRegion': 'us-east-1' } },
+      });
+      expect(statement(pinned, 'DashboardBilling')).toMatchObject({
+        Action: 'ce:GetCostAndUsage',
+        Resource: `arn:aws:billing::${ACCOUNT}:billingview/*`,
+      });
       const stage = statement(pinned, 'StageResources');
       expect(json(stage.Resource)).not.toContain('"*"');
       for (const arn of resources(stage)) {
         // Every ARN names the stage, a pinned id, or the app's secret or
         // layer names. No type-wide or account-wide resource.
         expect(arn).toMatch(
-          /LongTweet-?produc|longtweet-production|longtweet\/production|cdk-bootstrap|AwsCliLayer|(Origin|State)Secret|E[12]ABCDEFGHIJKL|a1b2c3d4e5|healthcheck\/1{8}|(cache|origin-request|response-headers)-policy\/1{8}/,
+          /LongTweet-?produc|longtweet-production|longtweet\/production|cdk-bootstrap|AwsCliLayer|(Origin|State|AdminEnrollment)Secret|E[12]ABCDEFGHIJKL|a1b2c3d4e5|healthcheck\/1{8}|(cache|origin-request|response-headers)-policy\/1{8}/,
         );
       }
       // The untaggable CloudFront parts can be read by type, never changed.
@@ -551,6 +563,7 @@ describe('GitHubOidcStack', () => {
       const bootstrap = boundary(synthStage('staging'), 'staging');
       expect(onStar(bootstrap)).toEqual([
         'CreateTaggedForStage',
+        'DashboardTraffic',
         'ListAndCreate',
         'ServiceKeys',
         'TaggedForStage',
@@ -748,7 +761,7 @@ describe('stage stacks deployed through GitHub Actions', () => {
           f.Name,
         ).toBe(true);
       }
-      // Layers and the secret are named after their logical ids.
+      // Layers and secrets are named after their logical ids.
       const byName = resources(statement(policy, 'StageByName'));
       const secrets = resources(statement(policy, 'StageSecrets'));
       for (const [logicalId, r] of Object.entries(body.Resources)) {
@@ -811,14 +824,14 @@ describe('stage stacks deployed through GitHub Actions', () => {
     }
   });
 
-  it('attaches no managed policy to any role and tags both secrets for the stage', () => {
+  it('attaches no managed policy to any role and tags all secrets for the stage', () => {
     const { template } = stageStack('production');
     for (const r of roles(template)) expect(r.ManagedPolicyArns).toBeUndefined();
     const secrets = propsOf<{ Tags?: { Key: string; Value: string }[] }>(
       template,
       'AWS::SecretsManager::Secret',
     );
-    expect(secrets).toHaveLength(2);
+    expect(secrets).toHaveLength(3);
     for (const secret of secrets) {
       expect(secret.Tags).toContainEqual({ Key: STAGE_TAG_KEY, Value: 'production' });
     }

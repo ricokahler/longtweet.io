@@ -248,6 +248,11 @@ export class DynamoKeyValueStore implements KeyValueStore {
           ':now': { N: now },
         },
       });
+      const absentCondition = {
+        ConditionExpression: ABSENT_CONDITION,
+        ExpressionAttributeNames: { '#e': 'e' },
+        ExpressionAttributeValues: { ':now': { N: now } },
+      };
       const items: TransactWriteItem[] = [
         ...ops.map((op): TransactWriteItem => {
           if (!('put' in op)) {
@@ -265,9 +270,7 @@ export class DynamoKeyValueStore implements KeyValueStore {
             return {
               Put: {
                 ...put,
-                ConditionExpression: ABSENT_CONDITION,
-                ExpressionAttributeNames: { '#e': 'e' },
-                ExpressionAttributeValues: { ':now': { N: now } },
+                ...absentCondition,
               },
             };
           }
@@ -279,7 +282,7 @@ export class DynamoKeyValueStore implements KeyValueStore {
           ConditionCheck: {
             TableName: this.#table,
             Key: this.#key(condition.key),
-            ...valueCondition(condition.equals),
+            ...('ifAbsent' in condition ? absentCondition : valueCondition(condition.equals)),
           },
         })),
       ];

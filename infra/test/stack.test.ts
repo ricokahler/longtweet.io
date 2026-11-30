@@ -309,7 +309,7 @@ describe('effective IAM grants', () => {
     );
     expect(can('logs:CreateLogGroup', '*')).toBe(false);
     const secrets = Object.keys(resourcesOfType(template, 'AWS::SecretsManager::Secret'));
-    expect(secrets).toHaveLength(2);
+    expect(secrets).toHaveLength(3);
     for (const secretId of secrets) {
       expect(can('secretsmanager:GetSecretValue', `{${secretId}}`), secretId).toBe(true);
     }
@@ -582,6 +582,8 @@ describe('API Lambda', () => {
     expect(actions).toEqual(
       [
         'cloudfront:CreateInvalidation',
+        'cloudwatch:DescribeAlarms',
+        'cloudwatch:GetMetricData',
         'dynamodb:ConditionCheckItem',
         'dynamodb:DeleteItem',
         'dynamodb:GetItem',
@@ -602,8 +604,10 @@ describe('API Lambda', () => {
     );
     for (const statement of statements) {
       expect(statement.Effect).toBe('Allow');
-      expect(statement.Resource).not.toBe('*');
-      expect(json(statement.Resource)).not.toMatch(/"\*"/);
+      if (statement.Action !== 'cloudwatch:GetMetricData') {
+        expect(statement.Resource).not.toBe('*');
+        expect(json(statement.Resource)).not.toMatch(/"\*"/);
+      }
     }
     const byAction = (action: string) =>
       statements.find((s) => (Array.isArray(s.Action) ? s.Action : [s.Action]).includes(action));
@@ -767,7 +771,7 @@ describe('CloudFront', () => {
 
   it('keeps CloudFormation-generated secret names and tags them with the stage', () => {
     const secrets = Object.values(resourcesOfType(template, 'AWS::SecretsManager::Secret'));
-    expect(secrets).toHaveLength(2);
+    expect(secrets).toHaveLength(3);
     for (const secret of secrets) {
       expect(secret.Properties.Name).toBeUndefined();
       expect(secret.Properties.Tags).toContainEqual({ Key: 'longtweet:stage', Value: 'staging' });

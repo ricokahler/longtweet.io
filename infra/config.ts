@@ -30,6 +30,10 @@ export interface StageConfig {
    * per status code). Billed as CloudWatch custom metrics, so off by default.
    */
   readonly cloudFrontAdditionalMetrics?: boolean;
+  /** Owner dashboard billing panel. Off by default. */
+  readonly adminCostExplorer?: boolean;
+  /** Optional restricted billing view when the billing panel is enabled. */
+  readonly adminCostBillingViewArn?: string;
   /**
    * Route 53 health checks on a synthetic post page and /api/health, every
    * 30 seconds from 3 regions, alarmed even at zero traffic. They are the

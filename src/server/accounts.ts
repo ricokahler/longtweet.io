@@ -1,3 +1,4 @@
+import { changeAccountAnalytics } from './admin/content';
 import type { BlobStore, KeyValueStore } from './adapters/types';
 import { revokeSessions } from './auth/sessions';
 import type { CdnInvalidator } from './cdn';
@@ -464,7 +465,12 @@ async function deletionRun(
   }
   await holdLease();
   const current = await kv.get<UserRecord>(userKey(userId));
-  if (current && isThisAccount(current)) await kv.deleteIfValue(userKey(userId), current);
+  if (current && isThisAccount(current)) {
+    const removed = await changeAccountAnalytics(kv, current, 'delete', {
+      write: { delete: userKey(userId), ifValue: current },
+    });
+    if (!removed) return MORE;
+  }
   return { done: true };
 }
 

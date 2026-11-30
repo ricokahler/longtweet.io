@@ -168,6 +168,16 @@ export class LongTweetStack extends Stack {
       removalPolicy: destroy ? RemovalPolicy.DESTROY : RemovalPolicy.RETAIN,
     });
 
+    const adminEnrollment = new secretsmanager.Secret(this, 'AdminEnrollmentSecret', {
+      description: `Long Tweet ${stage}: one-time owner passkey enrollment token`,
+      generateSecretString: { passwordLength: 48, excludePunctuation: true },
+      removalPolicy: destroy ? RemovalPolicy.DESTROY : RemovalPolicy.RETAIN,
+    });
+    const billingView = config.adminCostExplorer
+      ? (config.adminCostBillingViewArn ??
+        `arn:${Aws.PARTITION}:billing::${Aws.ACCOUNT_ID}:billingview/primary`)
+      : undefined;
+
     // An explicit role: no AWS managed policies, logs only to its own group.
     const apiRole = new iam.Role(this, 'ApiRole', {
       assumedBy: new iam.ServicePrincipal('lambda.amazonaws.com'),
@@ -202,6 +212,8 @@ export class LongTweetStack extends Stack {
         SSM_PREFIX: prefix,
         ORIGIN_SECRET_ARN: originSecret.secretArn,
         STATE_SECRET_ARN: stateSecret.secretArn,
+        ADMIN_ENROLLMENT_SECRET_ARN: adminEnrollment.secretArn,
+        ...(billingView ? { ADMIN_BILLING_VIEW_ARN: billingView } : {}),
         SITE_NAME: config.siteName,
         SIGNUPS: config.signups,
         ...(knownSiteUrl ? { SITE_URL: knownSiteUrl } : {}),
@@ -273,7 +285,7 @@ export class LongTweetStack extends Stack {
       new iam.PolicyStatement({
         sid: 'StageSecrets',
         actions: ['secretsmanager:GetSecretValue'],
-        resources: [originSecret.secretArn, stateSecret.secretArn],
+        resources: [originSecret.secretArn, stateSecret.secretArn, adminEnrollment.secretArn],
       }),
     );
     this.fn.addToRolePolicy(
@@ -285,6 +297,35 @@ export class LongTweetStack extends Stack {
         ],
       }),
     );
+
+    this.fn.addToRolePolicy(
+      new iam.PolicyStatement({
+        sid: 'CloudFrontTraffic',
+        actions: ['cloudwatch:GetMetricData'],
+        resources: ['*'],
+        conditions: { StringEquals: { 'aws:RequestedRegion': 'us-east-1' } },
+      }),
+    );
+    this.fn.addToRolePolicy(
+      new iam.PolicyStatement({
+        sid: 'StageAlarms',
+        actions: ['cloudwatch:DescribeAlarms'],
+        resources: [
+          `arn:${Aws.PARTITION}:cloudwatch:${Aws.REGION}:${Aws.ACCOUNT_ID}:alarm:LongTweet-${stage}-*`,
+        ],
+        conditions: { StringEquals: { 'aws:ResourceTag/longtweet:stage': stage } },
+      }),
+    );
+    if (billingView) {
+      this.fn.addToRolePolicy(
+        new iam.PolicyStatement({
+          sid: 'StageBillingView',
+          actions: ['ce:GetCostAndUsage'],
+          resources: [billingView],
+          conditions: { StringEquals: { 'aws:RequestedRegion': 'us-east-1' } },
+        }),
+      );
+    }
 
     // Finishes account deletions whose owner never came back (the work runs
     // from the deletion record, not from a session).
@@ -389,6 +430,7 @@ export class LongTweetStack extends Stack {
       comment: 'Long Tweet API: body headers and CloudFront-Viewer-Address',
       headerBehavior: cloudfront.OriginRequestHeaderBehavior.allowList(
         'Content-Type',
+        'Origin',
         'Accept',
         'Accept-Language',
         'CloudFront-Viewer-Address',
@@ -679,6 +721,7 @@ export class LongTweetStack extends Stack {
     // Outputs ---------------------------------------------------------------
 
     new CfnOutput(this, 'SiteUrl', { value: this.siteUrl, description: 'Open this in a browser' });
+    new CfnOutput(this, 'AdminEnrollmentSecretArn', { value: adminEnrollment.secretArn });
     new CfnOutput(this, 'DistributionId', { value: this.distribution.distributionId });
     new CfnOutput(this, 'DistributionDomainName', {
       value: this.distribution.distributionDomainName,

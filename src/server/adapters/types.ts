@@ -161,9 +161,8 @@ export interface KeyValueStore {
    * condition does not hold. At most 25 items (ops plus conditions), each on
    * a different key. DynamoDB: TransactWriteItems with Put, Delete and
    * ConditionCheck items. memory and fs: under every involved key's lock,
-   * taken in sorted order; on fs a crash in the middle of applying two or
-   * more writes can leave some of them applied (one write plus conditions
-   * cannot be torn).
+   * taken in sorted order or under a store-wide queue. The fs adapter
+   * records committed transactions for crash recovery.
    */
   transact(ops: KvTransactOp[], conditions?: KvCondition[]): Promise<KvTransactResult>;
 }
@@ -177,11 +176,8 @@ export type KvTransactOp =
   | { put: string; value: unknown; ifAbsent?: true; ifValue?: unknown; expiresAt?: number }
   | { delete: string; ifValue: unknown };
 
-/** A check only: the key exists, has not expired, and holds `equals` (canonical JSON). */
-export interface KvCondition {
-  key: string;
-  equals: unknown;
-}
+/** A check only: the key is absent or holds `equals` (canonical JSON). */
+export type KvCondition = { key: string; equals: unknown } | { key: string; ifAbsent: true };
 
 /**
  * ok, or the first item (ops before conditions) whose condition did not
@@ -261,7 +257,7 @@ export function assertValidTransaction(ops: KvTransactOp[], conditions: KvCondit
     }
   }
   for (const condition of conditions) {
-    if (condition.equals === undefined)
+    if ('equals' in condition && condition.equals === undefined)
       throw new Error(`Condition on ${condition.key} needs equals`);
   }
 }
@@ -289,7 +285,12 @@ export function firstFailure(
     if (!ok) return { ok: false, reason: 'op', index };
   }
   for (const [index, condition] of conditions.entries()) {
-    if (!holds(condition.key, condition.equals)) return { ok: false, reason: 'condition', index };
+    if (
+      'ifAbsent' in condition
+        ? current(condition.key) !== null
+        : !holds(condition.key, condition.equals)
+    )
+      return { ok: false, reason: 'condition', index };
   }
   return null;
 }

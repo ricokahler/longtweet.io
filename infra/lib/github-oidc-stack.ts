@@ -521,10 +521,9 @@ export function stageScope(options: {
     healthChecks: pins
       ? pins.healthCheckIds.map((id) => `arn:${P}:route53:::healthcheck/${id}`)
       : [`arn:${P}:route53:::healthcheck/*`],
-    // The origin secret and the sign-in state secret. CloudFormation names
-    // them after their logical ids; the LongTweet-<env>- form covers a name
-    // with the stack prefix. Statements on them also require the stage tag.
-    secrets: ['OriginSecret*', 'StateSecret*', `${stack}-*`].map(
+    // CloudFormation names secrets after their logical ids or gives them the
+    // stack prefix. The execution policy also requires the stage tag.
+    secrets: ['OriginSecret*', 'StateSecret*', 'AdminEnrollmentSecret*', `${stack}-*`].map(
       (name) => `arn:${P}:secretsmanager:${region}:${A}:secret:${name}`,
     ),
     distribution: `${cf}distribution/${pins ? pins.distributionId : '*'}`,
@@ -703,7 +702,7 @@ export function executionPolicyParts(scope: StageScope): iam.PolicyStatement[][]
       ],
       resources: [...scope.cloudFrontParts],
     }),
-    // The stage's two secrets, by name and by the stage tag. CloudFormation
+    // The stage's secrets, by name and by the stage tag. CloudFormation
     // resolves the origin secret into the distribution's origin header, so
     // the execution role reads it.
     statement({
@@ -905,6 +904,19 @@ export function boundaryStatements(scope: StageScope): iam.PolicyStatement[] {
         ]),
     statement({ sid: 'ListAndCreate', actions: LIST_AND_CREATE, resources: ['*'] }),
     ...(scope.pinned ? [readCloudFrontParts(scope)] : []),
+    statement({
+      sid: 'DashboardTraffic',
+      actions: ['cloudwatch:GetMetricData'],
+      resources: ['*'],
+      conditions: { StringEquals: { 'aws:RequestedRegion': 'us-east-1' } },
+    }),
+    // The API's identity policy chooses one view only when cost is enabled.
+    statement({
+      sid: 'DashboardBilling',
+      actions: ['ce:GetCostAndUsage'],
+      resources: [`arn:${P}:billing::${A}:billingview/*`],
+      conditions: { StringEquals: { 'aws:RequestedRegion': 'us-east-1' } },
+    }),
     // The site deploy helper and Lambda read build output from the CDK
     // bootstrap bucket.
     statement({
