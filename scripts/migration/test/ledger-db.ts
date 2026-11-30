@@ -53,6 +53,7 @@ export async function ledgerDb(clock?: () => number) {
       names.map((name) => values.get(name)),
     );
     return {
+      numberOfRecordsUpdated: result.affectedRows ?? 0,
       records: result.rows.map((row) =>
         Object.values(row).map((value) =>
           value === null

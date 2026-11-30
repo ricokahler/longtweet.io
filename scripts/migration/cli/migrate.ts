@@ -2,7 +2,7 @@ import { mkdir, readdir, writeFile } from 'node:fs/promises';
 import { userInfo } from 'node:os';
 import path from 'node:path';
 import { verifyBackups, type ApplyWindow } from '../load/backups';
-import { LedgerUnavailable, RUN_FORMAT, StopRun } from '../load/journal';
+import { LedgerUnavailable, LockLost, RUN_FORMAT, StopRun } from '../load/journal';
 import { openLedger, type BackupProof, type LedgerRun, type MigrationLedger } from '../load/ledger';
 import { LockHeldError, MigrationLock, settleMsFor } from '../load/lock';
 import { PreflightError } from '../load/store';
@@ -33,7 +33,7 @@ const USAGE = `Usage: npm run migrate -- --snapshot <folder | s3://bucket/snapsh
   --site-url <url>        Public origin used in rebuilt pages (default ${DEFAULT_SITE.siteUrl})
   --site-name <name>      Site name used in rebuilt pages (default ${DEFAULT_SITE.siteName})
   --batch-size <n>        Posts rebuilt and written at a time (default 50)
-  --concurrency <n>       Parallel writes (default 8)`;
+  --concurrency <n>       Parallel dry-run checks (default 8)`;
 
 async function isEmptyOrMissing(dir: string): Promise<boolean> {
   try {
@@ -148,14 +148,16 @@ async function main(argv: string[], deps: CliDeps): Promise<number> {
         log,
       });
     }
+    const fence = lock?.token ?? 0;
     if (a.resume) {
       const current = await db.run(runId);
       if (current?.status === 'completed') fail('This run has already completed', 2);
       if (await db.hasRollback(runId))
         fail('This apply run has a rollback. Start a new apply run.', 2);
-      await db.resume(runId);
+      await lock?.verify();
+      await db.resumeApply(runId, fence);
     } else {
-      await db.start(run);
+      await db.start(run, fence);
     }
     started = true;
     log(`Migration ledger run ${runId}`);
@@ -164,8 +166,8 @@ async function main(argv: string[], deps: CliDeps): Promise<number> {
       target: opened.store,
       targetDescription: opened.description,
       site,
-      journal: dryRun ? null : await db.journal(runId),
-      ledger: { db, runId, snapshotHash: hash, resume: Boolean(a.resume) },
+      journal: dryRun ? null : await db.journal(runId, fence),
+      ledger: { db, runId, snapshotHash: hash, fence, resume: Boolean(a.resume) },
       ...(lock ? { lock } : {}),
       batchSize,
       concurrency,
@@ -202,7 +204,14 @@ async function main(argv: string[], deps: CliDeps): Promise<number> {
       comparison = { mismatch, dynamodb, s3 };
       ok &&= !mismatch && uncertain === 0;
     }
-    await db.finish(runId, { ...counts, ...comparison, status: ok ? 'completed' : 'failed' });
+    if (
+      !(await db.finish(
+        runId,
+        { ...counts, ...comparison, status: ok ? 'completed' : 'failed' },
+        fence,
+      ))
+    )
+      throw new LockLost('The apply run was superseded');
     started = false;
     report.ok = ok;
     log(formatReport(report));
@@ -241,7 +250,7 @@ async function main(argv: string[], deps: CliDeps): Promise<number> {
         const counts = dryRun
           ? { expected: 0, imported: 0, skipped: 0, failed: 0, uncertain: 0 }
           : await db.counts(runId);
-        await db.finish(runId, { ...counts, status: 'interrupted' });
+        await db.finish(runId, { ...counts, status: 'interrupted' }, lock?.token);
       } catch {
         // An outage leaves the durable run open for resume.
       }

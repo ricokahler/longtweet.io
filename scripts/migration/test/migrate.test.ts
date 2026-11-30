@@ -1092,18 +1092,18 @@ describe('migration end to end on the fixture bucket', () => {
     );
   });
 
-  it('a write that threw but landed is found by its write id and counted as applied', async () => {
+  it('a PUT that lands despite an unknown response stops the run with an uncertain outcome', async () => {
     const snap = await legacyBucketSnapshot();
-    const t = countingStorage({ throwAfterBlobCreate: (key) => key === 'posts/oEmoji123' });
-    const { report, journalDir } = await migrate(snap, t);
-    assert.equal(report.ok, true, formatReport(report));
-    const entries = (await manifestOf(journalDir)).entries.filter((e) => e.unit === 'oEmoji123');
-    assert.deepEqual(
-      entries.map((e) => e.status),
-      ['done', 'done', 'done', 'done', 'done'],
-    );
-    const page = must(entries.find((e) => e.store === 'blob' && e.key === 'posts/oEmoji123'));
-    assert.equal(page.versionId, must(await t.blobGet('posts/oEmoji123')).versionId);
+    const key = 'posts/oEmoji123';
+    const t = countingStorage({ throwAfterBlobCreate: (written) => written === key });
+    const journal = await newJournal();
+    await assert.rejects(migrate(snap, t, { journal }), /outcome is unknown/);
+    const entries = (await manifestOf(journal.dir)).entries.filter((e) => e.unit === 'oEmoji123');
+    const page = must(entries.find((e) => e.store === 'blob' && e.key === key));
+    assert.equal(page.status, 'ambiguous');
+    assert.ok(await t.blobGet(key));
+    assert.equal((must(await t.kvGet(key)) as PostRecord).state, 'publishing');
+    assert.ok(!entries.some((e) => e.commit));
   });
 
   it('a 412 after a write that landed (an SDK retry) is journaled as applied, and rollback undoes it', async () => {

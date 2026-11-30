@@ -402,7 +402,7 @@ it.each([
       const pending = must(
         (await ledger.entries(id)).find((entry) => entry.store === 'blob' && entry.key === key),
       );
-      const journal = await ledger.journal(id);
+      const journal = await ledger.journal(id, must(await ledger.run(id)).writeFence);
       await journal.outcome(pending.seq, 'ambiguous', { versionId: page.versionId });
       expect(await ledger.counts(id)).toMatchObject({ uncertain: 1 });
     }
@@ -512,6 +512,75 @@ it('a resumed runner sends no S3 PUT after a successor takes its lock', async ()
     postgres.failQueries(() => false);
     errors.mockRestore();
     await takeover.successor?.release();
+  }
+});
+
+it('a late fence-loss handler cannot undo a successor’s confirmed outcome or completed run', async () => {
+  const t = await target('late-fence-outcome');
+  const snapshot = await t.snapshot('source', 'First', [first]);
+  const key = `posts/${first}`;
+  const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+  let releaseLate!: () => void;
+  const waitForCommit = new Promise<void>((resolve) => {
+    releaseLate = resolve;
+  });
+  let lateStarted!: () => void;
+  const waiting = new Promise<void>((resolve) => {
+    lateStarted = resolve;
+  });
+  let late: Promise<void> | undefined;
+  try {
+    let pageSeq = 0;
+    postgres.failQueries((sql, values) => {
+      if (String(values.get('intent')).includes(`"store":"blob","key":"${key}"`))
+        pageSeq = Number(values.get('seq'));
+      return sql.includes('UPDATE migration_writes') && values.get('seq') === pageSeq;
+    });
+    expect(await t.run(snapshot, ...t.backup)).toBe(2);
+    const id = t.runId();
+    const ledger = postgres.ledger();
+    const oldFence = must(await ledger.run(id)).writeFence;
+    const oldJournal = await ledger.journal(id, oldFence);
+    const page = must(await t.store.blobGet(key));
+    postgres.failQueries(async (sql, values) => {
+      if (
+        sql.includes('UPDATE migration_writes') &&
+        values.get('fence') === oldFence &&
+        values.get('status') === 'ambiguous'
+      ) {
+        lateStarted();
+        await waitForCommit;
+      }
+      return false;
+    });
+    late = oldJournal.outcome(pageSeq, 'ambiguous', {
+      versionId: page.versionId,
+      reason: 'Migration fence lost after the S3 PUT',
+    });
+    await waiting;
+    expect(await t.run(snapshot, '--resume', id)).toBe(0);
+    const committed = must(await ledger.run(id));
+    expect(committed.status).toBe('completed');
+    expect(committed.writeFence).toBeGreaterThan(oldFence);
+    expect(await t.store.kvGet(key)).toMatchObject({ state: 'live' });
+    const confirmed = (await ledger.entries(id)).find((e) => e.seq === pageSeq);
+    expect(confirmed).toMatchObject({ status: 'done', versionId: page.versionId });
+
+    releaseLate();
+    await late;
+    expect(
+      await ledger.finish(id, { ...(await ledger.counts(id)), status: 'interrupted' }, oldFence),
+    ).toBe(false);
+    const currentJournal = await ledger.journal(id, committed.writeFence);
+    await currentJournal.outcome(pageSeq, 'ambiguous', { reason: 'late duplicate' });
+    expect((await ledger.entries(id)).find((e) => e.seq === pageSeq)).toEqual(confirmed);
+    expect(await ledger.run(id)).toEqual(committed);
+    expect(await ledger.counts(id)).toMatchObject({ imported: 1, uncertain: 0 });
+  } finally {
+    releaseLate();
+    await late;
+    postgres.failQueries(() => false);
+    errors.mockRestore();
   }
 });
 

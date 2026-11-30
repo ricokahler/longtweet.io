@@ -5,6 +5,7 @@ import { contentKey } from '../target/model';
 import { sha256 } from '../util/common';
 import {
   LedgerUnavailable,
+  LockLost,
   type IntentLine,
   type JournalEntry,
   type OutcomeLine,
@@ -74,6 +75,10 @@ export const isUncertain = (e: JournalEntry) =>
   (e.status === 'done' &&
     (e.predecessorUnconfirmed || (e.store === 'blob' && !isAddressableVersion(e.versionId))));
 
+// Lock the run row so ownership changes serialize with statements made by a runner.
+const ownedRun = `SELECT 1 FROM migration_runs
+  WHERE run_id = :id AND write_fence = :fence FOR UPDATE`;
+
 const uncertainWrite = `(w.outcome IS NULL OR w.outcome->>'status' = 'ambiguous' OR w.outcome @> '{"predecessorUnconfirmed":true}'
   OR (w.outcome->>'status' = 'done' AND w.intent->>'store' = 'blob'
     AND COALESCE(w.outcome->>'versionId', '') IN ('', 'null')))`;
@@ -118,13 +123,13 @@ export class MigrationLedger {
     return this.#json<string>('SELECT to_json(now())::text');
   }
 
-  async start(run: LedgerRun) {
+  async start(run: LedgerRun, fence = 0) {
     await this.#execute(
       `INSERT INTO migration_runs
         (run_id, mode, snapshot_hash, snapshot_location, target, target_spec, site, operator,
-         dynamodb_backup_arn, aurora_snapshot_id, rollback_of, started_at)
+         dynamodb_backup_arn, aurora_snapshot_id, rollback_of, started_at, write_fence)
        VALUES (:id, :mode, :hash, :location, :target, CAST(:spec AS jsonb), CAST(:site AS jsonb),
-        :operator, :dynamo, :aurora, :rollback, COALESCE(CAST(:started AS timestamptz), now()))`,
+        :operator, :dynamo, :aurora, :rollback, COALESCE(CAST(:started AS timestamptz), now()), :fence)`,
       {
         id: run.id,
         mode: run.mode,
@@ -135,6 +140,7 @@ export class MigrationLedger {
         site: JSON.stringify(run.site),
         operator: run.operator,
         started: run.startedAt,
+        fence,
         dynamo: run.backups?.dynamodb,
         aurora: run.backups?.aurora,
         rollback: run.rollbackOf,
@@ -143,12 +149,15 @@ export class MigrationLedger {
   }
 
   run(id: string) {
-    return this.#json<(LedgerRun & { startedAt: string; status: string }) | null>(
+    return this.#json<
+      (LedgerRun & { startedAt: string; status: string; writeFence: number }) | null
+    >(
       `SELECT COALESCE((SELECT json_build_object(
          'id', run_id, 'mode', mode, 'snapshotHash', snapshot_hash,
          'snapshotLocation', snapshot_location, 'target', target, 'targetSpec', target_spec,
          'site', site, 'operator', operator, 'startedAt', started_at, 'status', status, 'rollbackOf', rollback_of,
-         'backups', json_build_object('dynamodb', dynamodb_backup_arn, 'aurora', aurora_snapshot_id)
+         'backups', json_build_object('dynamodb', dynamodb_backup_arn, 'aurora', aurora_snapshot_id),
+         'writeFence', write_fence
        ) FROM migration_runs WHERE run_id = :id), 'null'::json)::text`,
       { id },
     );
@@ -161,27 +170,40 @@ export class MigrationLedger {
     );
   }
 
-  async prepare(id: string, posts: SourcePost[]) {
-    await this.#execute('UPDATE migration_runs SET expected = :expected WHERE run_id = :id', {
-      id,
-      expected: posts.length,
-    });
+  async resumeApply(id: string, fence: number) {
+    const result = await this.#execute(
+      `UPDATE migration_runs
+       SET status = 'running', finished_at = NULL, write_fence = :fence
+       WHERE run_id = :id AND status <> 'completed' AND write_fence < :fence`,
+      { id, fence },
+    );
+    if (!result.numberOfRecordsUpdated) throw new LockLost('The apply run was superseded');
+  }
+
+  async prepare(id: string, posts: SourcePost[], fence: number) {
+    const result = await this.#execute(
+      'UPDATE migration_runs SET expected = :expected WHERE run_id = :id AND write_fence = :fence',
+      { id, expected: posts.length, fence },
+    );
+    if (!result.numberOfRecordsUpdated) throw new LockLost('The apply run was superseded');
     for (let start = 0; start < posts.length; start += 100) {
       await this.#execute(
-        `INSERT INTO migration_ledger
+        `WITH owned AS (${ownedRun})
+         INSERT INTO migration_ledger
           (run_id, legacy_post_id, source_hash, author_id, created_date, status)
          SELECT :id, p.id, p.hash, p.author, p.created, 'pending'
-         FROM jsonb_to_recordset(CAST(:posts AS jsonb))
+         FROM owned CROSS JOIN jsonb_to_recordset(CAST(:posts AS jsonb))
            AS p(id text, hash text, author text, created timestamptz)
          ON CONFLICT (run_id, legacy_post_id) DO NOTHING`,
-        { id, posts: JSON.stringify(posts.slice(start, start + 100)) },
+        { id, fence, posts: JSON.stringify(posts.slice(start, start + 100)) },
       );
     }
   }
 
-  async recordPost(id: string, post: string, outcome: PostOutcome) {
+  async recordPost(id: string, post: string, outcome: PostOutcome, fence: number) {
     await this.#execute(
-      `UPDATE migration_ledger SET
+      `WITH owned AS (${ownedRun})
+       UPDATE migration_ledger SET
          status = CASE
            WHEN EXISTS (
              SELECT 1 FROM migration_writes AS w
@@ -198,8 +220,15 @@ export class MigrationLedger {
            ELSE :status END,
          s3_version_id = COALESCE(:version, s3_version_id),
          write_id = COALESCE(:write, write_id), updated_at = now()
-       WHERE run_id = :id AND legacy_post_id = :post`,
-      { id, post, status: outcome.status, version: outcome.versionId, write: outcome.writeId },
+       WHERE run_id = :id AND legacy_post_id = :post AND EXISTS (SELECT 1 FROM owned)`,
+      {
+        id,
+        post,
+        fence,
+        status: outcome.status,
+        version: outcome.versionId,
+        write: outcome.writeId,
+      },
     );
   }
 
@@ -263,14 +292,15 @@ export class MigrationLedger {
     );
   }
 
-  async finish(id: string, result: Finish) {
-    await this.#execute(
+  async finish(id: string, result: Finish, fence = 0) {
+    const update = await this.#execute(
       `UPDATE migration_runs SET
          finished_at = now(), status = :status, expected = :expected, imported = :imported,
          skipped = :skipped, failed = :failed, uncertain = :uncertain, count_mismatch = :mismatch = 1,
-         dynamodb_count = :dynamodb, s3_count = :s3 WHERE run_id = :id`,
+         dynamodb_count = :dynamodb, s3_count = :s3 WHERE run_id = :id AND write_fence = :fence`,
       {
         id,
+        fence,
         status: result.status,
         expected: result.expected,
         imported: result.imported,
@@ -282,6 +312,7 @@ export class MigrationLedger {
         s3: result.s3,
       },
     );
+    return Boolean(update.numberOfRecordsUpdated);
   }
 
   async entries(id: string) {
@@ -304,7 +335,7 @@ export class MigrationLedger {
     }
   }
 
-  async journal(id: string): Promise<WriteJournal> {
+  async journal(id: string, fence: number): Promise<WriteJournal> {
     let seq = await this.#json<number>(
       'SELECT COALESCE(max(seq), 0)::text FROM migration_writes WHERE run_id = :id',
       { id },
@@ -329,17 +360,25 @@ export class MigrationLedger {
         const next = ++seq;
         const writeId = `${id}:${next}`;
         const intent = { type: 'intent', seq: next, writeId, ...entry };
-        await this.#execute(
-          `INSERT INTO migration_writes (run_id, seq, intent) VALUES (:id, :seq, CAST(:intent AS jsonb))`,
-          { id, seq: next, intent: JSON.stringify(intent) },
+        const insert = await this.#execute(
+          `WITH owned AS (${ownedRun})
+           INSERT INTO migration_writes (run_id, seq, intent)
+           SELECT :id, :seq, CAST(:intent AS jsonb) FROM owned`,
+          { id, fence, seq: next, intent: JSON.stringify(intent) },
         );
+        if (!insert.numberOfRecordsUpdated) throw new LockLost('The apply journal was superseded');
         return { seq: next, writeId };
       },
       outcome: async (seq, status, extra) => {
         await this.#execute(
-          `WITH recorded AS (
+          `WITH owned AS (${ownedRun}), recorded AS (
              UPDATE migration_writes SET outcome = CAST(:outcome AS jsonb)
-             WHERE run_id = :id AND seq = :seq RETURNING intent, outcome
+             WHERE run_id = :id AND seq = :seq AND EXISTS (SELECT 1 FROM owned)
+               AND (outcome IS NULL
+                 OR (outcome->>'status' = 'ambiguous' AND :status = 'done')
+                 OR (outcome->>'status' = 'done' AND :status = 'reverted'
+                   AND NOT outcome @> '{"predecessorUnconfirmed":true}'))
+             RETURNING intent, outcome
            )
            UPDATE migration_ledger SET
              s3_version_id = CASE WHEN recorded.intent->>'store' = 'blob'
@@ -351,7 +390,13 @@ export class MigrationLedger {
              AND legacy_post_id = recorded.intent->>'unit'
              AND recorded.intent->>'key' = 'posts/' || legacy_post_id
              AND recorded.outcome->>'status' = 'done'`,
-          { id, seq, outcome: JSON.stringify({ type: 'outcome', seq, status, ...extra }) },
+          {
+            id,
+            fence,
+            seq,
+            status,
+            outcome: JSON.stringify({ type: 'outcome', seq, status, ...extra }),
+          },
         );
       },
     };

@@ -4,6 +4,7 @@
 
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import { setImmediate as nextTurn } from 'node:timers/promises';
 import { mkdir, readdir, rm, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { describe, it } from 'vitest';
@@ -19,8 +20,14 @@ import {
 import { fakeDynamo, fakeS3 } from '../../../tests/aws-fakes';
 import { backupFlags, testLedgerDeps } from './ledger-db';
 import { migrateCli } from '../cli/migrate';
-import { LockLost, readJournal, RunJournal, type JournalEntry } from '../load/journal';
-import { deleteVersionChecked } from '../load/load';
+import {
+  LockLost,
+  readJournal,
+  RunJournal,
+  type JournalEntry,
+  type WriteJournal,
+} from '../load/journal';
+import { applyUnits, deleteVersionChecked, fileUnit } from '../load/load';
 import { LOCK_LEASE_MS, MigrationLock } from '../load/lock';
 import { rollback } from '../load/rollback';
 import { readRunManifest } from '../load/run-manifest';
@@ -951,6 +958,65 @@ describe('S3 requests', () => {
     }
   });
 
+  it('a two-worker request leaves at most one old PUT in flight at takeover', async () => {
+    const clock = testClock();
+    let allowPut!: () => void;
+    const paused = new Promise<void>((resolve) => {
+      allowPut = resolve;
+    });
+    let enteredPut!: () => void;
+    const entered = new Promise<void>((resolve) => {
+      enteredPut = resolve;
+    });
+    let inFlight = 0;
+    let maxInFlight = 0;
+    const landed: string[] = [];
+    class InFlightPut extends AdapterMigrationStore {
+      override async blobCreate(...args: Parameters<AdapterMigrationStore['blobCreate']>) {
+        inFlight++;
+        maxInFlight = Math.max(maxInFlight, inFlight);
+        enteredPut();
+        await paused;
+        const written = await super.blobCreate(...args);
+        if (written) landed.push(args[0]);
+        inFlight--;
+        return written;
+      }
+    }
+    const target = new InFlightPut('memory', createMemoryStorage(clock.now));
+    const lock = await MigrationLock.acquire(target, lockOptions(clock, 'run-a'));
+    let seq = 0;
+    const journal: WriteJournal = {
+      runId: 'run-a',
+      backup: () => Promise.resolve('backup'),
+      intent: () => Promise.resolve({ seq: ++seq, writeId: `run-a:${seq}` }),
+      outcome: () => Promise.resolve(),
+    };
+    const units = ['legacy/one.png', 'legacy/two.png'].map((key) =>
+      fileUnit({ key, body: Buffer.from('example'), contentType: 'image/png' }),
+    );
+    const applying = applyUnits(units, { target, journal, lock }, 2);
+    const stopped = assert.rejects(applying, LockLost);
+    const takeover: { successor?: MigrationLock } = {};
+    try {
+      await entered;
+      // Drain the queued worker work before taking the lock. An unbounded
+      // sender would have submitted both requests to the simulated S3.
+      await nextTurn();
+      assert.equal(await target.kvDeleteIf(MIGRATION_LOCK_KEY, lock.fence.equals), true);
+      takeover.successor = await MigrationLock.acquire(target, lockOptions(clock, 'run-b'));
+      allowPut();
+      await stopped;
+      assert.equal(maxInFlight, 1);
+      assert.deepEqual(landed, ['legacy/one.png']);
+      assert.equal(await target.blobGet('legacy/two.png'), null);
+    } finally {
+      allowPut();
+      await lock.release();
+      await takeover.successor?.release();
+    }
+  });
+
   it('records a PUT as uncertain without committing when a successor takes the fence during the PUT', async () => {
     const snap = await legacyBucketSnapshot();
     const key = 'posts/bNoTitle7';
@@ -996,7 +1062,7 @@ describe('S3 requests', () => {
     }
   });
 
-  it('a PUT whose error does not prove it was refused is never sent again: its post stays publishing, reported', async () => {
+  it('a timeout or unknown S3 error stops all PUTs even with two workers requested', async () => {
     const snap = await legacyBucketSnapshot();
     const key = 'posts/bNoTitle7';
     const s3Error = (name: string, httpStatusCode: number) =>
@@ -1009,11 +1075,11 @@ describe('S3 requests', () => {
       () => s3Error('ServiceUnavailable', 503),
       () => s3Error('SomethingNewS3Says', 400),
     ]) {
-      let attempts = 0;
+      const sent: string[] = [];
       class Unclear extends AdapterMigrationStore {
         override async blobCreate(...args: Parameters<AdapterMigrationStore['blobCreate']>) {
+          sent.push(args[0]);
           if (args[0] === key) {
-            attempts++;
             throw error();
           }
           return super.blobCreate(...args);
@@ -1021,22 +1087,29 @@ describe('S3 requests', () => {
       }
       const t = new Unclear('memory', createMemoryStorage());
       const journal = await journalFor('run-a');
-      const { report } = await runMigration({
-        reader: new LocalSnapshot(snap),
-        target: t,
-        targetDescription: 'memory',
-        journal,
-      });
+      await assert.rejects(
+        runMigration({
+          reader: new LocalSnapshot(snap),
+          target: t,
+          targetDescription: 'memory',
+          journal,
+          concurrency: 2,
+        }),
+        /outcome is unknown and it may still land. Stopping all PUTs/,
+      );
       await journal.close();
-      const name = error().name;
-      assert.equal(attempts, 1, `${name}: sent once`);
-      const failure = must(report.posts.failures.find((f) => f.id === 'bNoTitle7'));
-      assert.match(failure.reason, /does not prove it was not stored; it is not sent again/, name);
-      assert.match(failure.reason, /left as it is/, name);
+      assert.equal(sent.at(-1), key, 'no PUT followed the unknown outcome');
+      assert.equal(sent.filter((k) => k === key).length, 1);
+      const page = must(
+        (await readJournal(path.join(journal.dir, 'written.jsonl'))).entries.find(
+          (e) => e.store === 'blob' && e.key === key,
+        ),
+      );
+      assert.equal(page.status, 'ambiguous');
       assert.equal((must(await t.kvGet('posts/bNoTitle7')) as PostRecord).state, 'publishing');
       assert.ok(
         await t.blobGet('content/bNoTitle7.json'),
-        `${name}: nothing of the post was undone`,
+        'the unknown PUT left the earlier content in place',
       );
     }
   });
@@ -1217,7 +1290,7 @@ describe('S3 requests', () => {
     );
   });
 
-  it('a replacement whose answer was lost, and whose lookup failed, leaves the post publishing until a later run', async () => {
+  it('a replacement whose answer was lost stops the run and leaves the post publishing until a later run', async () => {
     const snap = await legacyBucketSnapshot();
     const memory = createMemoryStorage();
     const plain = new AdapterMigrationStore('memory', memory);
@@ -1239,33 +1312,33 @@ describe('S3 requests', () => {
     const key = 'posts/bNoTitle7';
     await memory.blobs.put(key, 'replaced page', { contentType: 'text/html; charset=utf-8' });
     const live = await plain.kvGet('posts/bNoTitle7');
-    // The PUT lands, its answer is lost, and the lookup for it fails as well.
+    // The PUT lands and its answer is lost.
     class LostAnswer extends AdapterMigrationStore {
-      #lost = false;
       override async blobReplace(...args: Parameters<AdapterMigrationStore['blobReplace']>) {
         const version = await super.blobReplace(...args);
-        if (args[0] === key) {
-          this.#lost = true;
-          throw new Error('timeout');
-        }
+        if (args[0] === key) throw new Error('timeout');
         return version;
       }
-      override async blobVersions(k: string) {
-        if (k === key && this.#lost) throw new Error('timeout');
-        return super.blobVersions(k);
-      }
     }
-    const second = await run(new LostAnswer('memory', memory), 'run-two');
-    const failure = must(second.report.posts.failures.find((f) => f.id === 'bNoTitle7'));
-    assert.match(failure.reason, /outcome is unknown/);
+    const journal = await journalFor('run-two');
+    await assert.rejects(
+      runMigration({
+        reader: new LocalSnapshot(snap),
+        target: new LostAnswer('memory', memory),
+        targetDescription: 'memory',
+        journal,
+      }),
+      /outcome is unknown/,
+    );
+    await journal.close();
+    const manifest = await readRunManifest(path.join(journal.dir, 'written.jsonl'));
     const record = must(await plain.kvGet('posts/bNoTitle7')) as PostRecord;
     assert.equal(record.state, 'publishing', 'never restored to the old live record');
     assert.notDeepEqual(record, live);
     // The journal says so: the replacement was uncertain from before it was sent.
-    const page = must(second.manifest.entries.find((e) => e.store === 'blob' && e.key === key));
+    const page = must(manifest.entries.find((e) => e.store === 'blob' && e.key === key));
     assert.equal(page.status, 'ambiguous');
-    assert.equal(page.predecessorUnconfirmed, true);
-    const refused = await rollback(second.manifest, { target: plain });
+    const refused = await rollback(manifest, { target: plain });
     assert.ok(refused.refused.some((r) => r.key === key && r.store === 'blob'));
     assert.equal((must(await plain.kvGet('posts/bNoTitle7')) as PostRecord).state, 'publishing');
     // A later run reconciles it: every blob written again, the post committed.

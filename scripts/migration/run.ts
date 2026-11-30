@@ -58,7 +58,13 @@ export interface RunOptions {
   targetDescription: string;
   /** Required for a real run; null or absent means a dry run. */
   journal: WriteJournal | null;
-  ledger?: { db: MigrationLedger; runId: string; snapshotHash: string; resume?: boolean };
+  ledger?: {
+    db: MigrationLedger;
+    runId: string;
+    snapshotHash: string;
+    fence: number;
+    resume?: boolean;
+  };
   /** The migration lock the run holds: checked before every write, and every KV write is fenced on it. */
   lock?: RunLock;
   site?: SiteInfo;
@@ -259,9 +265,9 @@ export async function runMigration(opts: RunOptions): Promise<RunResult> {
     ];
     if (posts.length !== new Set(posts.map((p) => p.id)).size)
       throw new Error('The snapshot contains duplicate post IDs');
-    await ledger.db.prepare(ledger.runId, posts);
+    await ledger.db.prepare(ledger.runId, posts, ledger.fence);
     for (const o of malformed)
-      await ledger.db.recordPost(ledger.runId, o.key, { status: 'failed' });
+      await ledger.db.recordPost(ledger.runId, o.key, { status: 'failed' }, ledger.fence);
   }
 
   // 2. Legacy site files that posts embed.
@@ -299,7 +305,8 @@ export async function runMigration(opts: RunOptions): Promise<RunResult> {
   // 3. Posts, in batches.
   const results: PostResult[] = [];
   async function postFailed(id: string) {
-    if (ledger && !dryRun) await ledger.db.recordPost(ledger.runId, id, { status: 'failed' });
+    if (ledger && !dryRun)
+      await ledger.db.recordPost(ledger.runId, id, { status: 'failed' }, ledger.fence);
   }
   const unservedImages: { id: string; paths: string[] }[] = [];
   for (let start = 0; start < metas.length; start += batchSize) {
@@ -415,17 +422,22 @@ export async function runMigration(opts: RunOptions): Promise<RunResult> {
       }
       const status = !dryRun && o.status !== 'failed' && !verified ? 'failed' : o.status;
       if (ledger && !dryRun) {
-        await ledger.db.recordPost(ledger.runId, o.unit, {
-          status: blocked?.has(unitKey('post', o.unit))
-            ? 'uncertain'
-            : status === 'written'
-              ? 'imported'
-              : status === 'skipped'
-                ? 'skipped'
-                : 'failed',
-          ...(versionId ? { versionId } : {}),
-          ...(writeId ? { writeId } : {}),
-        });
+        await ledger.db.recordPost(
+          ledger.runId,
+          o.unit,
+          {
+            status: blocked?.has(unitKey('post', o.unit))
+              ? 'uncertain'
+              : status === 'written'
+                ? 'imported'
+                : status === 'skipped'
+                  ? 'skipped'
+                  : 'failed',
+            ...(versionId ? { versionId } : {}),
+            ...(writeId ? { writeId } : {}),
+          },
+          ledger.fence,
+        );
       }
       results.push({
         id: o.unit,

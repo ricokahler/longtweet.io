@@ -159,7 +159,7 @@ function keepExisting(u: Unit, op: PlannedOp, current: NonNullable<Current>): st
 }
 
 /** Applies one unit. Throws StopRun (a journal failure, a lost lock, a write without a version id), which stops the run. */
-export async function applyUnit(u: Unit, ctx: LoadContext): Promise<UnitOutcome> {
+async function applyUnit(u: Unit, ctx: LoadContext): Promise<UnitOutcome> {
   // One read per key; everything below decides from, and writes against, these.
   const current = await Promise.all(u.ops.map((op) => readCurrent(ctx.target, op)));
 
@@ -705,9 +705,8 @@ async function lookUp(
   try {
     found = await findVersionByWriteId(target, key, writeId);
   } catch (err) {
-    throw new UncertainWrite(
-      key,
-      `${key}: ${why}, and looking for it failed too (${(err as Error).message}); its outcome is unknown`,
+    throw new StopRun(
+      `${key}: ${why}, and looking for it failed too (${(err as Error).message}); its outcome is unknown. Stopping all PUTs`,
       { cause: err },
     );
   }
@@ -743,15 +742,8 @@ async function verifyPutFence(
 }
 
 /**
- * A conditional blob write. Returns the version it created, or null when it
- * was not applied. On a failed condition (412) or an error, the key's
- * versions are searched for this write's id first: a PUT can succeed and its
- * retry then fail the condition, and a write that landed can be hidden under
- * a later one. If found, it counts as applied, with that version id.
- *
- * Only a PUT that S3 refused with an error answer is sent again (after a
- * fresh lease check). After a lost connection or a timeout the PUT may still
- * land, so it is never sent again: UncertainWrite.
+ * Retry only a definite refusal. A PUT whose response leaves its outcome
+ * unknown stops the run before any other PUT can start.
  */
 async function writeBlob(
   target: MigrationStore,
@@ -785,15 +777,13 @@ async function writeBlob(
       // No version id at all cannot be undone exactly: a hard stop.
       if (err instanceof MissingVersionId) throw new StopRun(err.message, { cause: err });
       const message = (err as Error).message;
+      if (!refusedByS3(err)) {
+        const reason = `${op.key}: the PUT failed with ${errorName(err)} (${message}); its outcome is unknown and it may still land. Stopping all PUTs`;
+        await checkpoint.journal.outcome(checkpoint.seq, 'ambiguous', { reason });
+        throw new StopRun(reason, { cause: err });
+      }
       const found = await lookUp(target, op.key, writeId, `the PUT failed (${message})`);
       if (found) return found;
-      if (!refusedByS3(err)) {
-        throw new UncertainWrite(
-          op.key,
-          `${op.key}: the PUT failed with ${errorName(err)} (${message}), which does not prove it was not stored; it is not sent again`,
-          { cause: err },
-        );
-      }
       if (attempt >= BLOB_REQUEST_ATTEMPTS) throw err;
       continue;
     }
@@ -874,28 +864,32 @@ async function revert(
   return true;
 }
 
-/** Runs units with bounded concurrency; a journal failure stops everything not yet started. */
+/** Serializes live writes across all units. Dry runs only read and can check in parallel. */
 export async function applyUnits(
   units: readonly Unit[],
   ctx: LoadContext,
   concurrency: number,
 ): Promise<UnitOutcome[]> {
   const state: { stopped: StopRun | null } = { stopped: null };
-  const outcomes = await mapPool(units, concurrency, async (u): Promise<UnitOutcome> => {
-    if (state.stopped) return failed(u.unit, u.kind, `not attempted: ${state.stopped.message}`);
-    try {
-      ctx.lock?.assertHeld();
-      if (ctx.blocked?.(u))
-        return failed(u.unit, u.kind, 'uncertain ledger write; needs manual review');
-      return await applyUnit(u, ctx);
-    } catch (err) {
-      if (err instanceof StopRun) {
-        state.stopped = err;
-        return failed(u.unit, u.kind, err.message);
+  const outcomes = await mapPool(
+    units,
+    ctx.journal ? 1 : concurrency,
+    async (u): Promise<UnitOutcome> => {
+      if (state.stopped) return failed(u.unit, u.kind, `not attempted: ${state.stopped.message}`);
+      try {
+        ctx.lock?.assertHeld();
+        if (ctx.blocked?.(u))
+          return failed(u.unit, u.kind, 'uncertain ledger write; needs manual review');
+        return await applyUnit(u, ctx);
+      } catch (err) {
+        if (err instanceof StopRun) {
+          state.stopped = err;
+          return failed(u.unit, u.kind, err.message);
+        }
+        return failed(u.unit, u.kind, `write failed: ${(err as Error).message}`);
       }
-      return failed(u.unit, u.kind, `write failed: ${(err as Error).message}`);
-    }
-  });
+    },
+  );
   if (state.stopped) throw state.stopped;
   return outcomes;
 }

@@ -49,9 +49,7 @@ bucket is the snapshot exporter, run by hand with a narrow read-only role
     `maxAttempts` 1): a retry would skip that check and could create a
     second version. The run retries a PUT itself only after an S3 error
     that proves the PUT was refused before anything was stored, after
-    looking for its own write id and checking the lease again; after any
-    other failure it never sends it again (see "When a run stops" below). A run that lost its lock writes
-    and deletes nothing more. A ledger failure also stops new target writes and leaves unresolved writes for manual review.
+    looking for its own write ID and rereading the fence. A timeout or unknown outcome stops the run and leaves that write for reconciliation. A run that lost its lock stops target writes and deletes. A ledger failure also stops new target writes and leaves unresolved writes for manual review.
   - **A run never adopts a blob it did not write.** Whenever it writes a
     post at all, it writes every blob of it again, as its own version under
     its own claim, even when the bytes are unchanged. So a page another
@@ -216,7 +214,7 @@ Run the production import before cutover. New posts or deletions after cutover m
 
 ## Residual risk
 
-The tool rereads the DynamoDB fence immediately before every S3 PUT, including retries, and checks it again after the request. S3 and DynamoDB cannot share an atomic fence. A small window remains between the last fence read and S3 receiving the PUT. A request sent in that window may land after a successor takes over. If the tool detects fence loss after the PUT, it marks the outcome uncertain and stops before committing the post.
+The tool sends S3 PUTs one at a time for the whole run. It rereads the DynamoDB fence immediately before each PUT, including retries, and checks it again after the request. S3 and DynamoDB cannot share an atomic fence. At takeover, at most one PUT from the displaced runner can be in flight and land later. A timeout or other unknown PUT outcome stops the run and leaves that write uncertain. If the fence is lost during a PUT, the runner also stops before committing the post. The ledger checks the runner’s fence before recording outcomes and preserves confirmed outcomes when a late uncertainty report arrives.
 
 These checks also limit stale writes:
 
@@ -298,7 +296,7 @@ traffic and cost come from the metrics in policy 1 of
 
 ### Migrate
 
-See the [runbook](runbook.md#rehearsing-the-legacy-post-migration) for staging and production commands, backup requirements, verification and rollback. Use `--report-dir` with apply to save a local copy of the report and write entries. The Postgres ledger is authoritative. `--batch-size` and `--concurrency` bound import work. `--site-url` and `--site-name` control the rebuilt page metadata.
+See the [runbook](runbook.md#rehearsing-the-legacy-post-migration) for staging and production commands, backup requirements, verification and rollback. Use `--report-dir` with apply to save a local copy of the report and write entries. The Postgres ledger is authoritative. `--batch-size` bounds import work. `--concurrency` controls read-only dry-run checks. `--site-url` and `--site-name` control the rebuilt page metadata.
 
 A `stage:` target reads the table, bucket, cluster and migration secret from the same stack outputs. A `config:` file selects the stack with `{"stage":"staging","region":"us-east-1"}`. The region is optional. `folder:` supports read-only planning with `MIGRATION_CLUSTER_ARN` and `MIGRATION_SECRET_ARN`. AWS apply checks both backup timestamps against the verified export and the original apply start recorded from the database clock.
 
