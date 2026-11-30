@@ -61,7 +61,7 @@ The mockups:
 
 ## 3. Color
 
-All values live in `tokens.css`. Dark values apply through `prefers-color-scheme`. There is no theme switch, so there is nothing to store on the device.
+All values live in `tokens.css`. Dark values apply through `prefers-color-scheme` until the reader picks a theme with the toggle in the masthead. The pick is stored on that device only (`localStorage.theme`), never in a cookie. See "The post page budget" for the toggle's script.
 
 | Token | Light | Dark | Use |
 | --- | --- | --- | --- |
@@ -402,6 +402,7 @@ How the page stays this small:
 - The favicon is inlined as a `data:` URI, so a reader's first visit is one request. It is the only image.
 - Link previews get one title, one description and the card type. X reads the `og:` tags, so nothing is repeated in `twitter:` tags. The preview title and the description are capped in bytes as well as characters, so a preview costs the same in any script.
 - **Author controls are not in the page.** The post ends with a script of about 180 bytes that looks for the author's own session, checks that it has not expired, and only then loads `/author.js`, which brings the controls and their styles. Readers, and authors whose session has run out, never download any of it and never make a second request.
+- **Apart from that author check, the theme toggle's inline script is the only client JS on a post page.** About 240 bytes in `<head>` apply a stored pick before the first paint, and the masthead button flips it by setting `color-scheme` on `<html>`. Without script the button does nothing and the page follows the system. Script and button cost about 345 bytes of fixed overhead. That was measured in English; check it against the limits above in the languages with the longest fixed words and in right-to-left pages, which today add up to about 160 bytes.
 - A very long post is bigger than 10 kB simply because of its words. That is fine.
 
 ### Author controls
