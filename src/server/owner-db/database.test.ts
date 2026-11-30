@@ -117,13 +117,21 @@ it('uses versioned SQL and commits only one enrollment token or challenge use', 
   expect(await kv.take('admin-challenges/expired')).toBeNull();
 });
 
-function streamRecord(pk: string, sk: string, before: unknown, after: unknown): DynamoDBRecord {
+function streamRecord(
+  pk: string,
+  sk: string,
+  before: unknown,
+  after: unknown,
+  sequence: string,
+): DynamoDBRecord {
   const row = (value: unknown) =>
     value === null ? undefined : { v: { S: JSON.stringify(value) } };
   return {
     eventName: after === null ? 'REMOVE' : before === null ? 'INSERT' : 'MODIFY',
+    eventSourceARN: 'arn:aws:dynamodb:us-east-1:111111111111:table/example/stream/2026-11-30',
     dynamodb: {
       ApproximateCreationDateTime: clock() / 1000,
+      SequenceNumber: sequence,
       Keys: { pk: { S: pk }, sk: { S: sk } },
       OldImage: row(before),
       NewImage: row(after),
@@ -224,17 +232,17 @@ it('keeps public reads and writes independent while queued stream events wait fo
     const id = ids[0] ?? '';
     expect((await call('DELETE', `/api/posts/${id}`, undefined, session.token)).status).toBe(204);
     const deleted = streamEvents(
-      streamRecord('posts', id, postRecords[0], await storage.kv.get(`posts/${id}`)),
+      streamRecord('posts', id, postRecords[0], await storage.kv.get(`posts/${id}`), '101'),
     );
     expect(await storage.blobs.get(pageKey(id))).toBeNull();
     const published = ids.flatMap((post, index) =>
-      streamEvents(streamRecord('posts', post, null, postRecords[index])),
+      streamEvents(streamRecord('posts', post, null, postRecords[index], '100')),
     );
     await enqueue([
       ...deleted,
       ...published,
       ...published,
-      ...streamEvents(streamRecord('users', session.user.id, null, account)),
+      ...streamEvents(streamRecord('users', session.user.id, null, account, '100')),
     ]);
     expect(
       queue.every((message) => !/title|excerpt|markdown|password|handle/i.test(message.body)),
@@ -246,6 +254,13 @@ it('keeps public reads and writes independent while queued stream events wait fo
     expect(queue).toEqual(pending);
     available = true;
 
+    expect(await process(batch())).toEqual({ batchItemFailures: [] });
+    queue.length = 0;
+    const replay = published.find((event) => event.entity_id === ids[1]);
+    if (!replay?.stream_sequence)
+      throw new Error('Expected stream identity on the published event');
+    // The stream identity still detects the replay when the canonical key differs.
+    await enqueue([{ ...replay, created_at: '2026-11-29T12:30:00Z' }]);
     expect(await process(batch())).toEqual({ batchItemFailures: [] });
     queue.length = 0;
     await backfillContentEvents(storage.kv, enqueue);
@@ -265,6 +280,20 @@ it('keeps public reads and writes independent while queued stream events wait fo
     for (const periods of Object.values(stats.activity)) {
       expect(periods.at(-1)).toMatchObject({ posts: 2, authors: 1 });
     }
+    expect((await pg.query('SELECT id FROM posts WHERE deleted_at IS NOT NULL')).rows).toEqual([
+      { id },
+    ]);
+    expect((await pg.query('SELECT id FROM authors WHERE deleted_at IS NULL')).rows).toEqual([
+      { id: session.user.id },
+    ]);
+    expect(
+      (
+        await pg.query(
+          'SELECT stream_sequence FROM content_events WHERE stream_key = $1 ORDER BY stream_sequence',
+          [replay.stream_key],
+        )
+      ).rows,
+    ).toEqual([{ stream_sequence: '100' }]);
   } finally {
     available = true;
     sqsMock.restore();

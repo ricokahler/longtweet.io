@@ -27,10 +27,7 @@ dates AS (
 )
 SELECT jsonb_build_object(
   'posts', (SELECT count(*) FROM live_posts),
-  'deletions', (SELECT count(*) FROM content_events d WHERE kind = 'post_deleted' AND EXISTS (
-    SELECT 1 FROM content_events p WHERE p.kind = 'post_published'
-      AND p.entity_id = d.entity_id AND p.created_at = d.created_at
-  )),
+  'deletions', (SELECT count(*) FROM posts WHERE published_at IS NOT NULL AND deleted_at IS NOT NULL),
   'accounts', jsonb_build_object(
     'local', (SELECT count(*) FROM live_accounts WHERE provider = 'local'),
     'x', (SELECT count(*) FROM live_accounts WHERE provider = 'x')

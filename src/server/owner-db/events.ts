@@ -6,6 +6,8 @@ interface EventBase {
   created_at: string;
   occurred_at: string;
   provider: Provider;
+  stream_key?: string;
+  stream_sequence?: string;
 }
 
 export type ContentEvent =
@@ -74,15 +76,26 @@ export function streamEvents(record: DynamoDBRecord): ContentEvent[] {
   const id = stream?.Keys?.sk?.S;
   if ((pk !== 'posts' && pk !== 'users') || !id) return [];
   const seconds = stream?.ApproximateCreationDateTime;
-  if (seconds === undefined) throw new Error('Missing content event time');
+  const sequence = stream?.SequenceNumber;
+  if (seconds === undefined || !record.eventSourceARN || !sequence || !/^\d{1,40}$/.test(sequence))
+    throw new Error('Incomplete content stream record');
   const occurred = new Date(seconds * 1000).toISOString();
   const before = image(stream?.OldImage?.v?.S);
   const after = image(stream?.NewImage?.v?.S);
+  const identify = (event: ContentEvent | null): ContentEvent[] =>
+    event
+      ? [
+          {
+            ...event,
+            stream_key: `${record.eventSourceARN}/${pk}/${id}`,
+            stream_sequence: sequence,
+          },
+        ]
+      : [];
 
   if (pk === 'posts') {
     if (!live(before) && live(after)) {
-      const event = projectEvent(pk, id, after, occurred);
-      return event ? [event] : [];
+      return identify(projectEvent(pk, id, after, occurred));
     }
     // The migration can restore a publishing claim before removing it.
     // Only a post with a corresponding published event counts as deleted.
@@ -91,18 +104,20 @@ export function streamEvents(record: DynamoDBRecord): ContentEvent[] {
       (live(before) || (previous?._migration && after === null)) &&
       (after === null || object(after)?.deleted === true)
     ) {
-      const event = projectEvent(pk, id, before, occurred, true);
       const published = snapshotEvent(pk, id, before);
-      return [published, event].filter((item): item is ContentEvent => item !== null);
+      return [
+        ...(published ? [published] : []),
+        ...identify(projectEvent(pk, id, before, occurred, true)),
+      ];
     }
     return [];
   }
 
   if (object(before)?.createdAt === object(after)?.createdAt) return [];
   return [
-    projectEvent(pk, id, before, occurred, true),
-    projectEvent(pk, id, after, occurred),
-  ].filter((event): event is ContentEvent => event !== null);
+    ...identify(projectEvent(pk, id, before, occurred, true)),
+    ...identify(projectEvent(pk, id, after, occurred)),
+  ];
 }
 
 export function snapshotEvent(
@@ -132,7 +147,7 @@ export function parseEvent(body: string): ContentEvent | null {
     kind !== 'account_deleted'
   )
     return null;
-  return projectEvent(
+  const event = projectEvent(
     kind.startsWith('post_') ? 'posts' : 'users',
     row.entity_id,
     {
@@ -145,4 +160,14 @@ export function parseEvent(body: string): ContentEvent | null {
     String(row.occurred_at),
     kind === 'post_deleted' || kind === 'account_deleted',
   );
+  if (!event || (row.stream_key === undefined && row.stream_sequence === undefined)) return event;
+  if (
+    typeof row.stream_key !== 'string' ||
+    row.stream_key.length === 0 ||
+    row.stream_key.length > 512 ||
+    typeof row.stream_sequence !== 'string' ||
+    !/^\d{1,40}$/.test(row.stream_sequence)
+  )
+    return null;
+  return { ...event, stream_key: row.stream_key, stream_sequence: row.stream_sequence };
 }
