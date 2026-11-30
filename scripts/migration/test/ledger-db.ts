@@ -74,5 +74,5 @@ export const backupFlags = [
 
 export async function testLedgerDeps() {
   const { ledger } = await ledgerDb();
-  return { ledger, verifyBackups: async () => undefined };
+  return { ledger, verifyBackups: () => Promise.resolve() };
 }

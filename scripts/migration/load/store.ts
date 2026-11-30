@@ -440,8 +440,8 @@ export async function openFolderStore(
     const files = await readdir(path.join(dir, 'blobs', POSTS_PREFIX), {
       withFileTypes: true,
       recursive: true,
-    }).catch((error: NodeJS.ErrnoException) => {
-      if (error.code === 'ENOENT') return [];
+    }).catch((error: unknown) => {
+      if (error instanceof Error && 'code' in error && error.code === 'ENOENT') return [];
       throw error;
     });
     const root = path.join(dir, 'blobs', POSTS_PREFIX);
