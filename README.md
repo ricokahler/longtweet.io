@@ -97,7 +97,7 @@ The function reads them at cold start; X sign-in turns on when both exist. Local
 
 Open `/admin/enroll` on your stage's site to register the first passkey with its one-time enrollment token. Then open `/admin` and sign in with the passkey. In **Passkeys**, use **Add a passkey** and verify with an existing passkey first. The owner can register up to five.
 
-The dashboard shows aggregate content counts, distribution traffic and errors, stage alarms, and optional month-to-date AWS cost. Readers' browsers load no analytics code, and post pages stay static. See the [owner dashboard runbook](docs/runbook.md#owner-dashboard) for the token, recovery and analytics backfill.
+The dashboard reads private content counts from Aurora PostgreSQL and shows distribution traffic, errors, stage alarms, and optional month-to-date AWS cost. DynamoDB Streams and SQS deliver content changes asynchronously. Public pages stay static, and publishing can finish while the owner database is paused or unavailable. See the [owner dashboard runbook](docs/runbook.md#owner-dashboard) for the token, recovery and analytics backfill.
 
 ## Develop locally
 

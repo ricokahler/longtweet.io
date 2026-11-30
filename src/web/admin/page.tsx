@@ -24,12 +24,14 @@ function Enrollment() {
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState('');
   const [complete, setComplete] = useState(false);
+  const [waking, setWaking] = useState(false);
   async function enroll(event: Event) {
     event.preventDefault();
     setBusy(true);
     setMessage('');
     try {
-      const { id, options } = await enrollOptions(token);
+      const { id, options } = await enrollOptions(token, () => setWaking(true));
+      setWaking(false);
       await verifyEnrollment(id, token, await startRegistration({ optionsJSON: options }));
       setToken('');
       setComplete(true);
@@ -41,6 +43,7 @@ function Enrollment() {
         ),
       );
     } finally {
+      setWaking(false);
       setBusy(false);
     }
   }
@@ -74,6 +77,7 @@ function Enrollment() {
           </p>
         </form>
       )}
+      {waking && <p role="status">Waking the database…</p>}
       {message && (
         <p class="admin-error" role="alert">
           {message}
@@ -195,6 +199,7 @@ function AdminSignIn() {
   const [expiresAt, setExpiresAt] = useState(0);
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState('');
+  const [waking, setWaking] = useState(false);
   const end = useCallback(() => {
     storeToken(null);
     setToken(null);
@@ -232,7 +237,8 @@ function AdminSignIn() {
     setBusy(true);
     setMessage('');
     try {
-      const first = await signInOptions();
+      const first = await signInOptions(() => setWaking(true));
+      setWaking(false);
       const result = await verifySignIn(
         first.id,
         await startAuthentication({ optionsJSON: first.options }),
@@ -243,6 +249,7 @@ function AdminSignIn() {
     } catch (error) {
       setMessage(actionError(error, 'Could not sign in with that passkey.'));
     } finally {
+      setWaking(false);
       setBusy(false);
     }
   }
@@ -257,6 +264,7 @@ function AdminSignIn() {
       <p>
         <a href="/admin/enroll">Enroll with a token</a>
       </p>
+      {waking && <p role="status">Waking the database…</p>}
       {message && (
         <p class="admin-error" role="alert">
           {message}

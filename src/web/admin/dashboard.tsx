@@ -104,14 +104,16 @@ function Chart({
   );
 }
 
-type Data<T> = { state: 'loading' } | { state: 'error' } | { state: 'loaded'; value: T };
+type Data<T> = { state: 'loading' | 'waking' } | { state: 'error' } | { state: 'loaded'; value: T };
 
 function useData<T>(path: string, session: ClientSession, revision: number) {
   const [data, setData] = useState<Data<T>>({ state: 'loading' });
   useEffect(() => {
     let active = true;
     setData({ state: 'loading' });
-    void request<T>(path, session).then(
+    void request<T>(path, session, undefined, () => {
+      if (active && path === 'admin/content') setData({ state: 'waking' });
+    }).then(
       (value) => {
         if (active) setData({ state: 'loaded', value });
       },
@@ -138,6 +140,11 @@ function Panel<T>({
   return (
     <section class="admin-section">
       <h2>{heading}</h2>
+      {data.state === 'waking' && (
+        <p class="admin-note" role="status">
+          Waking the database…
+        </p>
+      )}
       {data.state === 'loading' && (
         <p class="admin-note" role="status">
           Loading…

@@ -65,7 +65,7 @@ In each account (staging account with `staging`, production account with `produc
    It creates:
    - the GitHub OIDC identity provider (add `-c githubOidcProviderArn=<ARN>` if the account already has one; only one is allowed per account);
    - `longtweet-permissions-boundary-<env>`: every role in the stage carries it, the CloudFormation execution role included. It allows only the stage's own resources, and denies: creating a role without it, removing it, attaching any managed policy that is not named for the stage (so no AdministratorAccess), editing the guardrail policies, touching the deploy roles, creating IAM users or access keys, and reading a distribution's configuration (it holds the origin secret) by any role but the execution role;
-   - `longtweet-cfn-execution-<env>-1` and `-2`: what CloudFormation may do for that stage (two policies, because one would pass IAM's size limit). See "Bootstrap and pinned" below;
+   - `longtweet-cfn-execution-<env>-1`, `-2`, and `-3` cover what CloudFormation may do for that stage. The third policy provisions the owner database and its queues. See "Bootstrap and pinned" below;
    - `longtweet-github-deploy-<env>`: assumed only by the expected workflow file on `master` in the matching GitHub environment (step 4). It can only assume the next role and the CDK file publishing role;
    - `longtweet-cdk-deploy-<env>`: can change only the `LongTweet-<env>` stack (it cannot delete it or import resources into it) and pass only the next role;
    - `longtweet-cfn-exec-<env>`: what CloudFormation runs as, with the execution policies and the boundary.
@@ -74,7 +74,7 @@ In each account (staging account with `staging`, production account with `produc
 
    ```sh
    npx cdk bootstrap aws://<account id>/us-east-1 \
-     --cloudformation-execution-policies arn:aws:iam::<account id>:policy/longtweet-cfn-execution-<env>-1,arn:aws:iam::<account id>:policy/longtweet-cfn-execution-<env>-2 \
+     --cloudformation-execution-policies arn:aws:iam::<account id>:policy/longtweet-cfn-execution-<env>-1,arn:aws:iam::<account id>:policy/longtweet-cfn-execution-<env>-2,arn:aws:iam::<account id>:policy/longtweet-cfn-execution-<env>-3 \
      --custom-permissions-boundary longtweet-permissions-boundary-<env>
    ```
 
@@ -86,8 +86,8 @@ In each account (staging account with `staging`, production account with `produc
 
 The deploy access policies have two modes.
 
-- **Bootstrap** (what step 1 creates): for the first deploy of a stage. Most resources are reached by name (`LongTweet-<env>-*` functions, tables, roles, log groups, topics, rules, alarms, budget; `longtweet-<env>-*` buckets; `/longtweet/<env>/*` parameters; the stage's CloudFront Functions and its two secrets). A few have ARNs with a random id that does not exist yet: the CloudFront distribution, the HTTP API, the origin access control, the three CloudFront policies and the health checks. In bootstrap mode those are reached by the `longtweet:stage` tag (distribution, API) or by type (the others). That is wider than it should stay: for example the tag-on-create grant could put the stage tag on another distribution in the account. In an account that holds only this stage there is nothing else to reach.
-- **Pinned** (the steady state): the random-id resources are named by their exact ids, and the tag and type grants are gone. The only statements on `*` are the creates of new things IAM cannot scope, the random string for a new secret, the log group listing, and the DynamoDB key through DynamoDB.
+- **Bootstrap** (what step 1 creates): for the first deploy of a stage. Most resources are reached by name (`LongTweet-<env>-*` functions, tables, roles, log groups, topics, rules, alarms, budget; `longtweet-<env>-*` buckets; `/longtweet/<env>/*` parameters; the stage's CloudFront Functions and its secrets). A few have ARNs with a random id that does not exist yet: the CloudFront distribution, the HTTP API, the origin access control, the three CloudFront policies and the health checks. In bootstrap mode those are reached by the `longtweet:stage` tag (distribution, API) or by type (the others). That is wider than it should stay: for example the tag-on-create grant could put the stage tag on another distribution in the account. In an account that holds only this stage there is nothing else to reach.
+- **Pinned** (the steady state): the random-id resources are named by their exact ids, and the tag and type grants are gone. The core deployment policy still covers unscoped creates and listings. The owner provisioning policy scopes database and queue changes by stage name, network changes by stage tag, and event source mappings by function ARN.
 
 To pin, read the ids from the deployed stack and redeploy the access stack with them (your own credentials, each account):
 
@@ -317,26 +317,30 @@ For local development, set a random `ADMIN_ENROLLMENT_TOKEN` of at least 24 char
 
 In Secrets Manager, create a new current version (`AWSCURRENT`) of the stage's enrollment secret with a fresh random plaintext value. Use a password generator and at least 32 random characters. The API checks the current secret during enrollment, so a Lambda restart is unnecessary. Visit `/admin/enroll` and complete enrollment with the new value. Finishing recovery replaces the previous passkey set and revokes its sessions. Add backup passkeys again after signing in.
 
-Enrollment and sign-in audit records live in the stage's KV store for 90 days. They contain the action, UTC time, credential ID when available, and outcome. The existing rate limiter uses a hash of the source IP for a short-lived bucket.
+Enrollment and sign-in audit records live in the owner database for 90 days. The daily maintenance job removes expired audit entries, sessions and challenges. They contain the action, UTC time, credential ID when available, and outcome. The existing rate limiter uses a hash of the source IP for a short-lived bucket.
 
 ### Analytics and backfill
 
-- **Content.** Totals cover live posts and current accounts by provider. Activity counts currently published posts and distinct authors by publication date in UTC. Weeks start on Monday. Deletions count successful retirements after the dashboard code starts recording them. Older tombstones carry no deletion date or history. Test fixtures served outside the post database are excluded.
+- **Content.** Totals cover live posts and current accounts by provider. Activity counts currently published posts and distinct authors by publication date in UTC. Weeks start on Monday. Deletions count recorded retirements of posts with a recorded publication. Counts reflect the events delivered to PostgreSQL. Older tombstones carry no deletion date or history. Test fixtures served outside the post database are excluded.
 - **Traffic.** CloudWatch supplies request totals, bytes downloaded and average 4xx and 5xx rates for the stage's CloudFront distribution. The 15-month view covers up to 455 days of CloudWatch retention. The API caches each range for five minutes per warm Lambda instance. The health panel shows CloudWatch metric alarm states for the stage.
 - **Cost.** `adminCostExplorer` in `infra/config.ts` enables the panel. Activate the `longtweet:stage` cost allocation tag in Billing first. Estimates group the tagged month-to-date unblended costs by service. Untagged or unsupported charges are outside the estimate. `adminCostBillingViewArn` can restrict reads to a specific billing view. The default is the stage account's primary view. Cost Explorer charges $0.01 per request, including additional pages. The API caches results for six hours per warm Lambda instance.
 - **Reader privacy and page speed.** CloudFront access logging stays off. The dashboard receives distribution-wide metrics, including non-post traffic. It has no individual visitor history, per-post views or rankings. Public pages add no trackers, scripts or requests for the dashboard. Each post still comes from the CDN as static HTML.
 
-After copying existing posts or completing the legacy migration, run the backfill once against the new stage's table. Use the `TableName` CloudFormation output and an operator role with `GetItem`, `Query`, `PutItem` and `ConditionCheckItem` on that table. The command prints its completion without printing data. It is safe to rerun after interruption. Run it again if migration rollback restores older records.
+### Owner database and queue
+
+The owner database is an encrypted Aurora PostgreSQL Serverless v2 writer with the RDS Data API. It pauses after five idle minutes. The dashboard shows **Waking the database…** when AWS reports that the writer is resuming. Recent changes can take longer to appear if the ingest Lambda is retrying. The private Lambda functions use HTTPS and IAM outside the isolated database VPC. The public API and CloudFront continue to work during a database outage.
+
+CloudFormation applies the numbered SQL migrations in `src/server/owner-db/migrations` in order before enabling the owner API and ingest consumer. Add a migration file for each schema change. Applied migrations are checked by checksum. Staging keeps seven days of database backups and production keeps 14. Production also has deletion protection and retains the database and its Data API secret. The migration ledger is in place for a separate migration workflow.
+
+DynamoDB Streams forwards only content event fields to the ingest queue. The PostgreSQL writer retries failed batches and deduplicates replays. The queue retains messages for up to 14 days. Check `LongTweet-<stage>-owner-ingest-dead-letter` if retries exhaust. Restore database access first, then redrive the ingest DLQ to its source queue. The separate stream DLQ holds delivery metadata. Investigate the relay, and use backfill for current records if the source stream has expired. Stream records expire after 24 hours.
+
+After copying existing posts, run the backfill once with the stage's `TableName` and `OwnerIngestQueueUrl` CloudFormation outputs. The operator needs DynamoDB `Query` and `GetItem` on the new table and `sqs:SendMessage` on its owner ingest queue. Repeating the command is safe and it prints no data. Backfill captures existing live posts and current accounts. It cannot reconstruct old deletions from tombstones.
 
 ```sh
-npm run backfill:analytics -- --table <new-stack-table> --region us-east-1
+npm run backfill:analytics -- --table <new-stack-table> --queue <owner-ingest-queue-url> --region us-east-1
 ```
 
-For a local data directory, stop the local server and run:
-
-```sh
-npm run backfill:analytics -- --data-dir ./data
-```
+The local server uses its file-based fixture store for the owner dashboard.
 
 ## Alarms
 

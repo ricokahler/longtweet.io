@@ -108,6 +108,15 @@ test('owner enrolls and signs in with WebAuthn, then verifies to add another pas
   // and content still go through the real server and its private routes.
   const start = Date.parse('2026-11-02T00:00:00Z');
   const hour = 60 * 60_000;
+  await page.route(
+    '**/api/admin/content',
+    (route) =>
+      route.fulfill({
+        status: 503,
+        json: { error: 'database_waking' },
+      }),
+    { times: 1 },
+  );
   await page.route('**/api/admin/traffic/24h', (route) =>
     route.fulfill({
       json: {
@@ -137,6 +146,7 @@ test('owner enrolls and signs in with WebAuthn, then verifies to add another pas
   );
   await page.getByRole('button', { name: 'Sign in with a passkey' }).click();
   await expect(page.getByRole('heading', { name: 'Admin dashboard' })).toBeVisible();
+  await expect(page.getByText('Waking the database…')).toBeVisible();
   await expect(page.getByRole('img', { name: /^Active authors,/ })).toBeVisible();
   await expect(page.getByRole('img', { name: /^Requests,/ })).toBeVisible();
   await expect(page.getByText('Example AWS service')).toBeVisible();
@@ -152,4 +162,31 @@ test('owner enrolls and signs in with WebAuthn, then verifies to add another pas
       .analyze();
     expect(result.violations, colorScheme).toEqual([]);
   }
+});
+
+test('public routes still serve while the owner API is unavailable', async ({ page }) => {
+  let adminCalls = 0;
+  await page.route('**/api/admin-auth/**', (route) => {
+    adminCalls++;
+    return route.fulfill({ status: 503, json: { error: 'database_unavailable' } });
+  });
+  await page.goto('/admin');
+  await page.getByRole('button', { name: 'Sign in with a passkey' }).click();
+  await expect(page.getByRole('alert')).toHaveText(
+    'The owner database is temporarily unavailable. Try again in a moment.',
+  );
+  for (const route of [
+    '/',
+    '/compose',
+    '/posts',
+    '/sign-in',
+    '/callback',
+    '/about',
+    '/privacy',
+    '/terms',
+    '/healthchk',
+  ]) {
+    expect((await page.goto(route))?.status(), route).toBe(200);
+  }
+  expect(adminCalls).toBe(1);
 });
