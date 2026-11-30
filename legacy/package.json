@@ -55,7 +55,7 @@
     "css-loader": "^3.6.0",
     "cssnano": "^4.1.10",
     "dotenv": "^8.2.0",
-    "eslint": "^6.8.0",
+    "eslint": "^10.16.0",
     "eslint-config-react-app": "^5.2.1",
     "eslint-plugin-flowtype": "^4.7.0",
     "eslint-plugin-import": "^2.22.0",
