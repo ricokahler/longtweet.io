@@ -11,6 +11,7 @@ import { rollbackCli } from '../cli/rollback';
 import { verifyBackups } from '../load/backups';
 import { awsStore } from '../load/store';
 import { LocalSnapshot } from '../snapshot/store';
+import { must } from '../util/common';
 import { legacyPostHtml } from './fixtures/legacy-template';
 import { writeLegacyBucket } from './fixtures/generate';
 import { tempDir } from './helpers';
@@ -110,11 +111,10 @@ async function target(label: string) {
     );
     return dirName;
   };
-  const runId = () =>
-    lines
-      .findLast((line) => line.startsWith('Migration ledger run '))!
-      .split(' ')
-      .at(-1)!;
+  const runId = () => {
+    const line = must(lines.findLast((entry) => entry.startsWith('Migration ledger run ')));
+    return line.slice('Migration ledger run '.length);
+  };
   const run = async (snapshot: string, ...opts: string[]) =>
     migrateCli([...targetArgs, '--snapshot', snapshot, '--concurrency', '1', ...opts], deps);
   const backup = ['--dynamodb-backup', proof.dynamodb, '--aurora-snapshot', proof.aurora];
@@ -206,15 +206,15 @@ it('records backups and write IDs, skips matching hashes and rolls back exact ea
     backups: t.proof,
     snapshotLocation: revised,
   });
-  const { rows } = await postgres.pg.query(
+  const { rows } = await postgres.pg.query<{ s3_version_id: string; write_id: string }>(
     'SELECT s3_version_id, write_id FROM migration_ledger WHERE run_id = $1 AND legacy_post_id = $2',
     [secondRun, first],
   );
   const changed = await t.store.blobGet(`posts/${first}`);
   expect(changed?.versionId).not.toBe(before.page?.versionId);
-  expect(rows).toEqual([
-    { s3_version_id: changed!.versionId, write_id: expect.stringContaining(secondRun) },
-  ]);
+  expect(rows).toHaveLength(1);
+  expect(rows[0]?.s3_version_id).toBe(must(changed).versionId);
+  expect(rows[0]?.write_id.startsWith(`${secondRun}:`)).toBe(true);
 
   expect(await t.run(revised, ...t.backup)).toBe(0);
   expect(await postgres.ledger().counts(t.runId())).toMatchObject({

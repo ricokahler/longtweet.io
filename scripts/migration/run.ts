@@ -226,7 +226,11 @@ export async function runMigration(opts: RunOptions): Promise<RunResult> {
   if (ledger && !dryRun) {
     const posts = [
       ...metas.map(sourcePost),
-      ...malformed.map((o) => ({ id: o.key, hash: byKey.get(o.key)!.sha256 })),
+      ...malformed.map(({ key }) => {
+        const entry = byKey.get(key);
+        if (!entry) throw new Error(`Missing manifest entry for ${key}`);
+        return { id: key, hash: entry.sha256 };
+      }),
     ];
     if (posts.length !== new Set(posts.map((p) => p.id)).size)
       throw new Error('The snapshot contains duplicate post IDs');

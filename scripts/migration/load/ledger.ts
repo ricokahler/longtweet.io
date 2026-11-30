@@ -60,7 +60,9 @@ interface Finish extends RunCounts {
 
 const params = (values: Record<string, string | number | null | undefined>): SqlParameter[] =>
   Object.entries(values).map(([name, value]) =>
-    value == null ? { name, value: { isNull: true } } : parameter(name, value),
+    value === null || value === undefined
+      ? { name, value: { isNull: true } }
+      : parameter(name, value),
   );
 
 export const unitKey = (kind: string, id: string) => JSON.stringify([kind, id]);

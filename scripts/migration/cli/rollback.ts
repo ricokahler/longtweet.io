@@ -40,7 +40,8 @@ async function main(argv: string[], deps: CliDeps): Promise<number> {
   const dryRun = Boolean(a['dry-run']);
   if (dryRun && a.resume) fail('A rollback dry run takes no --resume', 64);
   const mirror = a.manifest ? (await readRunManifest(userPath(a.manifest))).header : undefined;
-  const id = a.run ?? mirror!.runId;
+  const id = a.run ?? mirror?.runId;
+  if (!id) fail('An apply run ID is required', 64);
   const spec = a.target
     ? await resolveTarget(a.target, { ...deps, region: a.region, resolvePath: userPath })
     : mirror?.targetSpec;
