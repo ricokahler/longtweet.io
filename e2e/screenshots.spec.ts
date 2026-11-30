@@ -78,11 +78,27 @@ test('capture screenshots', async ({ browser }) => {
       await page.context().close();
     }
   }
+
+  // The signed-in masthead on narrow phones: one line, the handle left out
+  // beside Write (design/DESIGN.md, "Masthead"). My posts at each width.
+  for (const width of [320, 360, 390]) {
+    for (const scheme of SCHEMES) {
+      const size = { viewport: { width, height: 844 }, deviceScaleFactor: 2 };
+      const page = await newPage(browser, size, scheme);
+      await page.goto('/?lang=en');
+      await signIn(page, session, DRAFT_EN);
+      await page.goto('/posts');
+      await expect(page.locator('.postlist__item')).toHaveCount(5);
+      await page.evaluate(() => document.fonts.ready);
+      await page.screenshot({ path: `screenshots/my-posts-${width}.phone.${scheme}.png` });
+      await page.context().close();
+    }
+  }
 });
 
 async function newPage(
   browser: Browser,
-  size: (typeof VIEWPORTS)[number],
+  size: { viewport: { width: number; height: number }; deviceScaleFactor: number },
   scheme: (typeof SCHEMES)[number],
 ): Promise<Page> {
   const context = await browser.newContext({

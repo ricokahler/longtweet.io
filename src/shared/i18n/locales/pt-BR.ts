@@ -10,6 +10,7 @@ export const ptBR: Catalog = {
   'nav.myPosts': 'Minhas publicações:',
   'nav.language': 'Idioma',
   'nav.site': 'Site',
+  'footer.myPosts': 'Minhas publicações',
   'footer.about': 'Sobre',
   'footer.privacy': 'Privacidade',
   'footer.terms': 'Termos',

@@ -10,6 +10,7 @@ export const es: Catalog = {
   'nav.myPosts': 'Mis publicaciones:',
   'nav.language': 'Idioma',
   'nav.site': 'Sitio',
+  'footer.myPosts': 'Mis publicaciones',
   'footer.about': 'Acerca de',
   'footer.privacy': 'Privacidad',
   'footer.terms': 'Términos',
