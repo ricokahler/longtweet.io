@@ -234,7 +234,7 @@ Class names below match `app.css`. Sizes are given in px for reading. The CSS us
 | Post page | A small outlined "Write" button only. The page is static, so it cannot know who is reading. |
 
 - The handle is language-free on purpose, so the masthead is the same width in every language. It truncates with an ellipsis (at 176px, 120px below 480px, and 104px below 420px). "Write" is a single short verb in all four languages (Write, Escribir, Écrire, Escrever).
-- Below 420px the handle and "Write" do not both fit beside the nameplate in every language, so the handle is left out wherever "Write" is shown, and the masthead stays one line down to 320px. My posts and compose still say who is signed in, and the footer links to My posts for anyone signed in.
+- Below 420px the handle and "Write" do not both fit beside the nameplate in every language, so the handle is left out wherever "Write" is shown, and the masthead stays one line down to 320px. My posts and compose still say who is signed in, and the footer links to My posts for anyone signed in. So every app page has a direct link to My posts, in the masthead or the footer. Published posts and the static 404 page cannot know who is signed in: from there, My posts is reached through Write (compose shows the handle) or the nameplate (Home).
 - If the labels still do not fit, the navigation wraps under the nameplate. Nothing is ever cut off.
 
 ### Footer and language switcher

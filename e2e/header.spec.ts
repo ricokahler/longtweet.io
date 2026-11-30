@@ -108,6 +108,66 @@ test('from 420px up, the handle is back beside Write', async ({ page }) => {
   }
 });
 
+test('an open tab follows sign-in, a switch of account and sign-out, with no reload', async ({
+  browser,
+  request,
+}) => {
+  const context = await browser.newContext({ viewport: { width: 360, height: 800 } });
+  const page = await context.newPage();
+  const other = await context.newPage();
+  const myPostsInFooter = page.locator('.footer__links a[href="/posts"]');
+  const account = page.locator('.masthead .nav__account');
+  const write = page.locator('.masthead .nav .btn');
+
+  // Signed out, on an app page. A marker shows the page is never reloaded.
+  await page.goto('/about');
+  await page.evaluate(() => Object.assign(window, { sameDocument: true }));
+  await expect(page.locator('.masthead').getByRole('link', { name: 'Sign in' })).toBeVisible();
+  await expect(myPostsInFooter).toHaveCount(0);
+
+  // Signed in from another tab: Write, no handle beside it, and My posts in
+  // the footer.
+  const x = withHandle(fixtureSession(), 'abcdefghijklmno');
+  await other.goto('/');
+  await signIn(other, x);
+  await expect(write).toBeVisible();
+  await expect(account).toBeHidden();
+  await expect(myPostsInFooter).toBeVisible();
+
+  // On compose (no Write) the handle shows, clipped, with its whole name
+  // for screen readers.
+  await write.click();
+  await expect(page).toHaveURL(/\/compose$/);
+  await expect(account).toBeVisible();
+  await expect(account).toHaveAccessibleName('My posts: @abcdefghijklmno');
+  expect(
+    await page
+      .locator('.masthead .nav__handle')
+      .evaluate((handle) => handle.scrollWidth > handle.clientWidth),
+  ).toBe(true);
+
+  // Another account signs in from the other tab: this tab follows.
+  const response = await request.post('/api/auth/local/sign-up', {
+    data: { handle: `hdr_${Date.now().toString(36)}`, password: 'e2e password 123' },
+  });
+  expect(response.status()).toBe(201);
+  const local = (await response.json()) as SessionResponse;
+  await signIn(other, local);
+  await expect(account).toHaveAccessibleName(`My posts: ${local.user.handle}`);
+  await expect(myPostsInFooter).toBeVisible();
+
+  // Sign out in this tab, from My posts, reached through the footer.
+  await myPostsInFooter.click();
+  await expect(page).toHaveURL(/\/posts$/);
+  await page.getByRole('button', { name: 'Sign out' }).click();
+  await expect(page).toHaveURL(/\/$/);
+  await expect(page.locator('.masthead').getByRole('link', { name: 'Sign in' })).toBeVisible();
+  await expect(write).toHaveCount(0);
+  await expect(myPostsInFooter).toHaveCount(0);
+  expect(await page.evaluate(() => 'sameDocument' in window)).toBe(true);
+  await context.close();
+});
+
 test('signed out, the footer has no My posts link', async ({ page }) => {
   await page.goto('/about');
   await expect(page.locator('.footer__links a[href="/about"]')).toBeVisible();
