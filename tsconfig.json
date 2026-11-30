@@ -17,6 +17,6 @@
     "noEmit": true,
     "types": ["node", "vite/client"]
   },
-  "include": ["src", "infra", "scripts", "e2e", "tests", "*.ts"],
+  "include": ["src", "infra", "scripts", "e2e", "tests", "load", "*.ts"],
   "exclude": ["node_modules", "dist", "legacy", "cdk.out"]
 }

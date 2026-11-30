@@ -1,0 +1,313 @@
+# Promote one commit to production, by hand only.
+#
+# 1. The commit must be on master and have a "Deploy staging" run whose deploy
+#    and live eval succeeded. The workflow checks this through the GitHub API.
+# 2. The deploy job uses the "production" GitHub environment. Its protection
+#    rules (required reviewers, master only) are what make a person approve
+#    every production change. Set them up once: docs/runbook.md#one-time-setup.
+# 3. A build job without any AWS access synthesizes that exact commit into
+#    an artifact. Only the deploy job can request an OIDC token. It rechecks
+#    the environment protection before anything else, validates the artifact
+#    with a script from the workflow's own commit (plain files only, nothing
+#    that could run code), then hands it to a CDK CLI pinned by lockfile on
+#    that commit. No code from the promoted commit runs there.
+# 4. A read-only smoke check follows (GET requests only, fixed synthetic
+#    paths; it never signs in, publishes, deletes or reads a real post).
+# 5. The production AWS role trusts only this workflow file on master in the
+#    production environment (a customized GitHub OIDC subject claim).
+#
+# To roll back, run this again with an older commit that passed staging.
+name: Promote to production
+
+on:
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: Full 40-character commit SHA to promote. It must be on master and have passed "Deploy staging".
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false
+
+env:
+  STACK: LongTweet-production
+  STAGE: production
+  AWS_REGION: us-east-1
+  NODE_VERSION: '24'
+  # Must match the job names in deploy-staging.yml: a commit passed staging
+  # when both succeeded in one run.
+  STAGING_DEPLOY_JOB: Deploy to staging
+  STAGING_EVAL_JOB: Live eval against staging
+
+jobs:
+  verify:
+    name: Check the commit passed staging
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read # to read "Deploy staging" runs
+    outputs:
+      sha: ${{ steps.check.outputs.sha }}
+      staging_run: ${{ steps.check.outputs.staging_run }}
+    steps:
+      - name: Only run the master copy of this workflow
+        if: github.ref != 'refs/heads/master'
+        run: |
+          echo "::error::Start this workflow from master (it was started from $GITHUB_REF)."
+          exit 1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: master
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check the commit is on master and passed staging
+        id: check
+        env:
+          SHA: ${{ inputs.sha }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$1"; exit 1; }
+
+          [[ "$SHA" =~ ^[0-9a-f]{40}$ ]] || fail "Give the full 40-character lowercase commit SHA, not a branch, tag or short SHA."
+          git cat-file -e "${SHA}^{commit}" 2>/dev/null || fail "Commit $SHA is not in this repository."
+          git merge-base --is-ancestor "$SHA" origin/master || fail "Commit $SHA is not on master."
+
+          # Separate "the API call failed" from "there is no evidence".
+          runs_json="$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/deploy-staging.yml/runs?head_sha=${SHA}&status=success&per_page=50")" \
+            || fail "Could not read \"Deploy staging\" runs from the GitHub API. Try again later."
+          staging_run=""
+          for run_id in $(jq -r '.workflow_runs[].id' <<<"$runs_json"); do
+            jobs_json="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${run_id}/jobs")" \
+              || fail "Could not read the jobs of run ${run_id} from the GitHub API. Try again later."
+            deployed="$(jq -r --arg name "$STAGING_DEPLOY_JOB" '.jobs[] | select(.name == $name) | .conclusion' <<<"$jobs_json")"
+            evaluated="$(jq -r --arg name "$STAGING_EVAL_JOB" '.jobs[] | select(.name == $name) | .conclusion' <<<"$jobs_json")"
+            # A run where the deploy was skipped (role not set) does not count.
+            if [ "$deployed" = "success" ] && [ "$evaluated" = "success" ]; then
+              staging_run="$run_id"
+              break
+            fi
+          done
+          [ -n "$staging_run" ] || fail "Commit $SHA has no \"Deploy staging\" run where the deploy and live eval succeeded."
+
+          echo "sha=$SHA" >> "$GITHUB_OUTPUT"
+          echo "staging_run=$staging_run" >> "$GITHUB_OUTPUT"
+          {
+            echo "### Promoting ${SHA}"
+            echo ""
+            echo "Passed staging in ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${staging_run}"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # The approval below is only real if the production environment still
+      # has its protection. If it was deleted, GitHub would recreate it
+      # without any, so every rule is checked and anything missing fails.
+      - name: Check the production environment protection
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: .github/scripts/check-production-environment.sh
+
+  build:
+    name: Synthesize the production deploy
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    # No id-token here: dependencies and the build run without any way to AWS.
+    permissions:
+      contents: read
+    outputs:
+      # Named by the attempt that built it, so re-running only the deploy
+      # job still finds it.
+      artifact: cdk-out-production-${{ needs.verify.outputs.sha }}-attempt-${{ github.run_attempt }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.verify.outputs.sha }}
+          persist-credentials: false
+      - name: Confirm the checked out commit
+        env:
+          SHA: ${{ needs.verify.outputs.sha }}
+        run: test "$(git rev-parse HEAD)" = "$SHA"
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+      - run: npm ci
+      - run: npm run build
+      - name: Synthesize ${{ env.STACK }}
+        env:
+          # Lets the app render production; nothing is deployed here.
+          LONGTWEET_ALLOW_PRODUCTION_DEPLOY: 'yes'
+        run: npx cdk synth "$STACK" -c stage="$STAGE" --quiet
+      # Templates and bundled code only. The alarm email is a deploy-time
+      # parameter, so no secret is in here.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cdk-out-production-${{ needs.verify.outputs.sha }}-attempt-${{ github.run_attempt }}
+          path: cdk.out/
+          # Bundled assets are deployed exactly as synthesized.
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 7
+
+  deploy:
+    name: Deploy to production
+    needs: [verify, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    # Required reviewers on this environment must approve before this job starts.
+    environment:
+      name: production
+      url: ${{ steps.outputs.outputs.site_url }}
+    permissions:
+      contents: read
+      actions: read # to read the environment protection rules again
+      id-token: write # to request the GitHub OIDC token for AWS
+    outputs:
+      site_url: ${{ steps.outputs.outputs.site_url }}
+    steps:
+      # Everything this job runs comes from the workflow's own commit on
+      # master (the trusted ref), never from the build artifact: the checks,
+      # the assembly validator and the CDK CLI lockfile. They are copied out
+      # of the workspace before the artifact is downloaded.
+      - name: Get the deploy tooling from the trusted commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          path: trusted
+          sparse-checkout: |
+            .github/scripts
+            .github/cdk-cli
+          persist-credentials: false
+      - name: Keep it outside the workspace
+        run: |
+          mkdir "$RUNNER_TEMP/trusted"
+          cp -R trusted/.github/scripts trusted/.github/cdk-cli "$RUNNER_TEMP/trusted/"
+          rm -rf trusted
+
+      # First, on every attempt: re-running only this job must not rely on
+      # the verify job's earlier answer. A rollback to an older commit still
+      # runs today's check, because it comes from the workflow's commit.
+      - name: Check the production environment protection again
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash "$RUNNER_TEMP/trusted/scripts/check-production-environment.sh"
+
+      - name: Check the production role and alarm email are configured
+        env:
+          # Both live in the production environment, so they disappear with it.
+          ROLE_ARN: ${{ vars.AWS_PRODUCTION_ROLE_ARN }}
+          ALARM_EMAIL: ${{ secrets.LONGTWEET_ALARM_EMAIL }}
+        run: |
+          if [ -z "$ROLE_ARN" ]; then
+            echo "::error::AWS_PRODUCTION_ROLE_ARN is not set on the production environment. Setup: docs/runbook.md#one-time-setup"
+            exit 1
+          fi
+          if [ -z "$ALARM_EMAIL" ]; then
+            echo "::error::LONGTWEET_ALARM_EMAIL is not set on the production environment. Setup: docs/runbook.md#one-time-setup"
+            exit 1
+          fi
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      # The CDK CLI, pinned by version and integrity in a lockfile on the
+      # trusted commit (.github/cdk-cli), installed before any AWS
+      # credentials exist. npm ci fails if the package does not match.
+      - name: Install the pinned CDK CLI
+        working-directory: ${{ runner.temp }}/trusted/cdk-cli
+        run: npm ci --ignore-scripts --no-audit --no-fund
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ needs.build.outputs.artifact }}
+          path: cdk.out
+      # The build job has no AWS access, but its output is about to be used
+      # by one that does. Refuse anything that could run code: executable
+      # asset sources, Docker builds, paths out of the assembly, symlinks,
+      # other stacks or roles, unknown schema versions.
+      - name: Validate the cloud assembly
+        run: node "$RUNNER_TEMP/trusted/scripts/validate-cloud-assembly.mjs" cdk.out --stage "$STAGE"
+
+      - name: Get short-lived AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@45666896f5d8e0f10ae255413f3a4cdd03bdc8f5 # v6.3.1
+        with:
+          role-to-assume: ${{ vars.AWS_PRODUCTION_ROLE_ARN }}
+          role-session-name: longtweet-production-${{ github.run_id }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Deploy ${{ env.STACK }}
+        env:
+          ALARM_EMAIL: ${{ secrets.LONGTWEET_ALARM_EMAIL }}
+        run: |
+          "$RUNNER_TEMP/trusted/cdk-cli/node_modules/.bin/cdk" deploy "$STACK" --app cdk.out \
+            --require-approval never \
+            --parameters "AlarmEmail=${ALARM_EMAIL}" \
+            --outputs-file cdk-outputs.json
+
+      - name: Read the site URL from the stack outputs
+        id: outputs
+        run: |
+          site_url="$(jq -r --arg stack "$STACK" '.[$stack].SiteUrl // empty' cdk-outputs.json)"
+          if [[ ! "$site_url" =~ ^https:// ]]; then
+            echo "::error::No https SiteUrl output in cdk-outputs.json for $STACK"
+            exit 1
+          fi
+          echo "site_url=${site_url%/}" >> "$GITHUB_OUTPUT"
+
+  smoke:
+    name: Read-only smoke check
+    needs: deploy
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # No AWS access: the check only reads the public site.
+    permissions:
+      contents: read
+    steps:
+      - name: Read-only smoke check
+        env:
+          SITE_URL: ${{ needs.deploy.outputs.site_url }}
+        run: |
+          set -euo pipefail
+          failures=0
+
+          # check <label> <path> <expected status> [text the body must contain]
+          # Only fixed paths and labels: no real post is ever read or logged.
+          # Retries for a few minutes while CloudFront rolls out the change.
+          check() {
+            local label="$1" path="$2" want="$3" needle="${4:-}" status=""
+            for _ in $(seq 1 12); do
+              status="$(curl -sS -o body.txt -D headers.txt -w '%{http_code}' --max-time 15 "${SITE_URL}${path}" || true)"
+              if [ "$status" = "$want" ] && { [ -z "$needle" ] || grep -qF -- "$needle" body.txt; }; then
+                echo "ok   ${label} -> ${status}"
+                echo "- ok: ${label} returned ${status}" >> "$GITHUB_STEP_SUMMARY"
+                return 0
+              fi
+              sleep 15
+            done
+            echo "::error::${label} returned ${status}, expected ${want}"
+            echo "- failed: ${label} returned ${status}, expected ${want}" >> "$GITHUB_STEP_SUMMARY"
+            failures=$((failures + 1))
+          }
+
+          echo "### Smoke check" >> "$GITHUB_STEP_SUMMARY"
+          check "home page" / 200 '<html'
+          grep -qi '^strict-transport-security:' headers.txt || { echo "::error::home page is missing Strict-Transport-Security"; failures=$((failures + 1)); }
+          check "API config" /api/config 200
+          jq -e '.stage == "production"' body.txt > /dev/null || { echo "::error::API config does not report stage production"; failures=$((failures + 1)); }
+          check "API health (deep)" "/api/health?deep=1" 200 '"deep":"ok"'
+          # The app's health fixture (not a post), served like a post page:
+          # proves CloudFront, the router and S3 serve post pages.
+          check "health fixture page" /healthchk 200 'longtweet-health-fixture'
+          # A well-formed post id that does not exist must be a clean 404.
+          check "unknown post id" /smoke-404 404
+
+          if [ "$failures" -gt 0 ]; then
+            echo "::error::Smoke check failed (${failures}). See docs/runbook.md#roll-back"
+            exit 1
+          fi

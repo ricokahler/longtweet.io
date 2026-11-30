@@ -23,10 +23,20 @@ export interface StageConfig {
   readonly signups: 'open' | 'closed';
   /** Optional custom domain. Without it the site uses its cloudfront.net URL. */
   readonly domain?: DomainConfig;
-  /** Where alarms go (used by the monitoring construct). */
-  readonly alarmEmail?: string;
   /** Monthly AWS budget in USD (used by the monitoring construct). */
   readonly monthlyBudgetUsd?: number;
+  /**
+   * CloudFront additional metrics (cache hit rate, origin latency, error rate
+   * per status code). Billed as CloudWatch custom metrics, so off by default.
+   */
+  readonly cloudFrontAdditionalMetrics?: boolean;
+  /**
+   * Route 53 health checks on a synthetic post page and /api/health, every
+   * 30 seconds from 3 regions, alarmed even at zero traffic. They are the
+   * largest fixed cost of a small stage (docs/cost.md), so only production
+   * turns them on; staging is checked by the live eval on every deploy.
+   */
+  readonly healthChecks?: boolean;
   /**
    * What happens to the bucket and table when the stack is deleted. Retain
    * by default; a throwaway stage can opt into destroy with
@@ -62,8 +72,10 @@ const STAGES: Record<string, Omit<StageConfig, 'stage'>> = {
     ...defaults,
     // Fill in when production moves off legacy/:
     // domain: { name: 'longtweet.io', certificateArn: '...', hostedZone: { id: '...', name: 'longtweet.io' } },
-    // alarmEmail: '...',
+    // The alarm email is never committed (this repo is public): deploys pass
+    // it as LONGTWEET_ALARM_EMAIL or -c alarmEmail=... (docs/runbook.md).
     monthlyBudgetUsd: 25,
+    healthChecks: true,
     priceClass: 'PriceClass_All',
     apiThrottle: { rateLimit: 200, burstLimit: 400 },
   },
