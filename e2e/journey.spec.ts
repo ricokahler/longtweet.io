@@ -288,7 +288,7 @@ test('the language links switch the interface, live in the URL and stick', async
   );
   await page.getByRole('link', { name: 'Privacidad' }).click();
   await expect(page.getByRole('heading', { level: 1 })).toHaveText('Privacidad');
-  await expect(page.getByText('No usamos cookies.')).toBeVisible();
+  await expect(page.getByText('Quienes leen o publican usan el sitio sin cookies.')).toBeVisible();
   // A shared language link works on its own.
   await page.goto('/about?lang=fr');
   await expect(page.getByRole('heading', { level: 1 })).toHaveText('À propos de Long Tweet');
