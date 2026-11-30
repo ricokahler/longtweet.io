@@ -735,6 +735,29 @@ describe('fs transactions survive a crash at any step', () => {
     expect(readdirSync(path.join(root, '@tx'))).toEqual([]);
   });
 
+  it('a failed transaction in one store object makes the next operation of any other recover first', async () => {
+    // Two store objects on one directory, both already in use.
+    const { root, kv: first } = await fresh();
+    const second = new FsKeyValueStore(root);
+    expect(await second.get('users/u1')).toEqual({ n: 1 });
+
+    // The first one fails midway through applying a committed transaction.
+    await crashAfterRename(first, /u1\.json$/);
+
+    // The second one never sees half of it: its next operation, a listing,
+    // runs recovery first.
+    expect(await second.list('handles/')).toEqual(['handles/new']);
+    expect(await second.list('index/')).toEqual([]);
+    // And what it writes now is final: no later recovery replays the
+    // transaction over it.
+    await second.set('handles/new', { userId: 'someone-else' });
+    await second.set('users/u1', { n: 42 });
+    expect(await first.get('handles/new')).toEqual({ userId: 'someone-else' });
+    const reopened = new FsKeyValueStore(root);
+    expect(await read(reopened)).toEqual([{ n: 42 }, { userId: 'someone-else' }, null]);
+    expect(readdirSync(path.join(root, '@tx'))).toEqual([]);
+  });
+
   it('never lists a key that exists only as a staged value of an unfinished transaction', async () => {
     // handles/new is new: before the commit point it is nothing but a staged file.
     const { root, kv } = await fresh();

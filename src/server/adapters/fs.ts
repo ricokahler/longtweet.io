@@ -103,9 +103,19 @@ async function readOrNull(file: string): Promise<Buffer | null> {
   }
 }
 
-/** Runs work one at a time, in the order it was asked for. */
+/**
+ * Runs work one at a time, in the order it was asked for. One per
+ * directory and process, and it also carries the directory's recovery
+ * state, so every store object on the directory sees the same one.
+ */
 class Queue {
   #tail: Promise<unknown> = Promise.resolve();
+  /**
+   * False until leftovers of an earlier crash were dealt with, and again
+   * after a failed transaction: then the next operation, from any store
+   * object on the directory, recovers first.
+   */
+  recovered = false;
 
   run<T>(work: () => Promise<T>): Promise<T> {
     const result = this.#tail.then(work, work);
@@ -150,8 +160,6 @@ export class FsKeyValueStore implements KeyValueStore {
   readonly #root: string;
   readonly #now: () => number;
   readonly #queue: Queue;
-  /** False until leftovers of an earlier crash were dealt with, and again after a failed transaction. */
-  #recovered = false;
 
   constructor(root: string, now: () => number = Date.now) {
     this.#root = root;
@@ -170,9 +178,9 @@ export class FsKeyValueStore implements KeyValueStore {
   /** Every operation: alone in the queue, after recovery. */
   #run<T>(work: () => Promise<T>): Promise<T> {
     return this.#queue.run(async () => {
-      if (!this.#recovered) {
+      if (!this.#queue.recovered) {
         await this.#recover();
-        this.#recovered = true;
+        this.#queue.recovered = true;
       }
       return work();
     });
@@ -423,7 +431,7 @@ export class FsKeyValueStore implements KeyValueStore {
         await fs.rm(intentFile, { force: true });
         return { ok: true };
       } catch (error) {
-        this.#recovered = false;
+        this.#queue.recovered = false;
         throw error;
       }
     });
