@@ -42,13 +42,20 @@ async function target(label: string) {
   const rdsStub = mockClient(rds);
   ddbStub.on(DescribeBackupCommand, { BackupArn: proof.dynamodb }).resolves({
     BackupDescription: {
-      BackupDetails: { BackupStatus: 'AVAILABLE', BackupType: 'USER' },
+      BackupDetails: {
+        BackupArn: proof.dynamodb,
+        BackupName: 'fixture-ddb-backup',
+        BackupCreationDateTime: new Date(),
+        BackupStatus: 'AVAILABLE',
+        BackupType: 'USER',
+      },
       SourceTableDetails: {
         TableArn: tableArn,
         KeySchema: [],
         TableName: table,
         TableId: 'fixture',
         TableCreationDateTime: new Date(),
+        ProvisionedThroughput: undefined,
       },
     },
   });

@@ -27,6 +27,7 @@ export async function verifyBackups(
   if (
     ddb.BackupDescription?.BackupDetails?.BackupStatus !== 'AVAILABLE' ||
     ddb.BackupDescription.BackupDetails.BackupType !== 'USER' ||
+    ddb.BackupDescription.BackupDetails.BackupArn !== proof.dynamodb ||
     ddb.BackupDescription.SourceTableDetails?.TableArn !== tableArn
   ) {
     throw new Error('The target DynamoDB on-demand backup must be available');
