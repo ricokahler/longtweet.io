@@ -16,15 +16,17 @@ const indexPath = `${dist}index.html`;
 const html = readFileSync(indexPath, 'utf8');
 const marker = '<meta charset="utf-8" />';
 if (!html.includes(marker)) throw new Error('index.html is missing the charset meta tag');
-if (!html.includes('Content-Security-Policy')) {
-  writeFileSync(
-    indexPath,
-    html.replace(
+const index = html.includes('Content-Security-Policy')
+  ? html
+  : html.replace(
       marker,
       `${marker}\n    <meta http-equiv="Content-Security-Policy" content="${APP_CSP}" />`,
-    ),
-  );
-}
+    );
+writeFileSync(indexPath, index);
+writeFileSync(
+  `${dist}admin.html`,
+  index.replace(marker, `${marker}\n    <meta name="robots" content="noindex, nofollow" />`),
+);
 const siteName = process.env.SITE_NAME?.trim() || 'Long Tweet';
 writeFileSync(`${dist}404.html`, renderNotFoundPage(siteName));
 const author = await buildAuthorBundle();

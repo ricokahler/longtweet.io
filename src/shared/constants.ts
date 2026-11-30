@@ -49,3 +49,5 @@ export const RESPONSE_SECURITY_HEADERS = {
 export const APP_CSP =
   "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; " +
   "connect-src 'self'; font-src 'none'; object-src 'none'; base-uri 'none'; form-action 'self'";
+export const ADMIN_SESSION_COOKIE = '__Host-longtweet-admin';
+export const CDN_VIEWER_IP_HEADER = 'x-longtweet-viewer-ip';

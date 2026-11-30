@@ -65,7 +65,7 @@ In each account (staging account with `staging`, production account with `produc
    It creates:
    - the GitHub OIDC identity provider (add `-c githubOidcProviderArn=<ARN>` if the account already has one; only one is allowed per account);
    - `longtweet-permissions-boundary-<env>`: every role in the stage carries it, the CloudFormation execution role included. It allows only the stage's own resources, and denies: creating a role without it, removing it, attaching any managed policy that is not named for the stage (so no AdministratorAccess), editing the guardrail policies, touching the deploy roles, creating IAM users or access keys, and reading a distribution's configuration (it holds the origin secret) by any role but the execution role;
-   - `longtweet-cfn-execution-<env>-1` and `-2`: what CloudFormation may do for that stage (two policies, because one would pass IAM's size limit). See "Bootstrap and pinned" below;
+   - `longtweet-cfn-execution-<env>-1`, `-2`, and `-3` cover what CloudFormation may do for that stage. The third policy provisions the owner database and its queues. See "Bootstrap and pinned" below;
    - `longtweet-github-deploy-<env>`: assumed only by the expected workflow file on `master` in the matching GitHub environment (step 4). It can only assume the next role and the CDK file publishing role;
    - `longtweet-cdk-deploy-<env>`: can change only the `LongTweet-<env>` stack (it cannot delete it or import resources into it) and pass only the next role;
    - `longtweet-cfn-exec-<env>`: what CloudFormation runs as, with the execution policies and the boundary.
@@ -74,7 +74,7 @@ In each account (staging account with `staging`, production account with `produc
 
    ```sh
    npx cdk bootstrap aws://<account id>/us-east-1 \
-     --cloudformation-execution-policies arn:aws:iam::<account id>:policy/longtweet-cfn-execution-<env>-1,arn:aws:iam::<account id>:policy/longtweet-cfn-execution-<env>-2 \
+     --cloudformation-execution-policies arn:aws:iam::<account id>:policy/longtweet-cfn-execution-<env>-1,arn:aws:iam::<account id>:policy/longtweet-cfn-execution-<env>-2,arn:aws:iam::<account id>:policy/longtweet-cfn-execution-<env>-3 \
      --custom-permissions-boundary longtweet-permissions-boundary-<env>
    ```
 
@@ -86,8 +86,8 @@ In each account (staging account with `staging`, production account with `produc
 
 The deploy access policies have two modes.
 
-- **Bootstrap** (what step 1 creates): for the first deploy of a stage. Most resources are reached by name (`LongTweet-<env>-*` functions, tables, roles, log groups, topics, rules, alarms, budget; `longtweet-<env>-*` buckets; `/longtweet/<env>/*` parameters; the stage's CloudFront Functions and its two secrets). A few have ARNs with a random id that does not exist yet: the CloudFront distribution, the HTTP API, the origin access control, the three CloudFront policies and the health checks. In bootstrap mode those are reached by the `longtweet:stage` tag (distribution, API) or by type (the others). That is wider than it should stay: for example the tag-on-create grant could put the stage tag on another distribution in the account. In an account that holds only this stage there is nothing else to reach.
-- **Pinned** (the steady state): the random-id resources are named by their exact ids, and the tag and type grants are gone. The only statements on `*` are the creates of new things IAM cannot scope, the random string for a new secret, the log group listing, and the DynamoDB key through DynamoDB.
+- **Bootstrap** (what step 1 creates): for the first deploy of a stage. Most resources are reached by name (`LongTweet-<env>-*` functions, tables, roles, log groups, topics, rules, alarms, budget; `longtweet-<env>-*` buckets; `/longtweet/<env>/*` parameters; the stage's CloudFront Functions and its secrets). A few have ARNs with a random id that does not exist yet: the CloudFront distribution, the HTTP API, the origin access control, the three CloudFront policies and the health checks. In bootstrap mode those are reached by the `longtweet:stage` tag (distribution, API) or by type (the others). That is wider than it should stay: for example the tag-on-create grant could put the stage tag on another distribution in the account. In an account that holds only this stage there is nothing else to reach.
+- **Pinned** (the steady state): the random-id resources are named by their exact ids, and the tag and type grants are gone. The core deployment policy still covers unscoped creates and listings. The owner provisioning policy scopes database and queue changes by stage name, network changes by stage tag, and event source mappings by function ARN.
 
 To pin, read the ids from the deployed stack and redeploy the access stack with them (your own credentials, each account):
 
@@ -302,9 +302,76 @@ The Lambda reads the X consumer key and secret from SSM Parameter Store (SecureS
 
 4. Sign in with X on that stage to check.
 
+## Owner dashboard
+
+### Enroll and add a passkey
+
+1. In the stage's CloudFormation outputs, find `AdminEnrollmentSecretArn`. Open that secret in Secrets Manager and retrieve its current plaintext token. The secret is tagged with the stage. Keep the token out of chat, logs, shell history and the repository.
+2. Open `/admin/enroll` on the stage's configured site origin. This is its custom site domain or its CloudFront domain when it has no custom domain. Paste the token, choose **Create passkey** and verify on your device. Successful enrollment consumes the token.
+3. Open `/admin` and choose **Sign in with a passkey**. The admin session expires within one idle hour and at most eight hours after sign-in. The browser keeps it in a Secure, HttpOnly, SameSite=Strict cookie. Renewal rotates the cookie and immediately retires the previous value.
+4. Under **Passkeys**, choose **Add a passkey**. Use a registered passkey to verify. Select **Create new passkey** and choose the device or security key to register. Keep a backup passkey on a second device. The dashboard accepts up to five.
+
+For local development, set a random `ADMIN_ENROLLMENT_TOKEN` of at least 24 characters in your local environment and open the matching `SITE_URL`. Use `http://localhost:<port>` for local WebAuthn. Keep the local token separate from any stage token.
+
+### Rotate the enrollment token and recover access
+
+In Secrets Manager, create a new current version (`AWSCURRENT`) of the stage's enrollment secret with a fresh random plaintext value. Use a password generator and at least 32 random characters. The API checks the current secret during enrollment, so a Lambda restart is unnecessary. Visit `/admin/enroll` and complete enrollment with the new value. Finishing recovery replaces the previous passkey set and revokes its sessions. Add backup passkeys again after signing in.
+
+Enrollment and sign-in audit records live in the owner database for 90 days. The daily maintenance job removes expired audit entries, sessions and challenges. They contain the action, UTC time, credential ID when available, and outcome. The existing rate limiter uses a hash of the source IP for a short-lived bucket.
+
+### Analytics and backfill
+
+- **Content.** Totals cover live posts and current accounts by provider. Activity counts currently published posts and distinct authors by publication date in UTC. Weeks start on Monday. Deletions count recorded retirements of posts with a recorded publication. Counts reflect the events delivered to PostgreSQL. Older tombstones carry no deletion date or history. Test fixtures served outside the post database are excluded.
+- **Traffic.** CloudWatch supplies request totals, bytes downloaded and average 4xx and 5xx rates for the stage's CloudFront distribution. The 15-month view covers up to 455 days of CloudWatch retention. The API caches each range for five minutes per warm Lambda instance. The health panel shows CloudWatch metric alarm states for the stage.
+- **Cost.** `adminCostExplorer` in `infra/config.ts` enables the panel. Activate the `longtweet:stage` cost allocation tag in Billing first. Estimates group the tagged month-to-date unblended costs by service. Untagged or unsupported charges are outside the estimate. `adminCostBillingViewArn` can restrict reads to a specific billing view. The default is the stage account's primary view. Cost Explorer charges $0.01 per request, including additional pages. The API caches results for six hours per warm Lambda instance.
+- **Reader privacy and page speed.** CloudFront access logging stays off. The dashboard receives distribution-wide metrics, including non-post traffic. It has no individual visitor history, per-post views or rankings. Public pages add no trackers, scripts or requests for the dashboard. Each post still comes from the CDN as static HTML.
+
+### Owner database and queue
+
+The owner database is an encrypted Aurora PostgreSQL Serverless v2 writer with the RDS Data API. It pauses after five idle minutes. The dashboard shows **Waking the database…** when AWS reports that the writer is resuming. Recent changes can take longer to appear if the ingest Lambda is retrying. The private Lambda functions use HTTPS and IAM outside the isolated database VPC. The public API and CloudFront continue to work during a database outage.
+
+CloudFormation applies the numbered SQL migrations in `src/server/owner-db/migrations` before enabling the owner API and ingest consumer. Add a migration file for each schema change. The schema Lambda locks and checks the migration ledger by checksum. It uses the schema credential to provision separate database logins for the owner API and the content writer. The writer can update content and rollups. The owner API handles session and audit expiry on the same daily schedule.
+
+Staging keeps seven backup days and production keeps 14. Production deletion protection stays enabled, and stack removal retains the cluster and its three database secrets. CloudFormation has a snapshot policy for replacement. Take a final snapshot before any intentional deletion of a retained cluster. Staging and development remove the cluster and database secrets on stack removal.
+
+The relay forwards content event metadata and stream identity to the ingest queue. If SQS cannot confirm delivery, the relay saves the projected batch in the stage's private `LongTweet-<stage>-owner-relay-fallback` DynamoDB table before acknowledging the stream batch. The replay rule runs every five minutes and removes a saved batch only after SQS accepts it. Saved events include deletions and expire 14 days after the first write. The PostgreSQL writer deduplicates replays by record key, stream sequence and event kind, so sending a batch again after an uncertain response is safe.
+
+If both SQS and the fallback write fail, Lambda splits failed stream batches and retries up to ten times or until the record is 12 hours old. Both DLQ alarms notify the stage's alarms topic. The PostgreSQL transaction updates posts, authors and daily rollups together. The ingest queue retains messages for up to 14 days and retries database failures.
+
+### Restore and replay
+
+1. Pause the owner ingest queue's event source mapping if writes could still reach the damaged database. Keep the stream relay and main queue running. Choose a snapshot or point-in-time backup and restore to a new cluster in the same stage. Use the stage's private subnet and security groups, encryption, and a Serverless v2 writer with minimum capacity zero. Enable the Data API on the restored cluster.
+2. Point the owner stack's database construct at the restored cluster and give the three owner Lambdas their corresponding Data API credential ARNs. Use the schema credential for the migration resource. Run that resource against the restored cluster to check the ledger and synchronize the two runtime logins with Secrets Manager. Before enabling admin traffic, clear restored passkeys, sessions and outstanding challenges from `owner_state` and rotate the enrollment token. Enroll a fresh owner passkey. Check that content loads and that the writer role cannot access `owner_state`.
+3. Re-enable ingest. After SQS recovers, allow the replay rule to drain the fallback table or invoke `OwnerStream` with `{"replay":true}`. Check that the table drains and redrive `LongTweet-<stage>-owner-ingest-dlq` to the main ingest queue after verifying Data API connectivity.
+4. For `LongTweet-<stage>-owner-stream-dlq`, use the message's stream ARN and shard to get a shard iterator at the first failed sequence number with `GetShardIterator`. Read pages with `GetRecords` and follow `NextShardIterator` until you reach the last failed sequence. The replay payload adds the original ARN to each record and preserves the sequence and timestamp. The relay accepts the AWS CLI v2 default ISO 8601 timestamps and the epoch seconds used by Lambda stream events. For a failure in both delivery paths, replay within DynamoDB's 24-hour stream retention to recover deletion events. If the raw stream or delivered events are gone, backfill current rows and reconcile deletions separately before relying on historical totals.
+
+   With `shard_iterator`, `stream_arn`, and `stage` set from the failure, replay each page with this command.
+
+   ```sh
+   aws dynamodbstreams get-records --shard-iterator "$shard_iterator" --limit 100 --output json > shard-page.json
+   jq --arg stream "$stream_arn" '{Records: [.Records[] | . + {eventSourceARN: $stream}]}' shard-page.json > replay.json
+   aws lambda invoke --function-name "LongTweet-${stage}-OwnerStream" --payload fileb://replay.json replay-result.json
+   ```
+
+After copying existing posts, run the backfill once with the stage's `TableName` and `OwnerIngestQueueUrl` CloudFormation outputs. The operator needs DynamoDB `Query` and `GetItem` on the new table and `sqs:SendMessage` on its owner ingest queue. Repeating the command is safe and it prints no data. Backfill captures existing live posts and current accounts. It cannot reconstruct old deletions from tombstones.
+
+```sh
+npm run backfill:analytics -- --table <new-stack-table> --queue <owner-ingest-queue-url> --region us-east-1
+```
+
+The local server uses its file-based fixture store for the owner dashboard.
+
 ## Alarms
 
 Every alarm emails `LongTweet-<stage>-alarms` when it fires and again when it clears. For the traffic alarms, missing data (no traffic) never fires an alarm; for the two health checks (stages with `healthChecks` on, production by default), missing data counts as failing.
+
+### owner-relay-fallback-pending
+
+The replay check found undelivered events or missed its report in two of three five-minute periods. A pending batch can include deletions. Find the earliest `ttl` value among pending rows in the stage's fallback table and drain the backlog before that time. Replay skips expired rows even while DynamoDB's TTL cleanup is pending.
+
+1. Check the `OwnerStream` Lambda logs and the `LongTweet-<stage>-owner-relay-replay` rule. Restore the scheduled invocation or the relay's ability to send to `LongTweet-<stage>-owner-ingest`.
+2. Let the rule replay every five minutes, or invoke `OwnerStream` with `{"replay":true}` repeatedly for a large backlog. Each run attempts up to 20 saved batches. Check for a successful run that reports `pending: false`.
+3. Check the ingest queue and its DLQ after the fallback drains. Use [Restore and replay](#restore-and-replay) for ingest failures or events already past their recovery window.
 
 ### site-health-check
 

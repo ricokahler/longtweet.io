@@ -7,8 +7,7 @@ import type {
 } from '../../shared/types';
 import type { MessageKey } from '../../shared/i18n';
 
-// Same-origin JSON API client. The session token goes in the Authorization
-// header; there are no cookies.
+// Same-origin JSON client for writer accounts. Their session token goes in the Authorization header.
 
 export class ApiError extends Error {
   readonly status: number;

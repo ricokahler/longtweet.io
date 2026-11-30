@@ -1040,6 +1040,7 @@ export interface MonitoredStack extends Construct {
   readonly table: dynamodb.ITable;
   readonly bucket: s3.IBucket;
   readonly distribution: cloudfront.IDistribution;
+  readonly ownerDb?: { readonly alarms: readonly cloudwatch.Alarm[] };
 }
 
 const EMAIL_PATTERN = /^[^@\s]+@[^@\s]+\.[^@\s]+$/;
@@ -1092,7 +1093,7 @@ export function alarmEmailFor(
  */
 export function monitorStack(stack: MonitoredStack): Monitoring {
   const { config } = stack;
-  return new Monitoring(stack, 'Monitoring', {
+  const monitoring = new Monitoring(stack, 'Monitoring', {
     stage: config.stage,
     fn: stack.fn,
     logGroup: stack.logGroup,
@@ -1107,4 +1108,10 @@ export function monitorStack(stack: MonitoredStack): Monitoring {
     healthChecks: config.healthChecks ?? false,
     siteDomainName: config.domain?.name,
   });
+  for (const alarm of stack.ownerDb?.alarms ?? []) {
+    const action = new cwActions.SnsAction(monitoring.topic);
+    alarm.addAlarmAction(action);
+    alarm.addOkAction(action);
+  }
+  return monitoring;
 }

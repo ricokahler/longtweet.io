@@ -126,7 +126,34 @@ const execution = (t: Template, env: string) => [
   ...managedPolicy(t, cfnExecutionPolicyName(env, 1)),
   ...managedPolicy(t, cfnExecutionPolicyName(env, 2)),
 ];
-const boundary = (t: Template, env: string) => managedPolicy(t, permissionsBoundaryName(env));
+// Label boundary statements by their distinctive action, since IAM policy
+// size is tight and the synthesized boundary omits optional statement IDs.
+const boundaryLabels: Record<string, string> = {
+  '*': 'StageResources',
+  'cloudfront:*': 'TaggedForStage',
+  'cloudfront:CreateDistribution': 'CreateTaggedForStage',
+  'cloudfront:CreateCachePolicy': 'ListAndCreate',
+  'cloudfront:GetOriginAccessControl': 'ReadCloudFrontParts',
+  'ce:GetCostAndUsage': 'DashboardBilling',
+  'ec2:*': 'OwnerDeploy',
+  's3:GetObject*': 'ReadStagedCode',
+  'kms:DescribeKey': 'ServiceKeys',
+  'acm:DescribeCertificate': 'StageCertificate',
+  'route53:ChangeResourceRecordSets': 'StageDnsRecords',
+  'route53:GetHostedZone': 'StageDnsRead',
+  'iam:CreateRole': 'NewRolesKeepThisBoundary',
+  'iam:DeleteRolePermissionsBoundary': 'NoBoundaryRemoval',
+  'iam:AttachRolePolicy': 'OnlyStagePoliciesAttached',
+  'iam:CreatePolicyVersion': 'NoGuardrailChanges',
+  'iam:*': 'NoDeployAccessChanges',
+  'iam:CreateUser': 'NoLongLivedCredentials',
+  'cloudfront:GetDistribution': 'OriginSecretOnlyForDeploys',
+};
+const boundary = (t: Template, env: string) =>
+  managedPolicy(t, permissionsBoundaryName(env)).map((entry) => ({
+    ...entry,
+    Sid: boundaryLabels[actions(entry)[0] ?? ''],
+  }));
 
 function statement(statements: Statement[], sid: string): Statement {
   const found = statements.find((s) => s.Sid === sid);
@@ -238,7 +265,7 @@ describe('GitHubOidcStack', () => {
     expect(json(statements)).not.toContain('iam:CreateRole');
   });
 
-  it('runs CloudFormation as a role with the two execution policies and the stage boundary', () => {
+  it('runs CloudFormation as a role with the three execution policies and the stage boundary', () => {
     const { template } = synth();
     const raw = (
       Object.values(template.findResources('AWS::IAM::Role')) as { Properties: RoleProps }[]
@@ -253,9 +280,10 @@ describe('GitHubOidcStack', () => {
       },
     ]);
     expect(json(raw?.PermissionsBoundary)).toContain('PermissionsBoundarystaging');
-    expect(raw?.ManagedPolicyArns).toHaveLength(2);
+    expect(raw?.ManagedPolicyArns).toHaveLength(3);
     expect(json(raw?.ManagedPolicyArns)).toContain('ExecutionPolicystaging1');
     expect(json(raw?.ManagedPolicyArns)).toContain('ExecutionPolicystaging2');
+    expect(json(raw?.ManagedPolicyArns)).toContain('ExecutionPolicystaging3');
     expect(json(raw?.ManagedPolicyArns)).not.toContain('AdministratorAccess');
   });
 
@@ -268,8 +296,8 @@ describe('GitHubOidcStack', () => {
     ];
     for (const [env, access] of cases) {
       const policies = managedPolicies(synthStage(env, access));
-      // One boundary and two execution policies per stage.
-      expect(policies).toHaveLength(3);
+      // One boundary and three execution policies per stage.
+      expect(policies).toHaveLength(4);
       for (const policy of policies) {
         // Resolved for a real 12-digit account: this is what IAM measures.
         const size = json(policy.PolicyDocument).length;
@@ -327,12 +355,16 @@ describe('GitHubOidcStack', () => {
       for (const sid of ['CreateTaggedDistribution', 'CreateTaggedApi', 'ApiParts']) {
         expect(policy.find((s) => s.Sid === sid)).toBeUndefined();
       }
-      // Only the two secrets (matched by name as well) still use the tag.
+      // Only the secrets (matched by name as well) still use the tag.
       const tagScoped = policy.filter((s) => /aws:(Request|Resource)Tag/.test(json(s.Condition)));
-      expect(tagScoped.map((s) => s.Sid)).toEqual(['CreateStageSecrets', 'StageSecrets']);
+      expect(tagScoped.map((s) => s.Sid)).toEqual([
+        'CreateStageSecrets',
+        'StageSecrets',
+        'ResolveDynamicSecrets',
+      ]);
     });
 
-    it('reaches the two secrets only by name and by the stage tag', () => {
+    it('reaches the secrets only by name and by the stage tag', () => {
       const names = ['OriginSecret*', 'StateSecret*', 'LongTweet-production-*'].map(
         (name) => `arn:aws:secretsmanager:us-east-1:${ACCOUNT}:secret:${name}`,
       );
@@ -343,7 +375,7 @@ describe('GitHubOidcStack', () => {
       });
       const use = statement(policy, 'StageSecrets');
       expect(resources(use)).toEqual(names);
-      expect(actions(use)).toContain('secretsmanager:GetSecretValue');
+      expect(actions(use)).not.toContain('secretsmanager:GetSecretValue');
       expect(use.Condition).toEqual({
         StringEquals: { [`aws:ResourceTag/${STAGE_TAG_KEY}`]: 'production' },
       });
@@ -354,7 +386,11 @@ describe('GitHubOidcStack', () => {
             /^secretsmanager:(Get|\*)|^\*$/.test(a) && a !== 'secretsmanager:GetRandomPassword',
         ),
       );
-      expect(readers.map((s) => s.Sid)).toEqual(['StageSecrets']);
+      expect(readers.map((s) => s.Sid)).toEqual(['ResolveDynamicSecrets']);
+      expect(resources(statement(readers, 'ResolveDynamicSecrets'))).toEqual([
+        `arn:aws:secretsmanager:us-east-1:${ACCOUNT}:secret:OriginSecret*`,
+        `arn:aws:secretsmanager:us-east-1:${ACCOUNT}:secret:LongTweet-production-owner-database-*`,
+      ]);
     });
 
     it('reads a distribution configuration (the origin secret) only for this distribution', () => {
@@ -436,11 +472,66 @@ describe('GitHubOidcStack', () => {
     });
   });
 
+  it('limits production Aurora final snapshots to the owner cluster', () => {
+    const deployment = (env: string) =>
+      managedPolicy(synthStage(env), cfnExecutionPolicyName(env, 3))
+        .filter((s) => actions(s).includes('rds:DeleteDBCluster'))
+        .flatMap(resources);
+
+    expect(deployment('production')).toEqual([
+      `arn:aws:rds:us-east-1:${ACCOUNT}:*:longtweet-production-owner*`,
+      `arn:aws:rds:us-east-1:${ACCOUNT}:cluster-snapshot:longtweet-production-snapshot-ownerdatabase*`,
+    ]);
+    expect(deployment('staging')).toEqual([
+      `arn:aws:rds:us-east-1:${ACCOUNT}:*:longtweet-staging-owner*`,
+    ]);
+  });
+
+  it('manages only the stage relay and ingest mappings without tag privileges', () => {
+    const template = synthStage('staging');
+    const owner = managedPolicy(template, cfnExecutionPolicyName('staging', 3));
+    const policy = [...execution(template, 'staging'), ...owner];
+    const mapping = `arn:aws:lambda:us-east-1:${ACCOUNT}:event-source-mapping:aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee`;
+    const tagActions = [
+      '*',
+      'lambda:*',
+      'lambda:TagResource',
+      'lambda:UntagResource',
+      'lambda:ListTags',
+    ];
+    expect(
+      policy.some(
+        (entry) =>
+          actions(entry).some((action) => tagActions.includes(action)) &&
+          resources(entry).some((resource) => arnMatches(resource, mapping)),
+      ),
+    ).toBe(false);
+    const manage = owner.find((entry) =>
+      actions(entry).includes('lambda:CreateEventSourceMapping'),
+    );
+    expect(manage?.Condition).toEqual({
+      ArnEquals: {
+        'lambda:FunctionArn': ['OwnerStream', 'OwnerIngest'].map(
+          (name) => `arn:aws:lambda:us-east-1:${ACCOUNT}:function:LongTweet-staging-${name}`,
+        ),
+      },
+    });
+  });
+
   describe('permissions boundary', () => {
     const pinned = boundary(synthStage('production', { domain: DOMAIN, pins: PINS }), 'production');
 
     it('allows only stage resources, lists and creates, and service keys through their service', () => {
-      expect(onStar(pinned)).toEqual(['ListAndCreate', 'ServiceKeys']);
+      expect(onStar(pinned)).toEqual(['ListAndCreate', 'OwnerDeploy', 'ServiceKeys']);
+      expect(statement(pinned, 'OwnerDeploy').Condition).toEqual({
+        ArnEquals: {
+          'aws:PrincipalArn': `arn:aws:iam::${ACCOUNT}:role/longtweet-cfn-exec-production`,
+        },
+      });
+      expect(statement(pinned, 'DashboardBilling')).toMatchObject({
+        Action: 'ce:GetCostAndUsage',
+        Resource: `arn:aws:billing::${ACCOUNT}:billingview/*`,
+      });
       const stage = statement(pinned, 'StageResources');
       expect(json(stage.Resource)).not.toContain('"*"');
       for (const arn of resources(stage)) {
@@ -460,18 +551,24 @@ describe('GitHubOidcStack', () => {
           'arn:aws:s3:::longtweet-production-sitebucket-abc/posts/x',
         ),
       ).toBe(true);
-      // The same lists and creates as the execution policy, nothing wider.
-      expect(actions(statement(pinned, 'ListAndCreate'))).toEqual(
-        actions(
+      // The boundary also allows the API's metrics read. The deploy role
+      // has no identity grant for it.
+      expect(actions(statement(pinned, 'ListAndCreate'))).toEqual([
+        ...actions(
           statement(
             execution(synthStage('production', { pins: PINS }), 'production'),
             'ListAndCreate',
           ),
         ),
-      );
+        'cloudwatch:GetMetricData',
+      ]);
       expect(statement(pinned, 'ServiceKeys').Condition).toEqual({
         StringEquals: {
-          'kms:ViaService': ['dynamodb.us-east-1.amazonaws.com', 'ssm.us-east-1.amazonaws.com'],
+          'kms:ViaService': [
+            'dynamodb.us-east-1.amazonaws.com',
+            'ssm.us-east-1.amazonaws.com',
+            'rds.us-east-1.amazonaws.com',
+          ],
         },
       });
       expect(json(pinned)).not.toContain('aws:ResourceTag');
@@ -552,6 +649,7 @@ describe('GitHubOidcStack', () => {
       expect(onStar(bootstrap)).toEqual([
         'CreateTaggedForStage',
         'ListAndCreate',
+        'OwnerDeploy',
         'ServiceKeys',
         'TaggedForStage',
       ]);
@@ -567,7 +665,7 @@ describe('GitHubOidcStack', () => {
     const outputs = template.findOutputs('BootstrapCommand') as Record<string, { Value: unknown }>;
     const value = String(resolve(Object.values(outputs)[0]?.Value));
     expect(value).toContain(
-      `--cloudformation-execution-policies arn:aws:iam::${ACCOUNT}:policy/longtweet-cfn-execution-staging-1,arn:aws:iam::${ACCOUNT}:policy/longtweet-cfn-execution-staging-2`,
+      `--cloudformation-execution-policies arn:aws:iam::${ACCOUNT}:policy/longtweet-cfn-execution-staging-1,arn:aws:iam::${ACCOUNT}:policy/longtweet-cfn-execution-staging-2,arn:aws:iam::${ACCOUNT}:policy/longtweet-cfn-execution-staging-3`,
     );
     expect(value).toContain('--custom-permissions-boundary longtweet-permissions-boundary-staging');
   });
@@ -736,7 +834,9 @@ describe('stage stacks deployed through GitHub Actions', () => {
     for (const stage of ['staging', 'production']) {
       const { template } = stageStack(stage);
       const policy = execution(synthStage(stage), stage);
-      const body = template.toJSON() as { Resources: Record<string, { Type: string }> };
+      const body = template.toJSON() as {
+        Resources: Record<string, { Type: string; Properties?: { Name?: string } }>;
+      };
       // CloudFront Functions are named by CDK; the patterns must match them.
       const patterns = resources(statement(policy, 'StageCloudFrontFunctions'));
       const functions = propsOf<{ Name: string }>(template, 'AWS::CloudFront::Function');
@@ -748,7 +848,7 @@ describe('stage stacks deployed through GitHub Actions', () => {
           f.Name,
         ).toBe(true);
       }
-      // Layers and the secret are named after their logical ids.
+      // Layers and secrets are named after their logical ids.
       const byName = resources(statement(policy, 'StageByName'));
       const secrets = resources(statement(policy, 'StageSecrets'));
       for (const [logicalId, r] of Object.entries(body.Resources)) {
@@ -760,7 +860,8 @@ describe('stage stacks deployed through GitHub Actions', () => {
           ).toBe(true);
         }
         if (r.Type === 'AWS::SecretsManager::Secret') {
-          const arn = `arn:aws:secretsmanager:us-east-1:${ACCOUNT}:secret:${logicalId}-AbCdEfGhIjKl-a1B2c3`;
+          const name = r.Properties?.Name ?? `${logicalId}-AbCdEfGhIjKl`;
+          const arn = `arn:aws:secretsmanager:us-east-1:${ACCOUNT}:secret:${name}-a1B2c3`;
           expect(
             secrets.some((p) => arnMatches(p, arn)),
             logicalId,
@@ -785,6 +886,20 @@ describe('stage stacks deployed through GitHub Actions', () => {
         'AWS::CloudWatch::Dashboard',
         'AWS::DynamoDB::Table',
         'AWS::Events::Rule',
+        'AWS::EC2::VPC',
+        'AWS::EC2::Subnet',
+        'AWS::EC2::RouteTable',
+        'AWS::EC2::SubnetRouteTableAssociation',
+        'AWS::EC2::SecurityGroup',
+        'AWS::EC2::SecurityGroupEgress',
+        'AWS::RDS::DBCluster',
+        'AWS::RDS::DBInstance',
+        'AWS::RDS::DBSubnetGroup',
+        'AWS::SQS::Queue',
+        'AWS::SQS::QueuePolicy',
+        'AWS::Lambda::EventSourceMapping',
+        'AWS::SecretsManager::SecretTargetAttachment',
+        'AWS::CloudFormation::CustomResource',
         'AWS::IAM::Policy',
         'AWS::IAM::Role',
         'AWS::Lambda::Function',
@@ -811,14 +926,14 @@ describe('stage stacks deployed through GitHub Actions', () => {
     }
   });
 
-  it('attaches no managed policy to any role and tags both secrets for the stage', () => {
+  it('attaches no managed policy to any role and tags all secrets for the stage', () => {
     const { template } = stageStack('production');
     for (const r of roles(template)) expect(r.ManagedPolicyArns).toBeUndefined();
     const secrets = propsOf<{ Tags?: { Key: string; Value: string }[] }>(
       template,
       'AWS::SecretsManager::Secret',
     );
-    expect(secrets).toHaveLength(2);
+    expect(secrets).toHaveLength(6);
     for (const secret of secrets) {
       expect(secret.Tags).toContainEqual({ Key: STAGE_TAG_KEY, Value: 'production' });
     }

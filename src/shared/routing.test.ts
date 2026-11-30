@@ -1,4 +1,5 @@
 import { runInNewContext } from 'node:vm';
+import { CDN_VIEWER_IP_HEADER } from './constants';
 import { describe, expect, it } from 'vitest';
 import {
   routingModuleJs,
@@ -8,6 +9,7 @@ import {
 import { renderNotFoundPage } from './render/not-found-page';
 import {
   APP_ROUTE_PATTERN,
+  ADMIN_INDEX_KEY,
   HEALTH_FIXTURE_KEY,
   isPostId,
   redirectLocation,
@@ -28,6 +30,12 @@ describe('routeRequest', () => {
     '/index.html',
   ])('sends the app route %s to app/index.html', (uri) => {
     expect(routeRequest(uri)).toEqual({ kind: 'app', key: 'app/index.html' });
+  });
+
+  it.each(['/admin', '/admin/enroll'])('uses the private app shell at %s', (uri) => {
+    expect(routeRequest(uri)).toEqual({ kind: 'app', key: ADMIN_INDEX_KEY });
+    expect(APP_ROUTE_PATTERN.test(uri)).toBe(true);
+    expect(routeRequest(uri + '/')).toEqual({ kind: 'redirect', location: uri });
   });
 
   it('maps assets and root files into app/', () => {
@@ -110,6 +118,7 @@ describe('routeRequest', () => {
     '/posts/3hiz8afxa',
     '/posts/3hiz8afxa/',
     '/app/index.html',
+    '/app/admin.html',
     '/app/assets/index.js',
     '/app/404.html',
     '/3hiz8afxa.json',
@@ -156,11 +165,15 @@ interface CfResponse {
 function runViewerRequest(
   uri: string,
   querystring: Record<string, unknown> = {},
+  headers: CfRequest['headers'] = {},
 ): CfRequest | CfResponse {
   const handler = runInNewContext(`${viewerRequestCode(NOT_FOUND_HTML)}; handler;`) as (
     event: unknown,
   ) => CfRequest | CfResponse;
-  return handler({ request: { uri, method: 'GET', querystring, headers: {} } });
+  return handler({
+    request: { uri, method: 'GET', querystring, headers },
+    viewer: { ip: '203.0.113.1' },
+  });
 }
 
 function runViewerResponse(uri: string): CfResponse {
@@ -196,6 +209,7 @@ describe('CloudFront viewer-request function', () => {
     '/content/abc.json',
     '/posts/3hiz8afxa',
     '/app/index.html',
+    '/app/admin.html',
     '/app/404.html',
     '/legacy/x.png',
     '/exports/a.zip',
@@ -237,6 +251,18 @@ describe('CloudFront viewer-request function', () => {
     expect(runViewerRequest('/healthchk')).toMatchObject({ uri: '/posts/healthchk' });
   });
 
+  it('overwrites a viewer-supplied client IP on writer API paths', () => {
+    const request = runViewerRequest(
+      '/api/auth/local/sign-in',
+      {},
+      {
+        [CDN_VIEWER_IP_HEADER]: { value: '203.0.113.99' },
+      },
+    );
+    expect(request).toMatchObject({ uri: '/api/auth/local/sign-in' });
+    expect(request.headers[CDN_VIEWER_IP_HEADER]).toEqual({ value: '203.0.113.1' });
+  });
+
   it('matches routeRequest for every case', () => {
     const cases = ['/', '/compose', '/3hiz8afxa', '/content/x', '/assets/a.js', '/x'];
     for (const uri of cases) {
@@ -252,6 +278,15 @@ describe('CloudFront viewer-request function', () => {
 });
 
 describe('CloudFront viewer-response function', () => {
+  it.each(['/admin', '/admin/enroll', '/app/admin.html'])(
+    'serves %s with no-store and noindex',
+    (uri) => {
+      const { headers } = runViewerResponse(uri);
+      expect(headers['cache-control']).toEqual({ value: 'no-store' });
+      expect(headers['x-robots-tag']).toEqual({ value: 'noindex, nofollow' });
+    },
+  );
+
   it('marks the uptime fixture noindex, like every post', () => {
     expect(runViewerResponse('/healthchk').headers['x-robots-tag']).toEqual({
       value: 'noindex, nofollow',

@@ -1,0 +1,178 @@
+.admin-gate {
+  border: var(--border) dashed var(--line);
+  border-radius: var(--radius-md);
+  padding: clamp(var(--space-3), 4vw, var(--space-6));
+}
+
+.admin-gate h1 {
+  margin: 0 0 var(--space-4);
+}
+
+.admin-gate h2 {
+  margin: 0 0 var(--space-3);
+}
+
+.admin-gate h3 {
+  margin: var(--space-5) 0 var(--space-2);
+}
+
+.admin-heading {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--space-2) var(--space-4);
+  flex-wrap: wrap;
+  margin-block-end: var(--space-3);
+}
+
+.admin-heading h1 {
+  margin: 0;
+}
+
+.admin-section {
+  margin-block-start: var(--space-5);
+  padding-block-start: var(--space-5);
+  border-block-start: var(--border) solid var(--rule);
+}
+
+.admin-note {
+  font-size: var(--text-sm);
+  color: var(--ink-2);
+}
+
+.admin-error {
+  color: var(--rubric);
+  font-weight: var(--weight-medium);
+}
+
+.admin-enroll label {
+  display: grid;
+  gap: var(--space-2);
+  margin-block-end: var(--space-4);
+  font-weight: var(--weight-medium);
+}
+
+.admin-enroll input,
+.admin-select select {
+  min-block-size: var(--target);
+  min-inline-size: 0;
+  border: var(--border) solid var(--line);
+  border-radius: var(--radius-md);
+  background: var(--paper-raised);
+  padding-inline: var(--space-3);
+}
+
+.admin-select {
+  display: flex;
+  gap: var(--space-2) var(--space-3);
+  align-items: center;
+  flex-wrap: wrap;
+  font-weight: var(--weight-medium);
+}
+
+.admin-totals {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--space-3) var(--space-4);
+  margin: 0 0 var(--space-5);
+}
+
+.admin-totals dt {
+  font-size: var(--text-sm);
+  color: var(--ink-2);
+}
+
+.admin-totals dd {
+  margin: 0;
+  font: var(--weight-bold) var(--text-xl) / var(--leading-snug) var(--font-serif);
+}
+
+.admin-chart {
+  margin: var(--space-4) 0;
+}
+
+.admin-chart figcaption {
+  font-weight: var(--weight-medium);
+}
+
+.admin-chart svg {
+  display: block;
+  inline-size: 100%;
+  max-block-size: 7rem;
+  fill: none;
+  stroke: var(--ink);
+}
+
+.admin-chart svg circle {
+  fill: var(--ink);
+}
+
+.admin-chart svg polyline {
+  stroke-width: 2;
+  vector-effect: non-scaling-stroke;
+}
+
+.admin-chart__grid {
+  stroke: var(--line);
+  stroke-dasharray: 2 4;
+  vector-effect: non-scaling-stroke;
+}
+
+.admin-chart__scale,
+.admin-chart__labels {
+  color: var(--ink-2);
+  font-size: var(--text-xs);
+}
+
+.admin-chart__labels {
+  display: flex;
+  justify-content: space-between;
+  gap: var(--space-3);
+}
+
+.admin-details summary {
+  min-block-size: var(--target);
+  padding-block: var(--space-2);
+  text-decoration: underline;
+  text-decoration-color: var(--rubric);
+  text-underline-offset: 0.18em;
+  cursor: pointer;
+}
+
+.admin-table-wrap {
+  overflow-x: auto;
+}
+
+.admin-table {
+  inline-size: 100%;
+  border-collapse: collapse;
+  font-size: var(--text-sm);
+}
+
+.admin-table :is(th, td) {
+  border-block-end: var(--border) solid var(--rule);
+  padding: var(--space-2);
+  text-align: start;
+}
+
+.admin-list {
+  margin: 0;
+}
+
+.admin-list div {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, auto);
+  gap: var(--space-3);
+  border-block-end: var(--border) solid var(--rule);
+  padding-block: var(--space-2);
+}
+
+.admin-list dd {
+  margin: 0;
+  text-align: end;
+}
+
+.admin-list small {
+  display: block;
+  color: var(--ink-2);
+}

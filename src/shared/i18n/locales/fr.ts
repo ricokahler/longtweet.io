@@ -249,7 +249,8 @@ export const fr: Catalog = {
   'privacy.title': 'Confidentialité',
   'privacy.updated': 'Dernière mise à jour : novembre 2026',
   'privacy.intro': 'En bref : nous collectons le moins possible et nous ne vendons jamais rien.',
-  'privacy.noCookies': "Nous n'utilisons pas de cookies.",
+  'privacy.noCookies':
+    'La lecture et la publication se font sans cookies. L’administration privée du site utilise un cookie de session sécurisé.',
   'privacy.noTrackers':
     "Nous n'utilisons ni pisteurs, ni outils d'analyse, ni publicité, ni aucun autre service tiers sur nos pages.",
   'privacy.unlisted':

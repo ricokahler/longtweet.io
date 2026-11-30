@@ -1,5 +1,5 @@
 // localStorage that never throws (private mode, blocked storage, quota).
-// There are no cookies anywhere in Long Tweet; this is the only browser storage.
+// Writer accounts use browser storage for sessions.
 
 export const STORAGE_KEYS = {
   /** Read by the inline script on post pages too. Keep the name and shape stable. */

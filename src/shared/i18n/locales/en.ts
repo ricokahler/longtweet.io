@@ -254,7 +254,8 @@ export const en = {
   'privacy.title': 'Privacy',
   'privacy.updated': 'Last updated: November 2026',
   'privacy.intro': 'The short version: we collect as little as we can, and we never sell anything.',
-  'privacy.noCookies': 'We do not use cookies.',
+  'privacy.noCookies':
+    'Readers and writers use the site without cookies. Private site administration uses a secure session cookie.',
   'privacy.noTrackers':
     'We do not use trackers, analytics, ads or any other third-party services on our pages.',
   'privacy.unlisted':

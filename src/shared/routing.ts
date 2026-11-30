@@ -88,6 +88,12 @@ export var RESERVED_NAMES: string[] = [
 // 14, so the router accepts that whole range to keep every old link working.
 export var POST_ID_PATTERN: RegExp = /^[A-Za-z0-9_-]{7,14}$/;
 
+export var ADMIN_INDEX_KEY = 'app/admin.html';
+
+export function isAdminPath(uri: string): boolean {
+  return uri === '/admin' || uri === '/admin/enroll';
+}
+
 export var APP_INDEX_KEY = 'app/index.html';
 
 // A synthetic post page for uptime checks, stored at posts/healthchk like any
@@ -133,6 +139,7 @@ export function routeRequest(uri: string): Route {
     return { kind: 'notFound', key: NOT_FOUND_KEY };
   }
 
+  if (isAdminPath(uri)) return { kind: 'app', key: ADMIN_INDEX_KEY };
   if (APP_ROUTES.indexOf(uri) !== -1 || uri === '/index.html') {
     return { kind: 'app', key: APP_INDEX_KEY };
   }
@@ -175,4 +182,4 @@ export function redirectLocation(path: string, query: string): string {
 
 // Used by the SPA router so links to post pages do a full page load.
 export var APP_ROUTE_PATTERN: RegExp =
-  /^\/(compose|posts|sign-in|callback|about|privacy|terms)?(?:[?#]|$)/;
+  /^\/(compose|posts|sign-in|callback|about|privacy|terms|admin(?:\/enroll)?)?(?:[?#]|$)/;

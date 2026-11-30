@@ -102,9 +102,7 @@ test('sign up, write with preview, publish, read the post, use the author contro
   await expect(page.locator('.by a')).toHaveCount(0);
   const controls = page.getByRole('complementary', { name: 'This is your post' });
   await expect(controls).toBeVisible();
-  await expect(
-    controls.getByText(`127.0.0.1:${new URL(E2E_BASE_URL).port}/${postId}`),
-  ).toBeVisible();
+  await expect(controls.getByText(`${new URL(E2E_BASE_URL).host}/${postId}`)).toBeVisible();
   await expect(controls.getByRole('link', { name: 'Share on X' })).toHaveAttribute(
     'href',
     `https://x.com/intent/post?url=${E2E_BASE_URL}/${postId}`,
@@ -242,7 +240,9 @@ test('my posts lists, downloads, keeps the draft, and signs out', async ({ page 
     const text = texts.find((t) => t.includes(`title: "${title}"`));
     expect(text, title).toBeDefined();
     expect(text).toContain('lang: "en"');
-    expect(text).toMatch(/url: "http:\/\/127\.0\.0\.1:\d+\/[A-Za-z0-9_-]{9}"/);
+    const exported = new URL(/^url: "([^"]+)"$/m.exec(text ?? '')?.[1] ?? 'about:blank');
+    expect(exported.origin).toBe(E2E_BASE_URL);
+    expect(exported.pathname).toMatch(/^\/[A-Za-z0-9_-]{9}$/);
     expect(text?.trimEnd().endsWith(`Body of ${title}.`)).toBe(true);
   }
 
@@ -288,7 +288,7 @@ test('the language links switch the interface, live in the URL and stick', async
   );
   await page.getByRole('link', { name: 'Privacidad' }).click();
   await expect(page.getByRole('heading', { level: 1 })).toHaveText('Privacidad');
-  await expect(page.getByText('No usamos cookies.')).toBeVisible();
+  await expect(page.getByText('Quienes leen o publican usan el sitio sin cookies.')).toBeVisible();
   // A shared language link works on its own.
   await page.goto('/about?lang=fr');
   await expect(page.getByRole('heading', { level: 1 })).toHaveText('À propos de Long Tweet');

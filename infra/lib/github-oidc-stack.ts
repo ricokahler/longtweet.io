@@ -17,7 +17,7 @@
  *   creating IAM users or keys, and reading distribution configs (which hold
  *   the origin secret) by anyone but the execution role;
  * - `longtweet-cfn-execution-<env>-<n>`: what CloudFormation may do for that
- *   stage, in two policies so each fits IAM's size limit. `cdk bootstrap` can
+ *   stage, split so each policy fits IAM's size limit. `cdk bootstrap` can
  *   use them too (`--cloudformation-execution-policies`);
  * - `longtweet-github-deploy-<env>`: assumed only by a GitHub Actions job from
  *   this repository, running the expected workflow file from master in the
@@ -457,6 +457,10 @@ export interface StageScope {
   readonly cloudFrontPartTypes: readonly string[];
   readonly healthChecks: readonly string[];
   readonly secrets: readonly string[];
+  readonly dynamicSecrets: readonly string[];
+  readonly ownerResources: readonly [cluster: string, queues: string];
+  readonly ownerFinalSnapshot?: string;
+  readonly ownerMappingFunctions: readonly string[];
   /** Exact ARN when pinned, otherwise every distribution (tag-conditioned). */
   readonly distribution: string;
   readonly apiCollection: string;
@@ -521,11 +525,25 @@ export function stageScope(options: {
     healthChecks: pins
       ? pins.healthCheckIds.map((id) => `arn:${P}:route53:::healthcheck/${id}`)
       : [`arn:${P}:route53:::healthcheck/*`],
-    // The origin secret and the sign-in state secret. CloudFormation names
-    // them after their logical ids; the LongTweet-<env>- form covers a name
-    // with the stack prefix. Statements on them also require the stage tag.
+    // CloudFormation names secrets after their logical ids or gives them the
+    // stack prefix. The execution policy also requires the stage tag.
     secrets: ['OriginSecret*', 'StateSecret*', `${stack}-*`].map(
       (name) => `arn:${P}:secretsmanager:${region}:${A}:secret:${name}`,
+    ),
+    dynamicSecrets: ['OriginSecret*', `${stack}-owner-database-*`].map(
+      (name) => `arn:${P}:secretsmanager:${region}:${A}:secret:${name}`,
+    ),
+    ownerResources: [
+      `arn:${P}:rds:${region}:${A}:*:${lower}-owner*`,
+      `arn:${P}:sqs:${region}:${A}:${stack}-owner-*`,
+    ],
+    ownerFinalSnapshot:
+      env === 'production'
+        ? // CloudFormation adds "snapshot-" before the cluster's logical ID.
+          `arn:${P}:rds:${region}:${A}:cluster-snapshot:${lower}-snapshot-ownerdatabase*`
+        : undefined,
+    ownerMappingFunctions: ['OwnerStream', 'OwnerIngest'].map(
+      (name) => `arn:${P}:lambda:${region}:${A}:function:${stack}-${name}`,
     ),
     distribution: `${cf}distribution/${pins ? pins.distributionId : '*'}`,
     apiCollection,
@@ -566,7 +584,7 @@ const API_METHODS = [
 ];
 
 /**
- * What CloudFormation may do when it deploys LongTweet-<env>, in two parts so
+ * What CloudFormation may do when it deploys LongTweet-<env>, split so
  * each policy fits IAM's 6,144-character limit.
  *
  * Pinned (the steady state): every change is to a resource of this stage, by
@@ -703,9 +721,7 @@ export function executionPolicyParts(scope: StageScope): iam.PolicyStatement[][]
       ],
       resources: [...scope.cloudFrontParts],
     }),
-    // The stage's two secrets, by name and by the stage tag. CloudFormation
-    // resolves the origin secret into the distribution's origin header, so
-    // the execution role reads it.
+    // Stage secret management and resolution of the two dynamic references.
     statement({
       sid: 'CreateStageSecrets',
       actions: ['secretsmanager:CreateSecret', 'secretsmanager:TagResource'],
@@ -716,13 +732,18 @@ export function executionPolicyParts(scope: StageScope): iam.PolicyStatement[][]
       sid: 'StageSecrets',
       actions: [
         'secretsmanager:DescribeSecret',
-        'secretsmanager:GetSecretValue',
         'secretsmanager:PutSecretValue',
         'secretsmanager:UpdateSecret',
         'secretsmanager:DeleteSecret',
         'secretsmanager:UntagResource',
       ],
       resources: [...scope.secrets],
+      conditions: scope.tagged,
+    }),
+    statement({
+      sid: 'ResolveDynamicSecrets',
+      actions: ['secretsmanager:GetSecretValue'],
+      resources: [...scope.dynamicSecrets],
       conditions: scope.tagged,
     }),
     ...(scope.healthChecks.length > 0
@@ -788,7 +809,7 @@ export function executionPolicyParts(scope: StageScope): iam.PolicyStatement[][]
           statement({ sid: 'ApiParts', actions: API_METHODS, resources: apiPartsOf(scope) }),
         ]),
   ];
-  return [partOne, partTwo];
+  return [partOne, partTwo, ownerExecution(scope)];
 }
 
 /**
@@ -797,9 +818,150 @@ export function executionPolicyParts(scope: StageScope): iam.PolicyStatement[][]
  * them) is open to the four types, because CloudFormation reads a new one
  * before its id can be pinned; changing one is not.
  */
-function readCloudFrontParts(scope: StageScope): iam.PolicyStatement {
+/** The CloudFormation execution role is the only role that provisions owner infrastructure. */
+function ownerExecution(scope: StageScope): iam.PolicyStatement[] {
+  const region = { 'aws:RequestedRegion': scope.region };
+  const serviceRole = `arn:${Aws.PARTITION}:iam::${Aws.ACCOUNT_ID}:role/aws-service-role/rds.amazonaws.com/AWSServiceRoleForRDS`;
+  return [
+    statement({
+      actions: [
+        'rds:CreateDBCluster',
+        'rds:ModifyDBCluster',
+        'rds:CreateDBInstance',
+        'rds:ModifyDBInstance',
+        'rds:DeleteDBInstance',
+        'rds:CreateDBSubnetGroup',
+        'rds:ModifyDBSubnetGroup',
+        'rds:DeleteDBSubnetGroup',
+        'rds:AddTagsToResource',
+        'rds:RemoveTagsFromResource',
+        'rds:ListTagsForResource',
+        'rds:EnableHttpEndpoint',
+        'rds:DisableHttpEndpoint',
+      ],
+      resources: [scope.ownerResources[0]],
+    }),
+    statement({
+      actions: ['rds:DeleteDBCluster'],
+      resources: [
+        scope.ownerResources[0],
+        ...(scope.ownerFinalSnapshot ? [scope.ownerFinalSnapshot] : []),
+      ],
+    }),
+    statement({
+      actions: [
+        'sqs:CreateQueue',
+        'sqs:DeleteQueue',
+        'sqs:TagQueue',
+        'sqs:UntagQueue',
+        'sqs:GetQueueAttributes',
+        'sqs:SetQueueAttributes',
+        'sqs:GetQueueUrl',
+        'sqs:ListQueueTags',
+      ],
+      resources: [scope.ownerResources[1]],
+    }),
+    statement({
+      actions: [
+        'ec2:DescribeAvailabilityZones',
+        'ec2:DescribeVpcs',
+        'ec2:DescribeVpcAttribute',
+        'ec2:DescribeSubnets',
+        'ec2:DescribeRouteTables',
+        'ec2:DescribeSecurityGroups',
+        'ec2:DescribeSecurityGroupRules',
+        'ec2:DescribeTags',
+        'rds:DescribeDBClusters',
+        'rds:DescribeDBInstances',
+        'rds:DescribeDBSubnetGroups',
+        'rds:DescribeDBEngineVersions',
+        'rds:DescribePendingMaintenanceActions',
+      ],
+      resources: ['*'],
+      conditions: { StringEquals: region },
+    }),
+    statement({
+      actions: [
+        'ec2:CreateVpc',
+        'ec2:CreateSubnet',
+        'ec2:CreateRouteTable',
+        'ec2:CreateSecurityGroup',
+      ],
+      resources: ['vpc', 'subnet', 'route-table', 'security-group'].map(
+        (type) => `arn:${Aws.PARTITION}:ec2:${scope.region}:${Aws.ACCOUNT_ID}:${type}/*`,
+      ),
+      conditions: { StringEquals: { ...region, ...scope.taggedRequest.StringEquals } },
+    }),
+    statement({
+      // These requests authorize use of an existing VPC as well as
+      // creation of the new, separately tagged resource.
+      actions: ['ec2:CreateSubnet', 'ec2:CreateRouteTable', 'ec2:CreateSecurityGroup'],
+      resources: [`arn:${Aws.PARTITION}:ec2:${scope.region}:${Aws.ACCOUNT_ID}:vpc/*`],
+      conditions: { StringEquals: { ...region, ...scope.tagged.StringEquals } },
+    }),
+    statement({
+      actions: ['ec2:CreateTags'],
+      resources: ['vpc', 'subnet', 'route-table', 'security-group'].map(
+        (type) => `arn:${Aws.PARTITION}:ec2:${scope.region}:${Aws.ACCOUNT_ID}:${type}/*`,
+      ),
+      conditions: {
+        StringEquals: {
+          ...region,
+          ...scope.taggedRequest.StringEquals,
+          'ec2:CreateAction': [
+            'CreateVpc',
+            'CreateSubnet',
+            'CreateRouteTable',
+            'CreateSecurityGroup',
+          ],
+        },
+      },
+    }),
+    statement({
+      actions: [
+        'ec2:DeleteVpc',
+        'ec2:ModifyVpcAttribute',
+        'ec2:DeleteSubnet',
+        'ec2:ModifySubnetAttribute',
+        'ec2:DeleteRouteTable',
+        'ec2:AssociateRouteTable',
+        'ec2:DisassociateRouteTable',
+        'ec2:ReplaceRouteTableAssociation',
+        'ec2:DeleteSecurityGroup',
+        'ec2:AuthorizeSecurityGroupEgress',
+        'ec2:RevokeSecurityGroupEgress',
+        'ec2:CreateTags',
+        'ec2:DeleteTags',
+      ],
+      resources: ['*'],
+      conditions: { StringEquals: { ...region, ...scope.tagged.StringEquals } },
+    }),
+    statement({
+      actions: [
+        'lambda:CreateEventSourceMapping',
+        'lambda:UpdateEventSourceMapping',
+        'lambda:DeleteEventSourceMapping',
+        'lambda:GetEventSourceMapping',
+      ],
+      resources: ['*'],
+      conditions: { ArnEquals: { 'lambda:FunctionArn': [...scope.ownerMappingFunctions] } },
+    }),
+    statement({
+      actions: ['iam:CreateServiceLinkedRole'],
+      resources: [serviceRole],
+      conditions: { StringEquals: { 'iam:AWSServiceName': 'rds.amazonaws.com' } },
+    }),
+    statement({
+      actions: ['kms:DescribeKey', 'kms:CreateGrant', 'kms:Decrypt', 'kms:Encrypt'],
+      resources: ['*'],
+      conditions: { StringEquals: { 'kms:ViaService': `rds.${scope.region}.amazonaws.com` } },
+    }),
+  ];
+}
+
+function readCloudFrontParts(scope: StageScope, includeSid = true): iam.PolicyStatement {
   return statement({
-    sid: 'ReadCloudFrontParts',
+    ...(includeSid ? { sid: 'ReadCloudFrontParts' } : {}),
     actions: [
       'cloudfront:GetOriginAccessControl',
       'cloudfront:GetCachePolicy',
@@ -817,14 +979,14 @@ function apiPartsOf(scope: StageScope): string[] {
 }
 
 /** DNS for a custom domain: one zone, one record name, A and AAAA only. */
-function dnsStatements(scope: StageScope): iam.PolicyStatement[] {
+function dnsStatements(scope: StageScope, includeSid = true): iam.PolicyStatement[] {
   const domain = scope.access.domain;
   const P = Aws.PARTITION;
   const out: iam.PolicyStatement[] = [];
   if (domain?.certificateArn) {
     out.push(
       statement({
-        sid: 'StageCertificate',
+        ...(includeSid ? { sid: 'StageCertificate' } : {}),
         actions: ['acm:DescribeCertificate'],
         resources: [domain.certificateArn],
       }),
@@ -834,7 +996,7 @@ function dnsStatements(scope: StageScope): iam.PolicyStatement[] {
     const zone = `arn:${P}:route53:::hostedzone/${domain.hostedZone.id}`;
     out.push(
       statement({
-        sid: 'StageDnsRecords',
+        ...(includeSid ? { sid: 'StageDnsRecords' } : {}),
         actions: ['route53:ChangeResourceRecordSets'],
         resources: [zone],
         conditions: {
@@ -847,7 +1009,7 @@ function dnsStatements(scope: StageScope): iam.PolicyStatement[] {
         },
       }),
       statement({
-        sid: 'StageDnsRead',
+        ...(includeSid ? { sid: 'StageDnsRead' } : {}),
         actions: ['route53:GetHostedZone', 'route53:ListResourceRecordSets', 'route53:GetChange'],
         resources: [zone, `arn:${P}:route53:::change/*`],
       }),
@@ -864,7 +1026,8 @@ function dnsStatements(scope: StageScope): iam.PolicyStatement[] {
  * that is not the Lambda logging one or named for this stage, changes to the
  * guardrails or the deploy roles, long-lived credentials, and reading a
  * distribution's configuration (it holds the origin secret) by any role but
- * the execution role.
+ * the execution role. Optional statement IDs are omitted to keep room under
+ * IAM's managed policy character limit.
  */
 export function boundaryStatements(scope: StageScope): iam.PolicyStatement[] {
   const P = Aws.PARTITION;
@@ -872,7 +1035,6 @@ export function boundaryStatements(scope: StageScope): iam.PolicyStatement[] {
   const boundaryArn = `arn:${P}:iam::${A}:policy/${permissionsBoundaryName(scope.env)}`;
   return [
     statement({
-      sid: 'StageResources',
       actions: ['*'],
       resources: [
         ...scope.named,
@@ -882,6 +1044,7 @@ export function boundaryStatements(scope: StageScope): iam.PolicyStatement[] {
         ...scope.cloudFrontParts,
         ...scope.healthChecks,
         ...scope.secrets,
+        ...scope.ownerResources,
         ...(scope.pinned ? [scope.distribution, ...scope.apis, scope.apiTags] : apiPartsOf(scope)),
       ],
     }),
@@ -891,31 +1054,44 @@ export function boundaryStatements(scope: StageScope): iam.PolicyStatement[] {
           // Bootstrap only: the distribution and the API before their ids
           // are pinned.
           statement({
-            sid: 'TaggedForStage',
             actions: ['cloudfront:*', 'apigateway:*'],
             resources: ['*'],
             conditions: scope.tagged,
           }),
           statement({
-            sid: 'CreateTaggedForStage',
             actions: ['cloudfront:CreateDistribution', 'cloudfront:TagResource', 'apigateway:POST'],
             resources: ['*'],
             conditions: scope.taggedRequest,
           }),
         ]),
-    statement({ sid: 'ListAndCreate', actions: LIST_AND_CREATE, resources: ['*'] }),
-    ...(scope.pinned ? [readCloudFrontParts(scope)] : []),
+    // GetMetricData has no resource-level scope. The API policy selects
+    // us-east-1 and the dashboard queries the configured distribution.
+    statement({
+      actions: [...LIST_AND_CREATE, 'cloudwatch:GetMetricData'],
+      resources: ['*'],
+    }),
+    ...(scope.pinned ? [readCloudFrontParts(scope, false)] : []),
+    // The API policy grants one view in us-east-1 when cost is enabled.
+    statement({
+      actions: ['ce:GetCostAndUsage'],
+      resources: [`arn:${P}:billing::${A}:billingview/*`],
+    }),
+    // The execution role's identity policy scopes the owner provisioning
+    // actions. Application roles cannot use this boundary statement.
+    statement({
+      actions: ['ec2:*', 'iam:CreateServiceLinkedRole', 'lambda:*', 'rds:*', 'sqs:*'],
+      resources: ['*'],
+      conditions: { ArnEquals: { 'aws:PrincipalArn': scope.execRoleArn } },
+    }),
     // The site deploy helper and Lambda read build output from the CDK
     // bootstrap bucket.
     statement({
-      sid: 'ReadStagedCode',
       actions: ['s3:GetObject*', 's3:GetBucket*', 's3:List*'],
       resources: [scope.assets, `${scope.assets}/*`],
     }),
     // The DynamoDB key (the table) and the SSM key (the X keys), only
     // through those services.
     statement({
-      sid: 'ServiceKeys',
       actions: ['kms:DescribeKey', 'kms:CreateGrant', 'kms:Decrypt', 'kms:Encrypt'],
       resources: ['*'],
       conditions: {
@@ -923,22 +1099,21 @@ export function boundaryStatements(scope: StageScope): iam.PolicyStatement[] {
           'kms:ViaService': [
             `dynamodb.${scope.region}.amazonaws.com`,
             `ssm.${scope.region}.amazonaws.com`,
+            `rds.${scope.region}.amazonaws.com`,
           ],
         },
       },
     }),
-    ...dnsStatements(scope),
+    ...dnsStatements(scope, false),
 
     // Denies -------------------------------------------------------------
     statement({
-      sid: 'NewRolesKeepThisBoundary',
       effect: iam.Effect.DENY,
       actions: ['iam:CreateRole', 'iam:PutRolePermissionsBoundary'],
       resources: ['*'],
       conditions: { StringNotEquals: { 'iam:PermissionsBoundary': boundaryArn } },
     }),
     statement({
-      sid: 'NoBoundaryRemoval',
       effect: iam.Effect.DENY,
       actions: ['iam:DeleteRolePermissionsBoundary'],
       resources: ['*'],
@@ -946,7 +1121,6 @@ export function boundaryStatements(scope: StageScope): iam.PolicyStatement[] {
     // No AdministratorAccess or any other broad managed policy: only the
     // Lambda logging policy CDK uses, or a policy named for this stage.
     statement({
-      sid: 'OnlyStagePoliciesAttached',
       effect: iam.Effect.DENY,
       actions: ['iam:AttachRolePolicy'],
       resources: ['*'],
@@ -955,7 +1129,6 @@ export function boundaryStatements(scope: StageScope): iam.PolicyStatement[] {
       },
     }),
     statement({
-      sid: 'NoGuardrailChanges',
       effect: iam.Effect.DENY,
       actions: [
         'iam:CreatePolicyVersion',
@@ -968,7 +1141,6 @@ export function boundaryStatements(scope: StageScope): iam.PolicyStatement[] {
       resources: [`arn:${P}:iam::${A}:policy/longtweet-*`],
     }),
     statement({
-      sid: 'NoDeployAccessChanges',
       effect: iam.Effect.DENY,
       actions: ['iam:*'],
       resources: [
@@ -977,7 +1149,6 @@ export function boundaryStatements(scope: StageScope): iam.PolicyStatement[] {
       ],
     }),
     statement({
-      sid: 'NoLongLivedCredentials',
       effect: iam.Effect.DENY,
       actions: [
         'iam:CreateUser',
@@ -993,7 +1164,6 @@ export function boundaryStatements(scope: StageScope): iam.PolicyStatement[] {
     // which is the origin secret. Only the execution role, which deploys
     // the distribution, may read it.
     statement({
-      sid: 'OriginSecretOnlyForDeploys',
       effect: iam.Effect.DENY,
       actions: [
         'cloudfront:GetDistribution',
@@ -1028,7 +1198,9 @@ export function deployAccessSynthesizer(stage: string): DefaultStackSynthesizer 
 export function applyDeployGuardrails(stack: Stack, stage: string): void {
   if (!(DEPLOY_ACCESS_STAGES as readonly string[]).includes(stage)) return;
   // The execution policy and the boundary scope tagged resources by this.
-  Tags.of(stack).add(STAGE_TAG_KEY, stage);
+  Tags.of(stack).add(STAGE_TAG_KEY, stage, {
+    excludeResourceTypes: ['aws:cdk:stack', 'AWS::Lambda::EventSourceMapping'],
+  });
   iam.PermissionsBoundary.of(stack).apply(
     iam.ManagedPolicy.fromManagedPolicyName(
       stack,
