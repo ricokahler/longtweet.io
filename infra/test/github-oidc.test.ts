@@ -464,6 +464,21 @@ describe('GitHubOidcStack', () => {
     });
   });
 
+  it('limits production Aurora final snapshots to the owner cluster', () => {
+    const deployment = (env: string) =>
+      managedPolicy(synthStage(env), cfnExecutionPolicyName(env, 3))
+        .filter((s) => actions(s).includes('rds:DeleteDBCluster'))
+        .flatMap(resources);
+
+    expect(deployment('production')).toEqual([
+      `arn:aws:rds:us-east-1:${ACCOUNT}:*:longtweet-production-owner*`,
+      `arn:aws:rds:us-east-1:${ACCOUNT}:cluster-snapshot:longtweet-production-snapshot-ownerdatabase*`,
+    ]);
+    expect(deployment('staging')).toEqual([
+      `arn:aws:rds:us-east-1:${ACCOUNT}:*:longtweet-staging-owner*`,
+    ]);
+  });
+
   describe('permissions boundary', () => {
     const pinned = boundary(synthStage('production', { domain: DOMAIN, pins: PINS }), 'production');
 

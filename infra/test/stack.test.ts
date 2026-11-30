@@ -964,6 +964,8 @@ describe('owner database isolation', () => {
     });
     template.hasResourceProperties('AWS::Lambda::EventSourceMapping', {
       StartingPosition: 'TRIM_HORIZON',
+      BisectBatchOnFunctionError: true,
+      MaximumRetryAttempts: 10,
       DestinationConfig: { OnFailure: { Destination: Match.anyValue() } },
     });
     template.hasResourceProperties('AWS::Lambda::EventSourceMapping', {
@@ -981,7 +983,8 @@ describe('owner database isolation', () => {
     expect(owner.every((fn) => fn.Properties.VpcConfig === undefined)).toBe(true);
 
     synth(stageConfig('production')).template.hasResource('AWS::RDS::DBCluster', {
-      DeletionPolicy: 'Retain',
+      DeletionPolicy: 'Snapshot',
+      UpdateReplacePolicy: 'Snapshot',
       Properties: { DeletionProtection: true, BackupRetentionPeriod: 14, StorageEncrypted: true },
     });
   });
@@ -998,6 +1001,12 @@ describe('owner database isolation', () => {
     const publicId = stack.getLogicalId(stack.fn.node.defaultChild as never);
     const ownerId = stack.getLogicalId(stack.admin.node.defaultChild as never);
     const cdnId = stack.getLogicalId(stack.distribution.node.defaultChild as never);
+    const secretId = Object.entries(resources).find(
+      ([, item]) =>
+        item.Type === 'AWS::SecretsManager::Secret' &&
+        item.Properties.Name === 'LongTweet-staging-owner-database',
+    )?.[0];
+    if (!secretId) throw new Error('Missing owner Data API secret');
     const routes = Object.entries(resources).filter(
       ([, item]) => item.Type === 'AWS::ApiGatewayV2::Route',
     );
@@ -1026,8 +1035,8 @@ describe('owner database isolation', () => {
       }
     }
     for (const id of [cdnId, publicId, defaultRoute]) visit(id);
-    for (const id of [clusterId, queueId, ownerId]) expect(seen).not.toContain(id);
-    expect(json(resources[publicId]?.Properties)).not.toContain('OWNER_CLUSTER_ARN');
+    for (const id of [clusterId, queueId, ownerId, secretId]) expect(seen).not.toContain(id);
+    expect(json(resources[publicId]?.Properties)).not.toMatch(/OWNER_(CLUSTER|SECRET)_ARN/);
     expect(routes.map(([, resource]) => resource.Properties.RouteKey)).toEqual(
       expect.arrayContaining(['ANY /api/admin/{proxy+}', 'ANY /api/admin-auth/{proxy+}']),
     );

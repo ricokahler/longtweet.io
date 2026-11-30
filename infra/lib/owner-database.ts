@@ -117,7 +117,11 @@ export class OwnerDatabase extends Construct {
       allowAllOutbound: false,
       description: 'Owner database uses the RDS Data API',
     });
-    const removal = production || !destroy ? RemovalPolicy.RETAIN : RemovalPolicy.DESTROY;
+    const removal = production
+      ? RemovalPolicy.SNAPSHOT
+      : destroy
+        ? RemovalPolicy.DESTROY
+        : RemovalPolicy.RETAIN;
     this.cluster = new rds.DatabaseCluster(this, 'Cluster', {
       engine: rds.DatabaseClusterEngine.auroraPostgres({
         version: rds.AuroraPostgresEngineVersion.VER_16_13,
@@ -146,7 +150,7 @@ export class OwnerDatabase extends Construct {
     });
     const secret = this.cluster.secret;
     if (!secret) throw new Error('Expected the owner database secret');
-    secret.applyRemovalPolicy(removal);
+    secret.applyRemovalPolicy(removal === RemovalPolicy.SNAPSHOT ? RemovalPolicy.RETAIN : removal);
     this.connection = {
       OWNER_CLUSTER_ARN: this.cluster.clusterArn,
       OWNER_SECRET_ARN: secret.secretArn,
@@ -244,6 +248,7 @@ export class OwnerDatabase extends Construct {
         startingPosition: lambda.StartingPosition.TRIM_HORIZON,
         batchSize: 100,
         bisectBatchOnError: true,
+        retryAttempts: 10,
         onFailure: new sources.SqsDlq(relayDLQ),
         filters: [
           lambda.FilterCriteria.filter({ dynamodb: { Keys: { pk: { S: ['posts', 'users'] } } } }),

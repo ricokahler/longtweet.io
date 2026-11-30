@@ -458,6 +458,7 @@ export interface StageScope {
   readonly healthChecks: readonly string[];
   readonly secrets: readonly string[];
   readonly ownerResources: readonly [cluster: string, queues: string];
+  readonly ownerFinalSnapshot?: string;
   readonly ownerFunctions: string;
   /** Exact ARN when pinned, otherwise every distribution (tag-conditioned). */
   readonly distribution: string;
@@ -532,6 +533,11 @@ export function stageScope(options: {
       `arn:${P}:rds:${region}:${A}:*:${lower}-owner*`,
       `arn:${P}:sqs:${region}:${A}:${stack}-owner-*`,
     ],
+    ownerFinalSnapshot:
+      env === 'production'
+        ? // CloudFormation adds "snapshot-" before the cluster's logical ID.
+          `arn:${P}:rds:${region}:${A}:cluster-snapshot:${lower}-snapshot-ownerdatabase*`
+        : undefined,
     ownerFunctions: `arn:${P}:lambda:${region}:${A}:function:${stack}-Owner*`,
     distribution: `${cf}distribution/${pins ? pins.distributionId : '*'}`,
     apiCollection,
@@ -812,7 +818,6 @@ function ownerExecution(scope: StageScope): iam.PolicyStatement[] {
       actions: [
         'rds:CreateDBCluster',
         'rds:ModifyDBCluster',
-        'rds:DeleteDBCluster',
         'rds:CreateDBInstance',
         'rds:ModifyDBInstance',
         'rds:DeleteDBInstance',
@@ -826,6 +831,13 @@ function ownerExecution(scope: StageScope): iam.PolicyStatement[] {
         'rds:DisableHttpEndpoint',
       ],
       resources: [scope.ownerResources[0]],
+    }),
+    statement({
+      actions: ['rds:DeleteDBCluster'],
+      resources: [
+        scope.ownerResources[0],
+        ...(scope.ownerFinalSnapshot ? [scope.ownerFinalSnapshot] : []),
+      ],
     }),
     statement({
       actions: [

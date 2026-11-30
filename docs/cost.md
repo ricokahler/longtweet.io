@@ -53,7 +53,7 @@ The public-site tables below use the November 29 baseline. Add the owner databas
 | Storage I/O                      | 100,000 I/Os                                       |            $0.02 |
 | **Aurora and Data API subtotal** |                                                    |  **About $0.84** |
 
-The database secret and the enrollment secret add $0.40 each per stage-month before request charges. Queue operations, stream reads, Lambda, alarms, logs, backup storage above the allowance, and optional Cost Explorer calls are outside the subtotal. Nearby wakes can share an active window. Sustained ingest can keep the writer active, and larger queries can use more than 0.5 ACU. Use observed `ServerlessDatabaseCapacity` to refine the estimate after deployment. [Secrets Manager pricing](https://aws.amazon.com/secrets-manager/pricing/)
+At zero ACUs, 1 GB of Aurora storage and the Data API secret together cost an estimated $0.50 per stage-month at list price before requests and any excess backup storage. The separate enrollment secret costs $0.40 per stage-month. Queue operations, stream reads, Lambda, alarms, logs, backup storage above the allowance, and optional Cost Explorer calls are outside the subtotal. Nearby wakes can share an active window. Sustained ingest can keep the writer active, and larger queries can use more than 0.5 ACU. Use observed `ServerlessDatabaseCapacity` to refine the estimate after deployment. [Secrets Manager pricing](https://aws.amazon.com/secrets-manager/pricing/)
 
 ## Prices used
 
