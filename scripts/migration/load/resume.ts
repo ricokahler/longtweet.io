@@ -63,7 +63,7 @@ export function confirmedPosts(entries: JournalEntry[]) {
   for (const entry of entries) {
     if (entry.unitKind !== 'post' || entry.status !== 'done') continue;
     let post = posts.get(entry.unit);
-    if (!post) posts.set(entry.unit, (post = new Map()));
+    if (!post) posts.set(entry.unit, (post = new Map<string, JournalEntry>()));
     post.set(`${entry.store}:${entry.key}`, entry);
   }
   return posts;
