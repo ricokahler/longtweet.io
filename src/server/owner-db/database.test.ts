@@ -242,7 +242,14 @@ it('serves and deletes public posts during outages and replays a deletion after 
     tableName: 'test-relay-fallback',
     now: () => journalTime,
   });
-  const relay = relayHandler(enqueue, fallback);
+  const pendingReports: boolean[] = [];
+  const relayOptions = {
+    now: () => journalTime,
+    reportPending: (pending: boolean) => {
+      pendingReports.push(pending);
+    },
+  };
+  const relay = relayHandler(enqueue, fallback, relayOptions);
   const call = (method: string, route: string, body?: unknown, token?: string) =>
     fetch(site + route, {
       method,
@@ -304,16 +311,28 @@ it('serves and deletes public posts during outages and replays a deletion after 
     await relay({ Records: [deleted] });
     expect(queue).toEqual([]);
     expect((await fallback.listPage('owner-relay/', { limit: 5 })).keys).toHaveLength(1);
+    const expiresAt = clock() + 14 * 24 * 60 * 60_000;
+    expect([...journal.items.values()].map((item) => item.ttl?.N)).toEqual([
+      String(expiresAt / 1000),
+    ]);
+    journalTime += 60 * 60_000;
+    await relay({ Records: [deleted] });
+    expect([...journal.items.values()].map((item) => item.ttl?.N)).toEqual([
+      String(expiresAt / 1000),
+    ]);
     await expect(relay({ replay: true })).rejects.toThrow('Queue unavailable');
+    expect(pendingReports).toEqual([true]);
 
     // A fresh invocation can replay the metadata without the source shard.
-    journalTime += 25 * 60 * 60_000;
+    journalTime = clock() + 25 * 60 * 60_000;
     queueAvailable = true;
-    await relayHandler(enqueue, fallback)({ replay: true });
+    await relayHandler(enqueue, fallback, relayOptions)({ replay: true });
     const deletion = streamEvents(deleted).find(({ kind }) => kind === 'post_deleted');
     expect(deletion).toBeDefined();
     expect(queue.map(({ body }) => JSON.parse(body) as unknown)).toContainEqual(deletion);
     expect((await fallback.listPage('owner-relay/', { limit: 5 })).keys).toEqual([]);
+    await relay({ replay: true });
+    expect(pendingReports).toEqual([true, true, false]);
     await relay({
       Records: [
         ...publications,

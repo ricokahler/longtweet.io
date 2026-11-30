@@ -587,10 +587,10 @@ describe('monitorStack on the real app stack', () => {
     const template = Template.fromStack(stack);
 
     // Staging leaves the Route 53 health checks off to stay nearly free.
-    // The owner intake and relay each add their own dead-letter alarm.
+    // The owner relay adds a backlog alarm alongside the two dead-letter alarms.
     template.resourceCountIs(
       'AWS::CloudWatch::Alarm',
-      ALARM_IDS.length - HEALTH_ALARM_IDS.length + 2,
+      ALARM_IDS.length - HEALTH_ALARM_IDS.length + 3,
     );
     for (const component of ['ingest', 'stream']) {
       template.hasResourceProperties('AWS::CloudWatch::Alarm', {
@@ -599,6 +599,21 @@ describe('monitorStack on the real app stack', () => {
         OKActions: [Match.anyValue()],
       });
     }
+    const topic = template.getResourceId('AWS::SNS::Topic', {
+      Properties: { TopicName: 'LongTweet-staging-alarms' },
+    });
+    template.hasResourceProperties('AWS::CloudWatch::Alarm', {
+      AlarmName: 'LongTweet-staging-owner-relay-fallback-pending',
+      MetricName: 'OwnerRelayFallbackPending',
+      Namespace: 'LongTweet/staging',
+      Period: 300,
+      EvaluationPeriods: 3,
+      DatapointsToAlarm: 2,
+      Threshold: 1,
+      TreatMissingData: 'breaching',
+      AlarmActions: [{ Ref: topic }],
+      OKActions: [{ Ref: topic }],
+    });
     template.resourceCountIs('AWS::Route53::HealthCheck', 0);
     // The real function's 15 s timeout drives the duration alarm.
     const timeout = stack.fn.timeout?.toMilliseconds() ?? 0;
@@ -635,7 +650,7 @@ describe('monitorStack on the real app stack', () => {
     });
     const template = Template.fromStack(stack);
     template.resourceCountIs('AWS::Route53::HealthCheck', 2);
-    template.resourceCountIs('AWS::CloudWatch::Alarm', ALARM_IDS.length + 2);
+    template.resourceCountIs('AWS::CloudWatch::Alarm', ALARM_IDS.length + 3);
   });
 });
 

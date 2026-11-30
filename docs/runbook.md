@@ -334,7 +334,7 @@ CloudFormation applies the numbered SQL migrations in `src/server/owner-db/migra
 
 Staging keeps seven backup days and production keeps 14. Production deletion protection stays enabled, and stack removal retains the cluster and its three database secrets. CloudFormation has a snapshot policy for replacement. Take a final snapshot before any intentional deletion of a retained cluster. Staging and development remove the cluster and database secrets on stack removal.
 
-The relay forwards content event metadata and stream identity to the ingest queue. If SQS cannot confirm delivery, the relay saves the projected batch in the stage's private `LongTweet-<stage>-owner-relay-fallback` DynamoDB table before acknowledging the stream batch. The replay rule runs every five minutes and removes a saved batch only after SQS accepts it. Saved events include deletions and have no TTL. The PostgreSQL writer deduplicates replays by record key, stream sequence and event kind, so sending a batch again after an uncertain response is safe.
+The relay forwards content event metadata and stream identity to the ingest queue. If SQS cannot confirm delivery, the relay saves the projected batch in the stage's private `LongTweet-<stage>-owner-relay-fallback` DynamoDB table before acknowledging the stream batch. The replay rule runs every five minutes and removes a saved batch only after SQS accepts it. Saved events include deletions and expire 14 days after the first write. The PostgreSQL writer deduplicates replays by record key, stream sequence and event kind, so sending a batch again after an uncertain response is safe.
 
 If both SQS and the fallback write fail, Lambda splits failed stream batches and retries up to ten times or until the record is 12 hours old. Both DLQ alarms notify the stage's alarms topic. The PostgreSQL transaction updates posts, authors and daily rollups together. The ingest queue retains messages for up to 14 days and retries database failures.
 
@@ -364,6 +364,14 @@ The local server uses its file-based fixture store for the owner dashboard.
 ## Alarms
 
 Every alarm emails `LongTweet-<stage>-alarms` when it fires and again when it clears. For the traffic alarms, missing data (no traffic) never fires an alarm; for the two health checks (stages with `healthChecks` on, production by default), missing data counts as failing.
+
+### owner-relay-fallback-pending
+
+The replay check found undelivered events or missed its report in two of three five-minute periods. A pending batch can include deletions. Find the earliest `ttl` value among pending rows in the stage's fallback table and drain the backlog before that time. Replay skips expired rows even while DynamoDB's TTL cleanup is pending.
+
+1. Check the `OwnerStream` Lambda logs and the `LongTweet-<stage>-owner-relay-replay` rule. Restore the scheduled invocation or the relay's ability to send to `LongTweet-<stage>-owner-ingest`.
+2. Let the rule replay every five minutes, or invoke `OwnerStream` with `{"replay":true}` repeatedly for a large backlog. Each run attempts up to 20 saved batches. Check for a successful run that reports `pending: false`.
+3. Check the ingest queue and its DLQ after the fallback drains. Use [Restore and replay](#restore-and-replay) for ingest failures or events already past their recovery window.
 
 ### site-health-check
 

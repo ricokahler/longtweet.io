@@ -17,6 +17,9 @@ import * as secrets from 'aws-cdk-lib/aws-secretsmanager';
 import * as sqs from 'aws-cdk-lib/aws-sqs';
 import { Provider } from 'aws-cdk-lib/custom-resources';
 import { Construct } from 'constructs';
+import { TTL_ATTRIBUTE } from '../../src/server/adapters/dynamodb';
+import { RELAY_FALLBACK_PENDING_METRIC } from '../../src/server/owner-db/queue';
+import { RUNBOOK_URL } from './monitoring';
 
 const ROOT = fileURLToPath(new URL('../../', import.meta.url));
 const SOURCE = 'src/server/owner-db';
@@ -306,12 +309,14 @@ export class OwnerDatabase extends Construct {
         { attributeName: 'sk', keyType: 'RANGE' },
       ],
       billingMode: 'PAY_PER_REQUEST',
+      timeToLiveSpecification: { attributeName: TTL_ATTRIBUTE, enabled: true },
     });
     relayFallback.applyRemovalPolicy(removal);
     const relay = ownerFunction(this, 'OwnerStream', stage, `${SOURCE}/queue.ts`, {
       environment: {
         OWNER_INGEST_QUEUE_URL: this.queue.queueUrl,
         OWNER_RELAY_TABLE_NAME: relayFallback.ref,
+        STAGE: stage,
       },
     });
     relay.addToRolePolicy(
@@ -349,6 +354,23 @@ export class OwnerDatabase extends Construct {
         }),
       ],
     });
+    this.alarms.push(
+      new cloudwatch.Alarm(this, 'RelayFallbackPending', {
+        alarmName: `${prefix}-owner-relay-fallback-pending`,
+        alarmDescription: `Owner relay has undelivered events or stopped reporting. ${RUNBOOK_URL}#owner-relay-fallback-pending`,
+        metric: new cloudwatch.Metric({
+          namespace: `LongTweet/${stage}`,
+          metricName: RELAY_FALLBACK_PENDING_METRIC,
+          period: Duration.minutes(5),
+          statistic: 'Maximum',
+        }),
+        threshold: 1,
+        evaluationPeriods: 3,
+        datapointsToAlarm: 2,
+        comparisonOperator: cloudwatch.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
+        treatMissingData: cloudwatch.TreatMissingData.BREACHING,
+      }),
+    );
     const ingest = ownerFunction(this, 'OwnerIngest', stage, `${SOURCE}/ingest.ts`, {
       environment: ingestConnection,
     });

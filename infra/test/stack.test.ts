@@ -989,7 +989,7 @@ describe('owner database isolation', () => {
     template.hasResourceProperties('AWS::DynamoDB::Table', {
       TableName: 'LongTweet-staging-owner-relay-fallback',
       BillingMode: 'PAY_PER_REQUEST',
-      TimeToLiveSpecification: Match.absent(),
+      TimeToLiveSpecification: { AttributeName: 'ttl', Enabled: true },
     });
     template.hasResourceProperties('AWS::Events::Rule', {
       Name: 'LongTweet-staging-owner-relay-replay',
