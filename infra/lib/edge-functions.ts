@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { transformSync } from 'esbuild';
+import { CDN_VIEWER_IP_HEADER } from '../../src/shared/constants';
 
 // Builds the CloudFront Functions (cloudfront-js-2.0) from the shared routing
 // module, so the edge and the local dev server route requests the same way.
@@ -52,6 +53,10 @@ var NOT_FOUND_HTML = ${JSON.stringify(notFoundHtml)};
 function handler(event) {
   var request = event.request;
   var route = routeRequest(request.uri);
+  if (route.kind === 'api' && request.uri.indexOf('/api/') === 0) {
+    request.headers['${CDN_VIEWER_IP_HEADER}'] = { value: event.viewer.ip };
+    return request;
+  }
   if (route.kind === 'redirect') {
     return {
       statusCode: 301,
@@ -90,6 +95,9 @@ function handler(event) {
   var isPost = uri.indexOf('/' + POSTS_PREFIX) === 0 || routeRequest(uri).kind === 'post';
   if (isPost || isAdminPath(uri) || uri === '/' + ADMIN_INDEX_KEY) {
     response.headers['x-robots-tag'] = { value: 'noindex, nofollow' };
+  }
+  if (isAdminPath(uri) || uri === '/' + ADMIN_INDEX_KEY) {
+    response.headers['cache-control'] = { value: 'no-store' };
   }
   return response;
 }

@@ -18,7 +18,6 @@ type Operation = {
   absent?: true;
   remove?: true;
   expiresAt?: number;
-  ifVersion?: string;
   version?: string;
 };
 
@@ -43,23 +42,6 @@ export class PostgresOwnerStore implements AdminStore {
 
   async set<T>(key: string, value: T, options?: KvSetOptions): Promise<void> {
     await this.apply([{ key, value, expiresAt: options?.expiresAt, version: newVersion() }]);
-  }
-
-  async setIfVersion<T>(
-    key: string,
-    value: T,
-    version: string,
-    options?: KvSetOptions,
-  ): Promise<boolean> {
-    return (
-      await this.apply([
-        { key, value, ifVersion: version, expiresAt: options?.expiresAt, version: newVersion() },
-      ])
-    ).ok;
-  }
-
-  async delete(key: string): Promise<void> {
-    await this.apply([{ key, remove: true }]);
   }
 
   take<T>(key: string): Promise<T | null> {

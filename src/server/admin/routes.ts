@@ -2,12 +2,14 @@ import { timingSafeEqual } from 'node:crypto';
 import type { AuthenticationResponseJSON, RegistrationResponseJSON } from '@simplewebauthn/server';
 import { Hono, type Context } from 'hono';
 import { bodyLimit } from 'hono/body-limit';
-import { ORIGIN_SECRET_HEADER } from '../../shared/constants';
+import { setCookie } from 'hono/cookie';
+import { parse as parseCookie } from 'hono/utils/cookie';
+import { ADMIN_SESSION_COOKIE, ORIGIN_SECRET_HEADER } from '../../shared/constants';
 import type { KvTransactOp } from '../adapters/types';
 import { ApiError } from '../errors';
 import { newSecret, sha256Hex } from '../ids';
 import type { RateLimiter } from '../rate-limit';
-import { databaseResuming } from '../owner-db/data';
+import { databaseResuming, DB_QUERY_TIMEOUT_MS, dbRequestDeadline } from '../owner-db/data';
 import type { ContentStats } from './content';
 import type { AdminMetrics } from './metrics';
 import {
@@ -16,6 +18,8 @@ import {
   createAdminSession,
   isSecret,
   resolveAdminSession,
+  renewAdminSession,
+  sessionTiming,
   type AdminSession,
   type AdminStore,
   type Owner,
@@ -28,7 +32,7 @@ interface Challenge {
   kind: Ceremony;
   expected: string;
   generation: string | null;
-  sessionKey?: string;
+  sessionId?: string;
   enrollmentHash?: string;
   userId?: string;
 }
@@ -53,6 +57,21 @@ type Env = { Variables: { admin: AdminSession } };
 const denied = () => new ApiError(401, 'invalid_credentials');
 const enrollmentKey = (digest: string) => `admin-enrollment-used/${digest}`;
 const challengeKey = (id: string) => `admin-challenges/${sha256Hex(id)}`;
+const unauthorized = () => new ApiError(401, 'unauthorized');
+
+function sessionCookie(c: Context<Env>, token: string, maxAge: number) {
+  setCookie(c, ADMIN_SESSION_COOKIE, token, {
+    httpOnly: true,
+    secure: true,
+    sameSite: 'Strict',
+    path: '/',
+    maxAge,
+  });
+}
+
+function sessionInfo({ value, owner }: Pick<AdminSession, 'value' | 'owner'>) {
+  return { count: owner.keys.length, limit: MAX_PASSKEYS, ...sessionTiming(value) };
+}
 
 function object(value: unknown): Record<string, unknown> | null {
   return value && typeof value === 'object' && !Array.isArray(value)
@@ -85,7 +104,7 @@ export function createAdminApp({ kv, config, rateLimiter, ip, now, originSecret 
       )
     )
       throw new ApiError(403, 'forbidden');
-    await next();
+    await dbRequestDeadline.run(AbortSignal.timeout(DB_QUERY_TIMEOUT_MS), next);
   });
   app.onError((error, c) => {
     if (databaseResuming(error)) {
@@ -134,7 +153,7 @@ export function createAdminApp({ kv, config, rateLimiter, ip, now, originSecret 
     if (
       !saved ||
       saved.kind !== kind ||
-      saved.sessionKey !== session?.key ||
+      saved.sessionId !== session?.value.id ||
       (session && saved.generation !== session.owner.generation)
     ) {
       throw denied();
@@ -169,7 +188,7 @@ export function createAdminApp({ kv, config, rateLimiter, ip, now, originSecret 
       kind,
       expected: options.challenge,
       generation: owner?.generation ?? null,
-      sessionKey: session?.key,
+      sessionId: session?.value.id,
     });
     return { id, options };
   }
@@ -225,7 +244,7 @@ export function createAdminApp({ kv, config, rateLimiter, ip, now, originSecret 
       kind,
       expected: registration.challenge,
       generation,
-      sessionKey: session?.key,
+      sessionId: session?.value.id,
       enrollmentHash,
       userId,
     });
@@ -284,17 +303,9 @@ export function createAdminApp({ kv, config, rateLimiter, ip, now, originSecret 
     }
   }
 
-  app.use('/api/admin/*', async (c, next) => {
-    const session = await resolveAdminSession(kv, c.req.header('Authorization'), now);
-    if (!session) throw new ApiError(401, 'unauthorized');
-    c.set('admin', session);
-    c.header('X-Admin-Session-Expires-At', String(session.value.expiresAt));
-    await next();
-  });
-
   for (const path of ['/api/admin/*', '/api/admin-auth/*']) {
     app.use(path, async (c, next) => {
-      if (c.req.method === 'POST' && c.req.header('Origin') !== origin) {
+      if (!['GET', 'HEAD', 'OPTIONS'].includes(c.req.method) && c.req.header('Origin') !== origin) {
         throw new ApiError(400, 'bad_request');
       }
       await next();
@@ -307,6 +318,15 @@ export function createAdminApp({ kv, config, rateLimiter, ip, now, originSecret 
       }),
     );
   }
+  app.use('/api/admin/*', async (c, next) => {
+    const token = parseCookie(c.req.header('Cookie') ?? '', ADMIN_SESSION_COOKIE)[
+      ADMIN_SESSION_COOKIE
+    ];
+    const session = await resolveAdminSession(kv, token, now);
+    if (!session) throw unauthorized();
+    c.set('admin', session);
+    await next();
+  });
 
   app.post('/api/admin-auth/sign-in/options', async (c) => {
     await limited(c);
@@ -315,7 +335,9 @@ export function createAdminApp({ kv, config, rateLimiter, ip, now, originSecret 
   app.post('/api/admin-auth/sign-in/verify', async (c) => {
     await limited(c);
     const owner = await checkedAuthentication(await json(c), 'sign-in');
-    return c.json(await createAdminSession(kv, owner, now()));
+    const session = await createAdminSession(kv, owner, now());
+    sessionCookie(c, session.token, Math.floor((session.value.expiresAt - now()) / 1000));
+    return c.json(sessionInfo(session));
   });
   app.post('/api/admin-auth/enroll/options', async (c) => {
     await limited(c);
@@ -338,16 +360,22 @@ export function createAdminApp({ kv, config, rateLimiter, ip, now, originSecret 
     return c.json({ ok: true });
   });
 
-  app.get('/api/admin/session', (c) => {
+  app.get('/api/admin/session', (c) => c.json(sessionInfo(c.get('admin'))));
+  app.post('/api/admin/session/renew', async (c) => {
     const session = c.get('admin');
-    return c.json({
-      count: session.owner.keys.length,
-      limit: MAX_PASSKEYS,
-      expiresAt: session.value.expiresAt,
-    });
+    const renewed = await renewAdminSession(kv, session, now());
+    if (!renewed) throw unauthorized();
+    if (renewed.token) {
+      sessionCookie(c, renewed.token, Math.floor((renewed.value.expiresAt - now()) / 1000));
+    }
+    return c.json(sessionInfo({ ...session, value: renewed.value }));
   });
   app.post('/api/admin/sign-out', async (c) => {
-    await kv.delete(c.get('admin').key);
+    const session = c.get('admin');
+    if (!(await kv.transact([{ delete: session.key, ifValue: session.value }])).ok) {
+      throw unauthorized();
+    }
+    sessionCookie(c, '', 0);
     return c.body(null, 204);
   });
   app.post('/api/admin/passkeys/options', async (c) => {

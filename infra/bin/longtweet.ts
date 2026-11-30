@@ -42,7 +42,6 @@ const stack = new LongTweetStack(app, stackName(stage), {
   // metrics live. The account comes from the CDK CLI's credentials; without
   // them (CI) the stack synthesizes account-agnostic.
   env: { account: process.env.CDK_DEFAULT_ACCOUNT, region: DEPLOY_REGION },
-  tags: { project: 'longtweet', stage },
   monitoring: monitorStack,
   // Staging and production deploy through their own scoped roles, with a
   // permissions boundary on every role (see infra/lib/github-oidc-stack.ts).

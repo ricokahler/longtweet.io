@@ -357,7 +357,11 @@ describe('GitHubOidcStack', () => {
       }
       // Only the secrets (matched by name as well) still use the tag.
       const tagScoped = policy.filter((s) => /aws:(Request|Resource)Tag/.test(json(s.Condition)));
-      expect(tagScoped.map((s) => s.Sid)).toEqual(['CreateStageSecrets', 'StageSecrets']);
+      expect(tagScoped.map((s) => s.Sid)).toEqual([
+        'CreateStageSecrets',
+        'StageSecrets',
+        'ResolveDynamicSecrets',
+      ]);
     });
 
     it('reaches the secrets only by name and by the stage tag', () => {
@@ -371,7 +375,7 @@ describe('GitHubOidcStack', () => {
       });
       const use = statement(policy, 'StageSecrets');
       expect(resources(use)).toEqual(names);
-      expect(actions(use)).toContain('secretsmanager:GetSecretValue');
+      expect(actions(use)).not.toContain('secretsmanager:GetSecretValue');
       expect(use.Condition).toEqual({
         StringEquals: { [`aws:ResourceTag/${STAGE_TAG_KEY}`]: 'production' },
       });
@@ -382,7 +386,11 @@ describe('GitHubOidcStack', () => {
             /^secretsmanager:(Get|\*)|^\*$/.test(a) && a !== 'secretsmanager:GetRandomPassword',
         ),
       );
-      expect(readers.map((s) => s.Sid)).toEqual(['StageSecrets']);
+      expect(readers.map((s) => s.Sid)).toEqual(['ResolveDynamicSecrets']);
+      expect(resources(statement(readers, 'ResolveDynamicSecrets'))).toEqual([
+        `arn:aws:secretsmanager:us-east-1:${ACCOUNT}:secret:OriginSecret*`,
+        `arn:aws:secretsmanager:us-east-1:${ACCOUNT}:secret:LongTweet-production-owner-database-*`,
+      ]);
     });
 
     it('reads a distribution configuration (the origin secret) only for this distribution', () => {
@@ -477,6 +485,20 @@ describe('GitHubOidcStack', () => {
     expect(deployment('staging')).toEqual([
       `arn:aws:rds:us-east-1:${ACCOUNT}:*:longtweet-staging-owner*`,
     ]);
+  });
+
+  it('cannot stage-tag an unrelated event source mapping', () => {
+    const part = managedPolicy(synthStage('staging'), cfnExecutionPolicyName('staging', 3));
+    const mapping = `arn:aws:lambda:us-east-1:${ACCOUNT}:event-source-mapping:aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee`;
+    const matches = part.filter(
+      (entry) =>
+        actions(entry).includes('lambda:TagResource') &&
+        resources(entry).some((resource) => arnMatches(resource, mapping)),
+    );
+    expect(matches).toHaveLength(1);
+    expect(matches[0]?.Condition).toEqual({
+      StringEquals: { [`aws:ResourceTag/${STAGE_TAG_KEY}`]: 'staging' },
+    });
   });
 
   describe('permissions boundary', () => {
@@ -894,7 +916,7 @@ describe('stage stacks deployed through GitHub Actions', () => {
       template,
       'AWS::SecretsManager::Secret',
     );
-    expect(secrets).toHaveLength(4);
+    expect(secrets).toHaveLength(6);
     for (const secret of secrets) {
       expect(secret.Tags).toContainEqual({ Key: STAGE_TAG_KEY, Value: 'production' });
     }

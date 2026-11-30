@@ -2,14 +2,12 @@ import type { KeyValueStore } from '../adapters/types';
 import { newSecret, sha256Hex } from '../ids';
 import type { Passkey } from './passkeys';
 
-export type AdminStore = Pick<
-  KeyValueStore,
-  'get' | 'getVersioned' | 'set' | 'setIfVersion' | 'take' | 'transact' | 'delete'
->;
+export type AdminStore = Pick<KeyValueStore, 'get' | 'set' | 'take' | 'transact'>;
 
 export const ADMIN_KEY = 'admin/owner';
 export const MAX_PASSKEYS = 5;
 const HOUR = 60 * 60_000;
+const RENEW_INTERVAL = 5 * 60_000;
 
 export interface Owner {
   generation: string;
@@ -17,6 +15,7 @@ export interface Owner {
 }
 
 interface StoredSession {
+  id: string;
   generation: string;
   startedAt: number;
   expiresAt: number;
@@ -33,36 +32,53 @@ export const isSecret = (value: unknown): value is string =>
 
 export async function createAdminSession(kv: AdminStore, owner: Owner, now: number) {
   const token = newSecret();
-  const expiresAt = now + HOUR;
-  await kv.set<StoredSession>(
-    `admin-sessions/${sha256Hex(token)}`,
-    { generation: owner.generation, startedAt: now, expiresAt },
-    { expiresAt },
-  );
-  return { token, expiresAt };
+  const value = {
+    id: newSecret(),
+    generation: owner.generation,
+    startedAt: now,
+    expiresAt: now + HOUR,
+  };
+  await kv.set(sessionKey(token), value, { expiresAt: value.expiresAt });
+  return { token, value, owner };
+}
+
+const sessionKey = (token: string) => `admin-sessions/${sha256Hex(token)}`;
+
+export function sessionTiming(value: StoredSession) {
+  return {
+    expiresAt: value.expiresAt,
+    renewAfter:
+      value.expiresAt < value.startedAt + 8 * HOUR ? value.expiresAt - HOUR + RENEW_INTERVAL : null,
+  };
 }
 
 export async function resolveAdminSession(
   kv: AdminStore,
-  authorization: string | undefined,
+  token: string | undefined,
   now: () => number,
 ): Promise<AdminSession | null> {
-  const token = authorization?.match(/^Bearer (\S+)$/i)?.[1];
   if (!isSecret(token)) return null;
-  const key = `admin-sessions/${sha256Hex(token)}`;
-  for (let attempt = 0; attempt < 8; attempt++) {
-    const current = await kv.getVersioned<StoredSession>(key);
-    if (!current || current.value.expiresAt <= now()) return null;
-    const owner = await kv.get<Owner>(ADMIN_KEY);
-    if (!owner || owner.generation !== current.value.generation) return null;
-    const time = now();
-    if (current.value.expiresAt <= time) return null;
-    const expiresAt = Math.min(time + HOUR, current.value.startedAt + 8 * HOUR);
-    const value = { ...current.value, expiresAt };
-    if (expiresAt <= current.value.expiresAt) return { key, value: current.value, owner };
-    if (await kv.setIfVersion(key, value, current.version, { expiresAt })) {
-      return { key, value, owner };
-    }
-  }
-  return null;
+  const key = sessionKey(token);
+  const value = await kv.get<StoredSession>(key);
+  if (!value?.id) return null;
+  const owner = await kv.get<Owner>(ADMIN_KEY);
+  return owner?.generation === value.generation && value.expiresAt > now()
+    ? { key, value, owner }
+    : null;
+}
+
+export async function renewAdminSession(kv: AdminStore, session: AdminSession, now: number) {
+  const { renewAfter, expiresAt } = sessionTiming(session.value);
+  if (expiresAt <= now) return null;
+  if (renewAfter === null || now < renewAfter) return { value: session.value };
+  const token = newSecret();
+  const value = {
+    ...session.value,
+    expiresAt: Math.min(now + HOUR, session.value.startedAt + 8 * HOUR),
+  };
+  const result = await kv.transact([
+    { delete: session.key, ifValue: session.value },
+    { put: sessionKey(token), value, expiresAt: value.expiresAt, ifAbsent: true },
+  ]);
+  return result.ok ? { token, value } : null;
 }

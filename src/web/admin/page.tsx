@@ -3,16 +3,18 @@ import { useLocation } from 'preact-iso';
 import { useCallback, useEffect, useMemo, useState } from 'preact/hooks';
 import {
   actionError,
+  AdminApiError,
   authorizePasskey,
+  clientSession,
   enrollOptions,
   passkeyOptions,
   request,
+  sessionInfo,
   signInOptions,
-  storedToken,
-  storeToken,
   verifyEnrollment,
   verifyPasskey,
   verifySignIn,
+  withSessionLock,
   type ClientSession,
   type SessionInfo,
 } from './api';
@@ -143,7 +145,7 @@ function OwnerDashboard({ session, signOut }: { session: ClientSession; signOut:
     setBusy(true);
     setError('');
     try {
-      await request('admin/sign-out', session, {});
+      await withSessionLock(() => request('admin/sign-out', session, {}));
       signOut();
     } catch {
       setError('Could not sign out. Try again.');
@@ -195,41 +197,61 @@ function OwnerDashboard({ session, signOut }: { session: ClientSession; signOut:
 }
 
 function AdminSignIn() {
-  const [token, setToken] = useState(storedToken);
+  const [info, setInfo] = useState<SessionInfo | null>(null);
   const [expiresAt, setExpiresAt] = useState(0);
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState('');
   const [waking, setWaking] = useState(false);
   const end = useCallback(() => {
-    storeToken(null);
-    setToken(null);
+    setInfo(null);
     setExpiresAt(0);
   }, []);
-  const expire = useCallback(
-    (previous: string) => {
-      if (storedToken() !== previous) return;
-      end();
-      setMessage('Your admin session ended. Sign in again.');
-    },
-    [end],
-  );
+  const expire = useCallback(() => {
+    end();
+    setMessage('Your admin session ended. Sign in again.');
+  }, [end]);
+  const begin = useCallback((result: SessionInfo) => {
+    setInfo(result);
+    setExpiresAt(result.expiresAt);
+  }, []);
   const session = useMemo<ClientSession | null>(
-    () =>
-      token
-        ? {
-            token,
-            expired: () => expire(token),
-            extend: (at) => {
-              if (storedToken() === token) setExpiresAt((current) => Math.max(at, current));
-            },
-          }
-        : null,
-    [token, expire],
+    () => (info ? clientSession(info, expire, setExpiresAt) : null),
+    [info, expire],
   );
 
   useEffect(() => {
+    let active = true;
+    setBusy(true);
+    void sessionInfo(() => {
+      if (active) setWaking(true);
+    })
+      .then(
+        (result) => {
+          if (active) begin(result);
+        },
+        (error: unknown) => {
+          if (active && (!(error instanceof AdminApiError) || error.code !== 'unauthorized')) {
+            setMessage(actionError(error, 'Could not check your admin session.'));
+          }
+        },
+      )
+      .finally(() => {
+        if (active) {
+          setWaking(false);
+          setBusy(false);
+        }
+      });
+    return () => {
+      active = false;
+    };
+  }, [begin]);
+
+  useEffect(() => {
     if (!session || !expiresAt) return;
-    const timer = window.setTimeout(session.expired, Math.max(0, expiresAt - Date.now()));
+    const timer = window.setTimeout(
+      () => void session.recheck().catch(session.expired),
+      Math.max(0, expiresAt - Date.now()),
+    );
     return () => window.clearTimeout(timer);
   }, [session, expiresAt]);
 
@@ -243,9 +265,7 @@ function AdminSignIn() {
         first.id,
         await startAuthentication({ optionsJSON: first.options }),
       );
-      storeToken(result.token);
-      setExpiresAt(result.expiresAt);
-      setToken(result.token);
+      begin(result);
     } catch (error) {
       setMessage(actionError(error, 'Could not sign in with that passkey.'));
     } finally {

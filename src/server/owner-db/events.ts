@@ -21,7 +21,21 @@ function object(value: unknown): Record<string, unknown> | null {
 }
 
 function date(value: unknown) {
-  return typeof value === 'string' && Number.isFinite(Date.parse(value)) ? value : null;
+  if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}T/.test(value)) return null;
+  const ms = Date.parse(value);
+  if (!Number.isFinite(ms)) return null;
+  const iso = new Date(ms).toISOString();
+  return /^[0-9]{4}-/.test(iso) && !iso.startsWith('0000-') ? iso : null;
+}
+
+function identifier(value: unknown, max = 200): value is string {
+  return (
+    typeof value === 'string' &&
+    value.length > 0 &&
+    value.length <= max &&
+    !value.includes('\0') &&
+    Buffer.from(value, 'utf8').toString('utf8') === value
+  );
 }
 
 function projectEvent(
@@ -32,7 +46,7 @@ function projectEvent(
   removed = false,
 ): ContentEvent | null {
   const row = object(value);
-  if (!row || row.id !== id || id.length > 200) return null;
+  if (!row || row.id !== id || !identifier(id)) return null;
   const created = date(row.createdAt);
   const provider = row.provider;
   if (!created || (provider !== 'x' && provider !== 'local')) return null;
@@ -41,8 +55,7 @@ function projectEvent(
     return { ...event, kind: removed ? 'account_deleted' : 'account_created' };
   if (
     partition === 'posts' &&
-    typeof row.authorId === 'string' &&
-    row.authorId.length <= 200 &&
+    identifier(row.authorId) &&
     typeof row.lang === 'string' &&
     /^[a-zA-Z0-9-]{1,64}$/.test(row.lang)
   ) {
@@ -138,7 +151,9 @@ export function parseEvent(body: string): ContentEvent | null {
     return null;
   }
   const row = object(value);
-  if (!row || typeof row.entity_id !== 'string' || !date(row.occurred_at)) return null;
+  if (!row || !identifier(row.entity_id)) return null;
+  const occurred = date(row.occurred_at);
+  if (!occurred) return null;
   const kind = row.kind;
   if (
     kind !== 'post_published' &&
@@ -157,14 +172,12 @@ export function parseEvent(body: string): ContentEvent | null {
       authorId: row.author_id,
       lang: row.language,
     },
-    String(row.occurred_at),
+    occurred,
     kind === 'post_deleted' || kind === 'account_deleted',
   );
   if (!event || (row.stream_key === undefined && row.stream_sequence === undefined)) return event;
   if (
-    typeof row.stream_key !== 'string' ||
-    row.stream_key.length === 0 ||
-    row.stream_key.length > 512 ||
+    !identifier(row.stream_key, 512) ||
     typeof row.stream_sequence !== 'string' ||
     !/^\d{1,40}$/.test(row.stream_sequence)
   )

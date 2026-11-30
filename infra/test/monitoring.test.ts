@@ -592,6 +592,13 @@ describe('monitorStack on the real app stack', () => {
       'AWS::CloudWatch::Alarm',
       ALARM_IDS.length - HEALTH_ALARM_IDS.length + 2,
     );
+    for (const component of ['ingest', 'stream']) {
+      template.hasResourceProperties('AWS::CloudWatch::Alarm', {
+        AlarmName: `LongTweet-staging-owner-${component}-dead-letter`,
+        AlarmActions: [Match.anyValue()],
+        OKActions: [Match.anyValue()],
+      });
+    }
     template.resourceCountIs('AWS::Route53::HealthCheck', 0);
     // The real function's 15 s timeout drives the duration alarm.
     const timeout = stack.fn.timeout?.toMilliseconds() ?? 0;

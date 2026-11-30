@@ -244,7 +244,8 @@ export const ptBR: Catalog = {
   'privacy.title': 'Privacidade',
   'privacy.updated': 'Última atualização: novembro de 2026',
   'privacy.intro': 'Resumindo: coletamos o mínimo possível e nunca vendemos nada.',
-  'privacy.noCookies': 'Não usamos cookies.',
+  'privacy.noCookies':
+    'Quem lê ou publica usa o site sem cookies. A administração privada do site usa um cookie de sessão seguro.',
   'privacy.noTrackers':
     'Não usamos rastreadores, ferramentas de análise, anúncios nem nenhum outro serviço de terceiros nas nossas páginas.',
   'privacy.unlisted':

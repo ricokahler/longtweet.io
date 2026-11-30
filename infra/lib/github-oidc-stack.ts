@@ -457,6 +457,7 @@ export interface StageScope {
   readonly cloudFrontPartTypes: readonly string[];
   readonly healthChecks: readonly string[];
   readonly secrets: readonly string[];
+  readonly dynamicSecrets: readonly string[];
   readonly ownerResources: readonly [cluster: string, queues: string];
   readonly ownerFinalSnapshot?: string;
   readonly ownerFunctions: string;
@@ -527,6 +528,9 @@ export function stageScope(options: {
     // CloudFormation names secrets after their logical ids or gives them the
     // stack prefix. The execution policy also requires the stage tag.
     secrets: ['OriginSecret*', 'StateSecret*', `${stack}-*`].map(
+      (name) => `arn:${P}:secretsmanager:${region}:${A}:secret:${name}`,
+    ),
+    dynamicSecrets: ['OriginSecret*', `${stack}-owner-database-*`].map(
       (name) => `arn:${P}:secretsmanager:${region}:${A}:secret:${name}`,
     ),
     ownerResources: [
@@ -715,9 +719,7 @@ export function executionPolicyParts(scope: StageScope): iam.PolicyStatement[][]
       ],
       resources: [...scope.cloudFrontParts],
     }),
-    // The stage's secrets, by name and by the stage tag. CloudFormation
-    // resolves the origin secret into the distribution's origin header, so
-    // the execution role reads it.
+    // Stage secret management and resolution of the two dynamic references.
     statement({
       sid: 'CreateStageSecrets',
       actions: ['secretsmanager:CreateSecret', 'secretsmanager:TagResource'],
@@ -728,13 +730,18 @@ export function executionPolicyParts(scope: StageScope): iam.PolicyStatement[][]
       sid: 'StageSecrets',
       actions: [
         'secretsmanager:DescribeSecret',
-        'secretsmanager:GetSecretValue',
         'secretsmanager:PutSecretValue',
         'secretsmanager:UpdateSecret',
         'secretsmanager:DeleteSecret',
         'secretsmanager:UntagResource',
       ],
       resources: [...scope.secrets],
+      conditions: scope.tagged,
+    }),
+    statement({
+      sid: 'ResolveDynamicSecrets',
+      actions: ['secretsmanager:GetSecretValue'],
+      resources: [...scope.dynamicSecrets],
       conditions: scope.tagged,
     }),
     ...(scope.healthChecks.length > 0
@@ -943,16 +950,6 @@ function ownerExecution(scope: StageScope): iam.PolicyStatement[] {
         `arn:${Aws.PARTITION}:lambda:${scope.region}:${Aws.ACCOUNT_ID}:event-source-mapping:*`,
       ],
       conditions: { StringEquals: scope.tagged.StringEquals },
-    }),
-    statement({
-      actions: ['lambda:TagResource'],
-      resources: [
-        `arn:${Aws.PARTITION}:lambda:${scope.region}:${Aws.ACCOUNT_ID}:event-source-mapping:*`,
-      ],
-      conditions: {
-        StringEquals: scope.taggedRequest.StringEquals,
-        Null: { [`aws:ResourceTag/${STAGE_TAG_KEY}`]: 'true' },
-      },
     }),
     statement({
       actions: ['iam:CreateServiceLinkedRole'],
@@ -1206,7 +1203,9 @@ export function deployAccessSynthesizer(stage: string): DefaultStackSynthesizer 
 export function applyDeployGuardrails(stack: Stack, stage: string): void {
   if (!(DEPLOY_ACCESS_STAGES as readonly string[]).includes(stage)) return;
   // The execution policy and the boundary scope tagged resources by this.
-  Tags.of(stack).add(STAGE_TAG_KEY, stage);
+  Tags.of(stack).add(STAGE_TAG_KEY, stage, {
+    excludeResourceTypes: ['aws:cdk:stack', 'AWS::Lambda::EventSourceMapping'],
+  });
   iam.PermissionsBoundary.of(stack).apply(
     iam.ManagedPolicy.fromManagedPolicyName(
       stack,

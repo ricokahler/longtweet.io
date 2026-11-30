@@ -30,6 +30,7 @@ import { OwnerDatabase, ownerFunction } from './owner-database';
 import { viewerRequestCode, viewerResponseCode } from './edge-functions';
 import {
   APP_PREFIX,
+  ADMIN_SESSION_COOKIE,
   CONTENT_PREFIX,
   EXPORTS_PREFIX,
   ORIGIN_SECRET_HEADER,
@@ -97,9 +98,14 @@ export class LongTweetStack extends Stack {
     const { config } = props;
     this.config = config;
     const stage = config.stage;
-    // On the stack and every taggable resource in it. IAM policies outside
-    // this stack (the deploy roles) scope resources by this tag.
-    Tags.of(this).add(STAGE_TAG, stage);
+    // Mapping IDs are assigned at creation. Authorize them by function ARN
+    // and omit inherited tags so the deploy role cannot tag unrelated mappings.
+    const tagOptions = {
+      excludeResourceTypes: ['aws:cdk:stack', 'AWS::Lambda::EventSourceMapping'],
+    };
+    Tags.of(this).add(STAGE_TAG, stage, tagOptions);
+    Tags.of(this).add('project', 'longtweet', tagOptions);
+    Tags.of(this).add('stage', stage, tagOptions);
     const destroy = config.removalPolicy === 'destroy' && stage !== PRODUCTION_STAGE;
     const removalPolicy = destroy ? RemovalPolicy.DESTROY : RemovalPolicy.RETAIN;
     const webAssetsDir = props.webAssetsDir ?? `${REPO_ROOT}dist/client`;
@@ -301,10 +307,10 @@ export class LongTweetStack extends Stack {
       }),
     );
 
-    this.ownerDb = new OwnerDatabase(this, 'OwnerDatabase', { stage, table: this.table, destroy });
+    this.ownerDb = new OwnerDatabase(this, 'OwnerDatabase', { stage, table: this.table });
     this.admin = ownerFunction(this, 'OwnerApi', stage, 'src/server/admin/lambda.ts', {
       environment: {
-        ...this.ownerDb.connection,
+        ...this.ownerDb.adminConnection,
         STAGE: stage,
         TABLE_NAME: this.table.tableName,
         RUNTIME_PARAMETER: `${prefix}/runtime`,
@@ -314,7 +320,7 @@ export class LongTweetStack extends Stack {
       },
     });
     this.admin.node.addDependency(this.ownerDb.schema);
-    this.ownerDb.grant(this.admin);
+    this.ownerDb.grantAdmin(this.admin);
     this.admin.addToRolePolicy(
       new iam.PolicyStatement({
         actions: ['secretsmanager:GetSecretValue'],
@@ -461,34 +467,59 @@ export class LongTweetStack extends Stack {
       },
     );
 
-    // The API is never cached (it answers Cache-Control: no-store). The cache
-    // policy exists to forward Authorization, which CloudFront only allows
-    // through a cache policy; TTLs above zero are required for that.
-    const apiCachePolicy = new cloudfront.CachePolicy(this, 'ApiCachePolicy', {
-      comment: 'Long Tweet API: forwards Authorization; responses are no-store',
-      minTtl: Duration.seconds(0),
-      defaultTtl: Duration.seconds(0),
-      maxTtl: Duration.seconds(1),
-      headerBehavior: cloudfront.CacheHeaderBehavior.allowList('Authorization'),
-      queryStringBehavior: cloudfront.CacheQueryStringBehavior.all(),
-      cookieBehavior: cloudfront.CacheCookieBehavior.none(),
-      enableAcceptEncodingGzip: true,
-      enableAcceptEncodingBrotli: true,
-    });
-    // Forwards what the API reads, including the viewer's IP as CloudFront
-    // saw it. No cookies (there are none), and not Host (API Gateway needs its own).
+    // CloudFront forwards Authorization with all-viewer headers even when
+    // caching is disabled. The viewer function supplies a trusted client IP.
     const apiOriginRequestPolicy = new cloudfront.OriginRequestPolicy(this, 'ApiOriginRequest', {
-      comment: 'Long Tweet API: body headers and CloudFront-Viewer-Address',
-      headerBehavior: cloudfront.OriginRequestHeaderBehavior.allowList(
-        'Content-Type',
-        'Origin',
-        'Accept',
-        'Accept-Language',
+      comment: 'Long Tweet public API: viewer headers and no cookies',
+      headerBehavior: cloudfront.OriginRequestHeaderBehavior.denyList(
+        'Host',
         'CloudFront-Viewer-Address',
       ),
       queryStringBehavior: cloudfront.OriginRequestQueryStringBehavior.all(),
       cookieBehavior: cloudfront.OriginRequestCookieBehavior.none(),
     });
+    const ownerOriginRequestPolicy = new cloudfront.OriginRequestPolicy(
+      this,
+      'OwnerApiOriginRequest',
+      {
+        comment: 'Long Tweet owner API: origin check and session cookie',
+        headerBehavior: cloudfront.OriginRequestHeaderBehavior.allowList(
+          'Content-Type',
+          'Origin',
+          'Accept',
+          'CloudFront-Viewer-Address',
+        ),
+        queryStringBehavior: cloudfront.OriginRequestQueryStringBehavior.none(),
+        cookieBehavior: cloudfront.OriginRequestCookieBehavior.allowList(ADMIN_SESSION_COOKIE),
+      },
+    );
+    const viewerRequest = {
+      eventType: cloudfront.FunctionEventType.VIEWER_REQUEST,
+      function: routerFunction,
+    };
+    const viewerResponse = {
+      eventType: cloudfront.FunctionEventType.VIEWER_RESPONSE,
+      function: postHeadersFunction,
+    };
+    const ownerHtml = {
+      origin: s3Origin,
+      viewerProtocolPolicy: cloudfront.ViewerProtocolPolicy.REDIRECT_TO_HTTPS,
+      allowedMethods: cloudfront.AllowedMethods.ALLOW_GET_HEAD,
+      cachePolicy: cloudfront.CachePolicy.CACHING_DISABLED,
+      responseHeadersPolicy: securityHeaders,
+      compress: true,
+      functionAssociations: [viewerRequest, viewerResponse],
+    };
+    const apiBehavior = {
+      origin: apiOrigin,
+      viewerProtocolPolicy: cloudfront.ViewerProtocolPolicy.HTTPS_ONLY,
+      allowedMethods: cloudfront.AllowedMethods.ALLOW_ALL,
+      cachePolicy: cloudfront.CachePolicy.CACHING_DISABLED,
+      responseHeadersPolicy: securityHeaders,
+      compress: true,
+    };
+    const ownerApi = { ...apiBehavior, originRequestPolicy: ownerOriginRequestPolicy };
+    const publicApi = { ...apiBehavior, originRequestPolicy: apiOriginRequestPolicy };
 
     const certificate = config.domain
       ? acm.Certificate.fromCertificateArn(this, 'Certificate', config.domain.certificateArn)
@@ -503,23 +534,18 @@ export class LongTweetStack extends Stack {
         cachePolicy: cloudfront.CachePolicy.CACHING_OPTIMIZED,
         responseHeadersPolicy: securityHeaders,
         compress: true,
-        functionAssociations: [
-          { eventType: cloudfront.FunctionEventType.VIEWER_REQUEST, function: routerFunction },
-          {
-            eventType: cloudfront.FunctionEventType.VIEWER_RESPONSE,
-            function: postHeadersFunction,
-          },
-        ],
+        functionAssociations: [viewerRequest, viewerResponse],
       },
       additionalBehaviors: {
+        '/admin': ownerHtml,
+        '/admin/*': ownerHtml,
+        '/api/admin/*': ownerApi,
+        '/api/admin-auth/*': ownerApi,
+        '/api/config': publicApi,
+        '/api/health': publicApi,
         '/api/*': {
-          origin: apiOrigin,
-          viewerProtocolPolicy: cloudfront.ViewerProtocolPolicy.HTTPS_ONLY,
-          allowedMethods: cloudfront.AllowedMethods.ALLOW_ALL,
-          cachePolicy: apiCachePolicy,
-          originRequestPolicy: apiOriginRequestPolicy,
-          responseHeadersPolicy: securityHeaders,
-          compress: true,
+          ...publicApi,
+          functionAssociations: [viewerRequest],
         },
       },
       // S3 answers 403 for keys that do not exist (CloudFront has no
@@ -530,8 +556,12 @@ export class LongTweetStack extends Stack {
           httpStatus: 403,
           responseHttpStatus: 404,
           responsePagePath: `/${APP_PREFIX}404.html`,
-          ttl: Duration.seconds(10),
+          ttl: Duration.seconds(0),
         },
+        ...[400, 404, 405, 414, 416, 500, 501, 502, 503, 504].map((httpStatus) => ({
+          httpStatus,
+          ttl: Duration.seconds(0),
+        })),
       ],
       priceClass: cloudfront.PriceClass[priceClassKey(config.priceClass)],
       httpVersion: cloudfront.HttpVersion.HTTP2_AND_3,

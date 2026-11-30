@@ -1,3 +1,4 @@
+import { isIP } from 'node:net';
 import { CloudFrontClient } from '@aws-sdk/client-cloudfront';
 import { DynamoDBClient } from '@aws-sdk/client-dynamodb';
 import { HeadObjectCommand, S3Client } from '@aws-sdk/client-s3';
@@ -13,6 +14,7 @@ import { CloudFrontInvalidator, noopInvalidator } from './cdn';
 import { baseConfigFromEnv, normalizeSiteUrl, type AppConfig } from './config';
 import { S3ExportStore } from './exports';
 import { HEALTH_FIXTURE_KEY } from '../shared/routing';
+import { CDN_VIEWER_IP_HEADER } from '../shared/constants';
 import { createJsonLogger } from './logger';
 import { DynamoRateLimiter } from './rate-limit';
 import { runDeletionSweep } from './sweeper';
@@ -74,13 +76,13 @@ export async function loadOriginSecret(
 }
 
 /**
- * The client IP comes only from CloudFront-Viewer-Address ("ip:port"), which
- * CloudFront sets itself. Requests reach this code only with the origin
- * secret, so the header cannot be forged by calling API Gateway directly.
- * Without it, every request shares one "unknown" rate-limit bucket.
+ * The CloudFront viewer function overwrites the client IP header. The previous
+ * origin policy supplied CloudFront-Viewer-Address during a rolling update.
  */
 export function lambdaRequestInfo(c: RequestLike): RequestInfo {
   const env = c.env as Partial<LambdaBindings> | undefined;
+  const edgeIp = c.req.header(CDN_VIEWER_IP_HEADER);
+  if (edgeIp && isIP(edgeIp)) return { requestId: env?.lambdaContext?.awsRequestId, ip: edgeIp };
   const viewer = c.req.header('cloudfront-viewer-address') ?? '';
   const separator = viewer.lastIndexOf(':');
   const ip = separator > 0 ? viewer.slice(0, separator) : 'unknown';

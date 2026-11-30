@@ -1,3 +1,5 @@
+import { once } from 'node:events';
+import { createServer } from 'node:http';
 import { fileURLToPath } from 'node:url';
 import {
   BeginTransactionCommand,
@@ -8,6 +10,7 @@ import {
 } from '@aws-sdk/client-rds-data';
 import { SendMessageBatchCommand, SQSClient } from '@aws-sdk/client-sqs';
 import { PGlite } from '@electric-sql/pglite';
+import { getRequestListener } from '@hono/node-server';
 import type { DynamoDBRecord, SQSEvent } from 'aws-lambda';
 import { mockClient } from 'aws-sdk-client-mock';
 import { afterAll, beforeAll, expect, it } from 'vitest';
@@ -19,10 +22,11 @@ import { createApp } from '../app';
 import { noopInvalidator } from '../cdn';
 import { DEFAULT_LIMITS } from '../config';
 import { MemoryRateLimiter } from '../rate-limit';
-import { pageKey } from '../../shared/constants';
+import { ADMIN_SESSION_COOKIE } from '../../shared/constants';
 import type { SessionResponse } from '../../shared/types';
+import { createSiteListener } from '../site-listener';
 import { readPostgresContent } from './content';
-import { DataApi, OWNER_DATABASE } from './data';
+import { DataApi, OWNER_DATABASE, dbRequestDeadline } from './data';
 import { streamEvents } from './events';
 import { ingestHandler } from './ingest';
 import { migrate, readMigrations } from './migrate';
@@ -82,7 +86,7 @@ beforeAll(async () => {
     await pg.exec('ROLLBACK');
     return {};
   });
-  await migrate(db, files);
+  await migrate(db, files, { admin: 'test-admin-password', ingest: 'test-ingest-password' });
 }, 30_000);
 
 afterAll(() => pg.close());
@@ -115,6 +119,30 @@ it('uses versioned SQL and commits only one enrollment token or challenge use', 
   await kv.set('admin-challenges/expired', { example: true }, { expiresAt: clock() });
   expect(await kv.get('admin-challenges/expired')).toBeNull();
   expect(await kv.take('admin-challenges/expired')).toBeNull();
+});
+
+it('isolates SQL privileges by owner runtime role', async () => {
+  await pg.exec('SET ROLE longtweet_ingest');
+  try {
+    await expect(pg.query('SELECT * FROM owner_state')).rejects.toMatchObject({ code: '42501' });
+    await expect(pg.query("SELECT owner_take('admin/owner', 0)")).rejects.toMatchObject({
+      code: '42501',
+    });
+    await expect(pg.query("SELECT configure_owner_roles('test', 'test')")).rejects.toMatchObject({
+      code: '42501',
+    });
+    await expect(pg.query('SELECT maintain_content_rollups()')).resolves.toBeDefined();
+  } finally {
+    await pg.exec('RESET ROLE');
+  }
+  await pg.exec('SET ROLE longtweet_admin');
+  try {
+    await expect(pg.query('SELECT * FROM owner_state')).resolves.toBeDefined();
+    await expect(readPostgresContent(db, clock())).resolves.toBeDefined();
+    await expect(pg.query('DELETE FROM content_events')).rejects.toMatchObject({ code: '42501' });
+  } finally {
+    await pg.exec('RESET ROLE');
+  }
 });
 
 function streamRecord(
@@ -170,9 +198,23 @@ it('keeps public reads and writes independent while queued stream events wait fo
     rateLimiter: new MemoryRateLimiter(clock),
     ip: () => 'unknown',
   });
+  const server = createServer(
+    createSiteListener({
+      blobs: storage.blobs,
+      siteName: 'Long Tweet',
+      api: getRequestListener(app.fetch),
+      adminApi: getRequestListener(ownerApp.fetch),
+      readClientFile: () => Promise.resolve(null),
+    }),
+  );
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const address = server.address();
+  if (!address || typeof address === 'string') throw new Error('Missing test server address');
+  const site = `http://127.0.0.1:${address.port}`;
   const ownerContent = () =>
-    ownerApp.request(origin + '/api/admin/content', {
-      headers: { Authorization: `Bearer ${token}` },
+    fetch(site + '/api/admin/content', {
+      headers: { Cookie: `${ADMIN_SESSION_COOKIE}=${token}` },
     });
   available = false;
 
@@ -190,7 +232,7 @@ it('keeps public reads and writes independent while queued stream events wait fo
   });
   const enqueue = enqueueContent(sqs, 'test-queue');
   const call = (method: string, route: string, body?: unknown, token?: string) =>
-    app.request(origin + route, {
+    fetch(site + route, {
       method,
       headers: {
         ...(body === undefined ? {} : { 'Content-Type': 'application/json' }),
@@ -225,16 +267,19 @@ it('keeps public reads and writes independent while queued stream events wait fo
       }),
     );
     const postRecords = await Promise.all(ids.map((id) => storage.kv.get(`posts/${id}`)));
-    expect(
-      new TextDecoder().decode((await storage.blobs.get(pageKey(ids[0] ?? ''))) ?? undefined),
-    ).toContain('Fixture post text');
-
     const id = ids[0] ?? '';
+    const publicPost = await fetch(site + '/' + id);
+    expect(publicPost.status).toBe(200);
+    expect(await publicPost.text()).toContain('Fixture post text');
+    expect(publicPost.headers.get('content-type')).toContain('text/html');
     expect((await call('DELETE', `/api/posts/${id}`, undefined, session.token)).status).toBe(204);
     const deleted = streamEvents(
       streamRecord('posts', id, postRecords[0], await storage.kv.get(`posts/${id}`), '101'),
     );
-    expect(await storage.blobs.get(pageKey(id))).toBeNull();
+    expect((await fetch(site + '/' + id)).status).toBe(404);
+    const remaining = ids[1];
+    if (!remaining) throw new Error('Missing a remaining post');
+    expect((await fetch(site + '/' + remaining)).status).toBe(200);
     const published = ids.flatMap((post, index) =>
       streamEvents(streamRecord('posts', post, null, postRecords[index], '100')),
     );
@@ -248,7 +293,7 @@ it('keeps public reads and writes independent while queued stream events wait fo
       queue.every((message) => !/title|excerpt|markdown|password|handle/i.test(message.body)),
     ).toBe(true);
     const pending = [...queue];
-    const process = ingestHandler(db, clock);
+    const process = ingestHandler(db);
     const batch = () => ({ Records: queue }) as SQSEvent;
     await expect(process(batch())).rejects.toMatchObject({ name: 'DatabaseResumingException' });
     expect(queue).toEqual(pending);
@@ -297,5 +342,63 @@ it('keeps public reads and writes independent while queued stream events wait fo
   } finally {
     available = true;
     sqsMock.restore();
+    server.closeAllConnections();
+    await new Promise<void>((resolve, reject) =>
+      server.close((error) => (error ? reject(error) : resolve())),
+    );
   }
 }, 30_000);
+
+it('acknowledges healthy queue messages when validation and SQL reject individual records', async () => {
+  await pg.exec("ALTER TABLE content_events ADD CHECK (entity_id <> 'fixture-row-error')");
+  const row = {
+    kind: 'account_created',
+    provider: 'local',
+    created_at: '2026-11-30T12:00:00Z',
+    occurred_at: '2026-11-30T12:00:00Z',
+  };
+  const messages = ['fixture-good-account', 'fixture-row-error', 'fixture\0invalid'].map(
+    (entity_id, index) => ({
+      messageId: String(index),
+      body: JSON.stringify({ ...row, entity_id }),
+    }),
+  );
+  try {
+    await pg.exec('SET ROLE longtweet_ingest');
+    const result = await ingestHandler(db)({ Records: messages } as SQSEvent);
+    expect(result?.batchItemFailures.map(({ itemIdentifier }) => itemIdentifier).sort()).toEqual([
+      '1',
+      '2',
+    ]);
+  } finally {
+    await pg.exec('RESET ROLE');
+  }
+  expect((await pg.query("SELECT id FROM authors WHERE id LIKE 'fixture-%'")).rows).toEqual([
+    { id: 'fixture-good-account' },
+  ]);
+});
+
+it('returns a waking response when a Data API request reaches its deadline', async () => {
+  const store = createMemoryStorage(clock).kv;
+  const app = createAdminApp({
+    kv: store,
+    config: {
+      origin,
+      enrollmentToken: () => Promise.resolve('fixture-enrollment'),
+      readContent: () =>
+        dbRequestDeadline.run(AbortSignal.abort(), () => readPostgresContent(db, clock())),
+    },
+    rateLimiter: new MemoryRateLimiter(clock),
+    ip: () => 'unknown',
+    now: clock,
+  });
+  const owner = { generation: 'deadline-test', keys: [] };
+  await store.set(ADMIN_KEY, owner);
+  const { token } = await createAdminSession(store, owner, clock());
+  const result = await app.request(origin + '/api/admin/content', {
+    headers: { Cookie: `${ADMIN_SESSION_COOKIE}=${token}` },
+  });
+  expect(result.status).toBe(503);
+  expect(result.headers.get('Retry-After')).toBe('2');
+  expect(await result.json()).toEqual({ error: 'database_waking' });
+});

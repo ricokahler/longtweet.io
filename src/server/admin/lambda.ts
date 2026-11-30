@@ -5,7 +5,7 @@ import { handle, type LambdaContext, type LambdaEvent } from '@hono/aws-lambda';
 import { normalizeSiteUrl } from '../config';
 import { DynamoRateLimiter } from '../rate-limit';
 import { readPostgresContent } from '../owner-db/content';
-import { ownerDataApi } from '../owner-db/data';
+import { ownerDataApi, parameter } from '../owner-db/data';
 import { PostgresOwnerStore } from '../owner-db/owner-store';
 import { createAdminMetrics } from './metrics';
 import { createAdminApp } from './routes';
@@ -68,7 +68,16 @@ async function buildHandler() {
 }
 
 let ready: ReturnType<typeof buildHandler> | undefined;
-export async function handler(event: LambdaEvent, context: LambdaContext) {
+export async function handler(
+  event: LambdaEvent | { ownerMaintenance: true },
+  context: LambdaContext,
+) {
+  if ('ownerMaintenance' in event) {
+    await ownerDataApi().execute('DELETE FROM owner_state WHERE expires_at <= :now_ms', [
+      parameter('now_ms', Date.now()),
+    ]);
+    return;
+  }
   ready ??= buildHandler().catch((error: unknown) => {
     ready = undefined;
     throw error;

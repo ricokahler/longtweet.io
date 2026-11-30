@@ -246,7 +246,8 @@ export const es: Catalog = {
   'privacy.title': 'Privacidad',
   'privacy.updated': 'Última actualización: noviembre de 2026',
   'privacy.intro': 'En resumen: recogemos lo mínimo posible y nunca vendemos nada.',
-  'privacy.noCookies': 'No usamos cookies.',
+  'privacy.noCookies':
+    'Quienes leen o publican usan el sitio sin cookies. La administración privada del sitio usa una cookie de sesión segura.',
   'privacy.noTrackers':
     'No usamos rastreadores, analíticas, anuncios ni ningún otro servicio de terceros en nuestras páginas.',
   'privacy.unlisted':

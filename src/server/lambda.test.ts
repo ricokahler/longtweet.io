@@ -73,6 +73,12 @@ describe('lambdaRequestInfo', () => {
     },
   });
 
+  it('uses the verified edge header without interpreting an IPv6 port', () => {
+    expect(lambdaRequestInfo(request({ 'x-longtweet-viewer-ip': '2001:db8::9' })).ip).toBe(
+      '2001:db8::9',
+    );
+  });
+
   it("uses CloudFront's viewer address (IPv4 and IPv6)", () => {
     expect(
       lambdaRequestInfo(request({ 'cloudfront-viewer-address': '198.51.100.10:46532' })),

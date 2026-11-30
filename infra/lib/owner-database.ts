@@ -13,6 +13,7 @@ import * as sources from 'aws-cdk-lib/aws-lambda-event-sources';
 import { NodejsFunction, type NodejsFunctionProps } from 'aws-cdk-lib/aws-lambda-nodejs';
 import * as logs from 'aws-cdk-lib/aws-logs';
 import * as rds from 'aws-cdk-lib/aws-rds';
+import * as secrets from 'aws-cdk-lib/aws-secretsmanager';
 import * as sqs from 'aws-cdk-lib/aws-sqs';
 import { Provider } from 'aws-cdk-lib/custom-resources';
 import { Construct } from 'constructs';
@@ -24,8 +25,9 @@ const DATABASE = 'longtweet_owner';
 interface OwnerDatabaseProps {
   stage: string;
   table: dynamodb.Table;
-  destroy: boolean;
 }
+
+type Connection = { OWNER_CLUSTER_ARN: string; OWNER_SECRET_ARN: string };
 
 export function ownerFunction(
   scope: Construct,
@@ -71,11 +73,14 @@ export class OwnerDatabase extends Construct {
   readonly cluster: rds.DatabaseCluster;
   readonly queue: sqs.Queue;
   readonly schema: CustomResource;
-  readonly connection: { OWNER_CLUSTER_ARN: string; OWNER_SECRET_ARN: string };
+  readonly adminConnection: Connection;
+  readonly alarms: cloudwatch.Alarm[] = [];
+  readonly maintenance: events.Rule;
 
-  constructor(scope: Construct, id: string, { stage, table, destroy }: OwnerDatabaseProps) {
+  constructor(scope: Construct, id: string, { stage, table }: OwnerDatabaseProps) {
     super(scope, id);
     const production = stage === 'production';
+    const removal = production ? RemovalPolicy.RETAIN : RemovalPolicy.DESTROY;
     const prefix = `LongTweet-${stage}`;
     const dbName = prefix.toLowerCase() + '-owner';
     // Select zones in CloudFormation. Starting from a Vpc L2 also reads the
@@ -87,6 +92,8 @@ export class OwnerDatabase extends Construct {
       enableDnsHostnames: true,
     });
     const routeTable = new ec2.CfnRouteTable(this, 'IsolatedRoutes', { vpcId: vpc.ref });
+    vpc.applyRemovalPolicy(removal);
+    routeTable.applyRemovalPolicy(removal);
     const subnetIds = zones.map((availabilityZone, index) => {
       const subnet = new ec2.CfnSubnet(this, `Subnet${index + 1}`, {
         vpcId: vpc.ref,
@@ -94,10 +101,16 @@ export class OwnerDatabase extends Construct {
         cidrBlock: `10.44.${index}.0/24`,
         mapPublicIpOnLaunch: false,
       });
-      new ec2.CfnSubnetRouteTableAssociation(this, `IsolatedSubnetRoute${index + 1}`, {
-        subnetId: subnet.ref,
-        routeTableId: routeTable.ref,
-      });
+      subnet.applyRemovalPolicy(removal);
+      const association = new ec2.CfnSubnetRouteTableAssociation(
+        this,
+        `IsolatedSubnetRoute${index + 1}`,
+        {
+          subnetId: subnet.ref,
+          routeTableId: routeTable.ref,
+        },
+      );
+      association.applyRemovalPolicy(removal);
       return subnet.ref;
     });
     const network = ec2.Vpc.fromVpcAttributes(this, 'IsolatedNetwork', {
@@ -117,11 +130,8 @@ export class OwnerDatabase extends Construct {
       allowAllOutbound: false,
       description: 'Owner database uses the RDS Data API',
     });
-    const removal = production
-      ? RemovalPolicy.SNAPSHOT
-      : destroy
-        ? RemovalPolicy.DESTROY
-        : RemovalPolicy.RETAIN;
+    subnets.applyRemovalPolicy(removal);
+    securityGroup.applyRemovalPolicy(removal);
     this.cluster = new rds.DatabaseCluster(this, 'Cluster', {
       engine: rds.DatabaseClusterEngine.auroraPostgres({
         version: rds.AuroraPostgresEngineVersion.VER_16_13,
@@ -144,20 +154,51 @@ export class OwnerDatabase extends Construct {
       serverlessV2AutoPauseDuration: Duration.minutes(5),
       storageEncrypted: true,
       deletionProtection: production,
-      removalPolicy: removal,
+      removalPolicy: production ? RemovalPolicy.SNAPSHOT : removal,
       backup: { retention: Duration.days(production ? 14 : 7) },
       copyTagsToSnapshot: true,
     });
     const secret = this.cluster.secret;
     if (!secret) throw new Error('Expected the owner database secret');
-    secret.applyRemovalPolicy(removal === RemovalPolicy.SNAPSHOT ? RemovalPolicy.RETAIN : removal);
-    this.connection = {
+    const resource = this.cluster.node.defaultChild;
+    if (!(resource instanceof rds.CfnDBCluster))
+      throw new Error('Expected the owner database cluster');
+    if (production) {
+      resource.applyRemovalPolicy(removal, { applyToUpdateReplacePolicy: false });
+      for (const child of this.cluster.node.findAll()) {
+        if (child instanceof rds.CfnDBInstance) {
+          child.applyRemovalPolicy(removal, { applyToUpdateReplacePolicy: false });
+        }
+      }
+    }
+    secret.applyRemovalPolicy(removal);
+    const connection = (credential: secrets.ISecret) => ({
       OWNER_CLUSTER_ARN: this.cluster.clusterArn,
-      OWNER_SECRET_ARN: secret.secretArn,
-    };
+      OWNER_SECRET_ARN: credential.secretArn,
+    });
+    const login = (id: string, username: string) =>
+      new secrets.Secret(this, id, {
+        secretName: `${prefix}-owner-${id.toLowerCase()}-db`,
+        generateSecretString: {
+          secretStringTemplate: JSON.stringify({ username }),
+          generateStringKey: 'password',
+          passwordLength: 40,
+          excludePunctuation: true,
+        },
+        removalPolicy: removal,
+      });
+    const adminSecret = login('Admin', 'longtweet_admin');
+    const ingestSecret = login('Ingest', 'longtweet_ingest');
+    this.adminConnection = connection(adminSecret);
+    const ingestConnection = connection(ingestSecret);
+    const schemaConnection = connection(secret);
 
     const schemaFn = ownerFunction(this, 'OwnerSchema', stage, `${SOURCE}/migrate.ts`, {
-      environment: this.connection,
+      environment: {
+        ...schemaConnection,
+        ADMIN_DB_SECRET_ARN: adminSecret.secretArn,
+        INGEST_DB_SECRET_ARN: ingestSecret.secretArn,
+      },
       timeout: Duration.minutes(2),
       bundling: {
         target: 'node24',
@@ -172,7 +213,17 @@ export class OwnerDatabase extends Construct {
         },
       },
     });
-    this.grant(schemaFn, ['BeginTransaction', 'CommitTransaction', 'RollbackTransaction']);
+    this.grant(schemaFn, schemaConnection, [
+      'BeginTransaction',
+      'CommitTransaction',
+      'RollbackTransaction',
+    ]);
+    schemaFn.addToRolePolicy(
+      new iam.PolicyStatement({
+        actions: ['secretsmanager:GetSecretValue'],
+        resources: [adminSecret.secretArn, ingestSecret.secretArn],
+      }),
+    );
     const frameworkLogs = new logs.LogGroup(this, 'SchemaProviderLogs', {
       logGroupName: `/aws/lambda/${prefix}-OwnerSchemaProvider`,
       retention: logs.RetentionDays.ONE_MONTH,
@@ -199,7 +250,12 @@ export class OwnerDatabase extends Construct {
     }
     this.schema = new CustomResource(this, 'Schema', {
       serviceToken: provider.serviceToken,
-      properties: { Migrations: digest.digest('hex') },
+      properties: {
+        Migrations: digest.digest('hex'),
+        Cluster: schemaConnection.OWNER_CLUSTER_ARN,
+        AdminSecret: adminSecret.secretArn,
+        IngestSecret: ingestSecret.secretArn,
+      },
     });
     this.schema.node.addDependency(this.cluster);
 
@@ -224,14 +280,16 @@ export class OwnerDatabase extends Construct {
       ['owner-ingest-dead-letter', ingestDLQ],
       ['owner-stream-dead-letter', relayDLQ],
     ] as const) {
-      new cloudwatch.Alarm(this, suffix, {
-        alarmName: `${prefix}-${suffix}`,
-        metric: queue.metricApproximateNumberOfMessagesVisible({ period: Duration.minutes(1) }),
-        threshold: 1,
-        evaluationPeriods: 1,
-        comparisonOperator: cloudwatch.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
-        treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
-      });
+      this.alarms.push(
+        new cloudwatch.Alarm(this, suffix, {
+          alarmName: `${prefix}-${suffix}`,
+          metric: queue.metricApproximateNumberOfMessagesVisible({ period: Duration.minutes(1) }),
+          threshold: 1,
+          evaluationPeriods: 1,
+          comparisonOperator: cloudwatch.ComparisonOperator.GREATER_THAN_OR_EQUAL_TO_THRESHOLD,
+          treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
+        }),
+      );
     }
 
     const relay = ownerFunction(this, 'OwnerStream', stage, `${SOURCE}/queue.ts`, {
@@ -249,6 +307,7 @@ export class OwnerDatabase extends Construct {
         batchSize: 100,
         bisectBatchOnError: true,
         retryAttempts: 10,
+        maxRecordAge: Duration.hours(12),
         onFailure: new sources.SqsDlq(relayDLQ),
         filters: [
           lambda.FilterCriteria.filter({ dynamodb: { Keys: { pk: { S: ['posts', 'users'] } } } }),
@@ -256,9 +315,9 @@ export class OwnerDatabase extends Construct {
       }),
     );
     const ingest = ownerFunction(this, 'OwnerIngest', stage, `${SOURCE}/ingest.ts`, {
-      environment: this.connection,
+      environment: ingestConnection,
     });
-    this.grant(ingest);
+    this.grant(ingest, ingestConnection);
     ingest.addEventSource(
       new sources.SqsEventSource(this.queue, {
         batchSize: 100,
@@ -268,7 +327,7 @@ export class OwnerDatabase extends Construct {
       }),
     );
     ingest.node.addDependency(this.schema);
-    new events.Rule(this, 'DailyRollup', {
+    this.maintenance = new events.Rule(this, 'DailyRollup', {
       ruleName: `${prefix}-owner-rollup`,
       schedule: events.Schedule.cron({ hour: '3', minute: '0' }),
       targets: [
@@ -280,17 +339,27 @@ export class OwnerDatabase extends Construct {
     });
   }
 
-  grant(fn: NodejsFunction, extra: string[] = []) {
+  grantAdmin(fn: NodejsFunction) {
+    this.grant(fn, this.adminConnection);
+    this.maintenance.addTarget(
+      new targets.LambdaFunction(fn, {
+        event: events.RuleTargetInput.fromObject({ ownerMaintenance: true }),
+        retryAttempts: 2,
+      }),
+    );
+  }
+
+  private grant(fn: NodejsFunction, connection: Connection, extra: string[] = []) {
     fn.addToRolePolicy(
       new iam.PolicyStatement({
         actions: ['ExecuteStatement', ...extra].map((action) => `rds-data:${action}`),
-        resources: [this.connection.OWNER_CLUSTER_ARN],
+        resources: [connection.OWNER_CLUSTER_ARN],
       }),
     );
     fn.addToRolePolicy(
       new iam.PolicyStatement({
         actions: ['secretsmanager:GetSecretValue'],
-        resources: [this.connection.OWNER_SECRET_ARN],
+        resources: [connection.OWNER_SECRET_ARN],
       }),
     );
   }

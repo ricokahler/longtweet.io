@@ -31,7 +31,7 @@ import { createAdminApp } from '../../src/server/admin/routes';
 import { readPostgresContent } from '../../src/server/owner-db/content';
 import { DataApi, OWNER_DATABASE } from '../../src/server/owner-db/data';
 import { ingestHandler } from '../../src/server/owner-db/ingest';
-import { migrate } from '../../src/server/owner-db/migrate';
+import { migrate, readOwnerPassword } from '../../src/server/owner-db/migrate';
 import { enqueueContent } from '../../src/server/owner-db/queue';
 import { createAdminMetrics } from '../../src/server/admin/metrics';
 import { ADMIN_KEY, createAdminSession } from '../../src/server/admin/sessions';
@@ -45,6 +45,7 @@ import { silentLogger } from '../../src/server/logger';
 import { DynamoRateLimiter } from '../../src/server/rate-limit';
 import { runDeletionSweep } from '../../src/server/sweeper';
 import type { SessionResponse } from '../../src/shared/types';
+import { ADMIN_SESSION_COOKIE } from '../../src/shared/constants';
 import { fakeDynamo, fakeS3 } from '../../tests/aws-fakes';
 import { DEPLOY_REGION, stackName, stageConfig } from '../config';
 import { LongTweetStack } from '../lib/longtweet-stack';
@@ -68,7 +69,10 @@ let stack: LongTweetStack;
 let grants: PolicyStatement[];
 let roles: Record<string, PolicyStatement[]>;
 let ownerEnv: Record<string, string>;
-let dbSecret: { resourceArn: string; secretArn: string; database: string };
+type DbConnection = { resourceArn: string; secretArn: string; database: string };
+let adminDb: DbConnection;
+let ingestDb: DbConnection;
+let schemaDb: DbConnection;
 let queueArn: string;
 /** The function's environment variables, as tokens like {OriginSecret1234}. */
 let fnEnv: Record<string, string>;
@@ -99,11 +103,6 @@ beforeAll(() => {
   };
   fnEnv = readEnv(stack.fn);
   ownerEnv = readEnv(stack.admin);
-  dbSecret = {
-    resourceArn: ownerEnv.OWNER_CLUSTER_ARN ?? '',
-    secretArn: ownerEnv.OWNER_SECRET_ARN ?? '',
-    database: OWNER_DATABASE,
-  };
   queueArn = resolve(stack.resolve(stack.ownerDb.queue.queueArn) as unknown);
   const roleId = stack.getLogicalId(stack.fn.role?.node.defaultChild as never);
   const policies = Object.values(template.findResources('AWS::IAM::Policy')) as Array<{
@@ -125,6 +124,14 @@ beforeAll(() => {
     ['ingest', ownerFunction('OwnerIngest')],
     ['schema', ownerFunction('OwnerSchema')],
   ];
+  const connection = (env: Record<string, string>): DbConnection => ({
+    resourceArn: env.OWNER_CLUSTER_ARN ?? '',
+    secretArn: env.OWNER_SECRET_ARN ?? '',
+    database: OWNER_DATABASE,
+  });
+  adminDb = connection(ownerEnv);
+  ingestDb = connection(readEnv(ownerFunction('OwnerIngest')));
+  schemaDb = connection(readEnv(ownerFunction('OwnerSchema')));
   roles = Object.fromEntries(
     functions.map(([name, fn]) => [
       name,
@@ -588,7 +595,11 @@ describe('the owner roles grant only the AWS commands their functions use', () =
     for (const call of calls) {
       for (const request of iamRequests(call, secrets)) {
         expect(isAllowed(roles[role] ?? [], request), request.action).toBe(true);
-        if (request.action.startsWith('rds-data:') || request.action.startsWith('sqs:')) {
+        if (
+          request.action.startsWith('rds-data:') ||
+          request.action.startsWith('sqs:') ||
+          [adminDb, ingestDb, schemaDb].some(({ secretArn }) => request.resource === secretArn)
+        ) {
           expect(isAllowed(grants, request), request.action).toBe(false);
         }
       }
@@ -619,7 +630,7 @@ describe('the owner roles grant only the AWS commands their functions use', () =
     const sql = mockClient(rds);
     sql.on(ExecuteStatementCommand).resolves({ records: [[{ stringValue: '{}' }]] });
     const dynamo = fakeDynamo();
-    const db = new DataApi(rds, dbSecret);
+    const db = new DataApi(rds, adminDb);
     const { kv } = createMemoryStorage();
     const owner = { generation: 'test-owner', keys: [] };
     await kv.set(ADMIN_KEY, owner);
@@ -648,7 +659,7 @@ describe('the owner roles grant only the AWS commands their functions use', () =
       ip: () => '203.0.113.7',
       now: Date.now,
     });
-    const headers = { 'x-origin-verify': originSecret, Authorization: `Bearer ${token}` };
+    const headers = { 'x-origin-verify': originSecret, Cookie: `${ADMIN_SESSION_COOKIE}=${token}` };
     const enroll = await app.request(origin + '/api/admin-auth/enroll/options', {
       method: 'POST',
       headers: { ...headers, Origin: origin, 'Content-Type': 'application/json' },
@@ -697,11 +708,22 @@ describe('the owner roles grant only the AWS commands their functions use', () =
     sql.on(BeginTransactionCommand).resolves({ transactionId: 'policy-test-transaction' });
     sql.on(CommitTransactionCommand).resolves({});
     sql.on(RollbackTransactionCommand).resolves({});
-    const db = new DataApi(rds, dbSecret);
-    await ingestHandler(db)({ maintenance: true });
+    await ingestHandler(new DataApi(rds, ingestDb))({ maintenance: true });
     check('ingest', sql.calls().map(record));
     sql.resetHistory();
-    await migrate(db, [{ id: 'policy-example', sql: 'SELECT 1' }]);
+    const db = new DataApi(rds, schemaDb);
+    const secrets = new SecretsManagerClient({ region: DEPLOY_REGION });
+    const reads = mockClient(secrets);
+    reads.on(GetSecretValueCommand, { SecretId: adminDb.secretArn }).resolves({
+      SecretString: JSON.stringify({ username: 'longtweet_admin', password: 'fixture-admin' }),
+    });
+    reads.on(GetSecretValueCommand, { SecretId: ingestDb.secretArn }).resolves({
+      SecretString: JSON.stringify({ username: 'longtweet_ingest', password: 'fixture-ingest' }),
+    });
+    await migrate(db, [{ id: 'policy-example', sql: 'SELECT 1' }], {
+      admin: await readOwnerPassword(secrets, adminDb.secretArn, 'longtweet_admin'),
+      ingest: await readOwnerPassword(secrets, ingestDb.secretArn, 'longtweet_ingest'),
+    });
     sql.on(ExecuteStatementCommand, { sql: 'SELECT failure' }).rejects(new Error('Fake SQL error'));
     await expect(migrate(db, [{ id: 'policy-invalid', sql: 'SELECT failure' }])).rejects.toThrow(
       'Fake SQL error',
@@ -719,7 +741,15 @@ describe('the owner roles grant only the AWS commands their functions use', () =
         'RollbackTransactionCommand',
       ]),
     );
-    check('schema', sql.calls().map(record));
+    const refs = Object.fromEntries(
+      [adminDb, ingestDb].map(({ secretArn }) => [secretArn, secretArn]),
+    );
+    check('schema', [...sql.calls(), ...reads.calls()].map(record), refs);
+    const statements = sql
+      .commandCalls(ExecuteStatementCommand)
+      .map(({ args }) => args[0].input.sql);
+    expect(statements[0]).toContain('pg_advisory_xact_lock');
+    expect(statements[1]).toContain('CREATE TABLE IF NOT EXISTS schema_migrations');
 
     const sqs = new SQSClient({ region: DEPLOY_REGION });
     const queue = mockClient(sqs);
@@ -740,8 +770,23 @@ describe('the owner roles grant only the AWS commands their functions use', () =
     expect(
       isAllowed(roles.ingest ?? [], {
         action: 'rds-data:BeginTransaction',
-        resource: dbSecret.resourceArn,
+        resource: ingestDb.resourceArn,
       }),
     ).toBe(false);
+  });
+
+  it('keeps all database credentials from publish and the other runtime roles', () => {
+    expect(new Set([adminDb.secretArn, ingestDb.secretArn, schemaDb.secretArn]).size).toBe(3);
+    for (const [id, connection] of Object.entries({
+      admin: adminDb,
+      ingest: ingestDb,
+      schema: schemaDb,
+    })) {
+      const request = { action: 'secretsmanager:GetSecretValue', resource: connection.secretArn };
+      expect(isAllowed(grants, request)).toBe(false);
+      for (const role of ['admin', 'ingest', 'relay']) {
+        expect(isAllowed(roles[role] ?? [], request), role).toBe(role === id);
+      }
+    }
   });
 });

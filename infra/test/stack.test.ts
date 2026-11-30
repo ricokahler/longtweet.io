@@ -2,6 +2,8 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { App } from 'aws-cdk-lib';
+import { CachePolicy } from 'aws-cdk-lib/aws-cloudfront';
+import { ADMIN_SESSION_COOKIE } from '../../src/shared/constants';
 import { Match, Template } from 'aws-cdk-lib/assertions';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { DEPLOY_REGION, stackName, stageConfig, type StageConfig } from '../config';
@@ -309,7 +311,7 @@ describe('effective IAM grants', () => {
     );
     expect(can('logs:CreateLogGroup', '*')).toBe(false);
     const secrets = Object.keys(resourcesOfType(template, 'AWS::SecretsManager::Secret'));
-    expect(secrets).toHaveLength(4);
+    expect(secrets).toHaveLength(6);
     for (const secretId of secrets) {
       expect(can('secretsmanager:GetSecretValue', `{${secretId}}`), secretId).toBe(
         /^(OriginSecret|StateSecret)/.test(secretId),
@@ -705,57 +707,74 @@ describe('CloudFront', () => {
     expect(response).not.toMatch(/statusCode|status:/);
   });
 
-  it('sends /api/* to API Gateway with caching off and all methods', () => {
+  it('disables caching on the APIs and admin HTML and forwards cookies only to the owner API', () => {
     const behaviors = distribution().CacheBehaviors as Array<Record<string, unknown>>;
-    expect(behaviors).toHaveLength(1);
-    const api = behaviors[0] ?? {};
-    expect(api.PathPattern).toBe('/api/*');
-    expect(api.AllowedMethods).toEqual([
-      'GET',
-      'HEAD',
-      'OPTIONS',
-      'PUT',
-      'PATCH',
-      'POST',
-      'DELETE',
-    ]);
-    expect(api.ViewerProtocolPolicy).toBe('https-only');
     const origins = distribution().Origins as Array<Record<string, unknown>>;
-    const apiOrigin = origins.find((o) => o.Id === api.TargetOriginId);
-    expect(json(apiOrigin?.DomainName)).toContain('execute-api');
-    expect(apiOrigin?.CustomOriginConfig).toMatchObject({ OriginProtocolPolicy: 'https-only' });
-
-    // Authorization is forwarded through a cache policy that never caches
-    // (the API answers no-store); the viewer's address through the origin request policy.
-    const [cacheId, cachePolicy] = only(resourcesOfType(template, 'AWS::CloudFront::CachePolicy'));
-    expect(api.CachePolicyId).toEqual({ Ref: cacheId });
-    expect(cachePolicy.Properties.CachePolicyConfig).toMatchObject({
-      MinTTL: 0,
-      DefaultTTL: 0,
-      MaxTTL: 1,
-      ParametersInCacheKeyAndForwardedToOrigin: {
-        HeadersConfig: { HeaderBehavior: 'whitelist', Headers: ['Authorization'] },
-        CookiesConfig: { CookieBehavior: 'none' },
-      },
-    });
-    const [requestId, requestPolicy] = only(
-      resourcesOfType(template, 'AWS::CloudFront::OriginRequestPolicy'),
+    const expected = [
+      '/admin',
+      '/admin/*',
+      '/api/admin/*',
+      '/api/admin-auth/*',
+      '/api/config',
+      '/api/health',
+      '/api/*',
+    ];
+    expect(behaviors.map((behavior) => behavior.PathPattern)).toEqual(expected);
+    const requestPolicies = resourcesOfType(template, 'AWS::CloudFront::OriginRequestPolicy');
+    for (const behavior of behaviors) {
+      expect(behavior.CachePolicyId).toBe(CachePolicy.CACHING_DISABLED.cachePolicyId);
+      if (!String(behavior.PathPattern).startsWith('/api/')) {
+        expect(behavior.AllowedMethods).toEqual(['GET', 'HEAD']);
+        expect(behavior.FunctionAssociations).toHaveLength(2);
+        expect(behavior.OriginRequestPolicyId).toBeUndefined();
+        continue;
+      }
+      expect(behavior.AllowedMethods).toEqual([
+        'GET',
+        'HEAD',
+        'OPTIONS',
+        'PUT',
+        'PATCH',
+        'POST',
+        'DELETE',
+      ]);
+      expect(behavior.ViewerProtocolPolicy).toBe('https-only');
+      const target = origins.find((origin) => origin.Id === behavior.TargetOriginId);
+      expect(json(target?.DomainName)).toContain('execute-api');
+      expect(target?.CustomOriginConfig).toMatchObject({ OriginProtocolPolicy: 'https-only' });
+      const { Ref } = behavior.OriginRequestPolicyId as { Ref: string };
+      const request = requestPolicies[Ref]?.Properties.OriginRequestPolicyConfig;
+      if (['/api/config', '/api/health', '/api/*'].includes(String(behavior.PathPattern))) {
+        if (behavior.PathPattern === '/api/*')
+          expect(behavior.FunctionAssociations).toHaveLength(1);
+        else expect(behavior.FunctionAssociations).toBeUndefined();
+        expect(request).toMatchObject({
+          HeadersConfig: {
+            HeaderBehavior: 'allExcept',
+            Headers: ['Host', 'CloudFront-Viewer-Address'],
+          },
+          CookiesConfig: { CookieBehavior: 'none' },
+        });
+      } else {
+        expect(request).toMatchObject({
+          HeadersConfig: { HeaderBehavior: 'whitelist' },
+          CookiesConfig: { CookieBehavior: 'whitelist', Cookies: [ADMIN_SESSION_COOKIE] },
+        });
+        expect(
+          (request as { HeadersConfig: { Headers: string[] } }).HeadersConfig.Headers,
+        ).toContain('CloudFront-Viewer-Address');
+      }
+    }
+    expect((distribution().DefaultCacheBehavior as Record<string, unknown>).CachePolicyId).toBe(
+      CachePolicy.CACHING_OPTIMIZED.cachePolicyId,
     );
-    expect(api.OriginRequestPolicyId).toEqual({ Ref: requestId });
-    const headers = requestPolicy.Properties.OriginRequestPolicyConfig as {
-      HeadersConfig: { HeaderBehavior: string; Headers: string[] };
-      CookiesConfig: { CookieBehavior: string };
-    };
-    expect(headers.HeadersConfig.HeaderBehavior).toBe('whitelist');
-    expect(headers.HeadersConfig.Headers).toContain('CloudFront-Viewer-Address');
-    expect(headers.HeadersConfig.Headers.map((h) => h.toLowerCase())).not.toContain('host');
-    expect(headers.CookiesConfig.CookieBehavior).toBe('none');
   });
 
   it('proves CloudFront to the API with a secret header from Secrets Manager', () => {
     const behaviors = distribution().CacheBehaviors as Array<Record<string, unknown>>;
     const origins = distribution().Origins as Array<Record<string, unknown>>;
-    const apiOrigin = origins.find((o) => o.Id === behaviors[0]?.TargetOriginId);
+    const api = behaviors.find((behavior) => behavior.PathPattern === '/api/*');
+    const apiOrigin = origins.find((o) => o.Id === api?.TargetOriginId);
     const header = (
       apiOrigin?.OriginCustomHeaders as Array<{ HeaderName: string; HeaderValue: unknown }>
     ).find((h) => h.HeaderName === 'x-origin-verify');
@@ -772,7 +791,7 @@ describe('CloudFront', () => {
 
   it('uses stage names for the owner secrets and tags every secret', () => {
     const secrets = Object.values(resourcesOfType(template, 'AWS::SecretsManager::Secret'));
-    expect(secrets).toHaveLength(4);
+    expect(secrets).toHaveLength(6);
     for (const secret of secrets) {
       if (String(secret.Properties.Description).includes('owner passkey')) {
         expect(secret.Properties.Name).toBe('LongTweet-staging-admin-enrollment');
@@ -816,15 +835,16 @@ describe('CloudFront', () => {
     expect(dynamicReferences.every((ref) => !ref.slice(0, 160).includes(stateId))).toBe(true);
   });
 
-  it('turns S3 403s (missing keys) into the 404 page with status 404', () => {
-    expect(distribution().CustomErrorResponses).toEqual([
-      {
-        ErrorCode: 403,
-        ResponseCode: 404,
-        ResponsePagePath: '/app/404.html',
-        ErrorCachingMinTTL: 10,
-      },
-    ]);
+  it('disables error caching and still maps missing S3 objects to a 404', () => {
+    const errors = distribution().CustomErrorResponses as Array<Record<string, unknown>>;
+    expect(errors.find(({ ErrorCode }) => ErrorCode === 403)).toEqual({
+      ErrorCode: 403,
+      ResponseCode: 404,
+      ResponsePagePath: '/app/404.html',
+      ErrorCachingMinTTL: 0,
+    });
+    expect(errors.map(({ ErrorCode }) => ErrorCode)).toContain(503);
+    expect(errors.every(({ ErrorCachingMinTTL }) => ErrorCachingMinTTL === 0)).toBe(true);
   });
 
   it('has no access logging, modern TLS and HTTP/3', () => {
@@ -850,7 +870,9 @@ describe('CloudFront', () => {
       }),
     });
     const behavior = distribution().DefaultCacheBehavior as Record<string, unknown>;
-    const api = (distribution().CacheBehaviors as Array<Record<string, unknown>>)[0];
+    const api = (distribution().CacheBehaviors as Array<Record<string, unknown>>).find(
+      (item) => item.PathPattern === '/api/*',
+    );
     expect(behavior.ResponseHeadersPolicyId).toBeDefined();
     expect(api?.ResponseHeadersPolicyId).toEqual(behavior.ResponseHeadersPolicyId);
   });
@@ -966,6 +988,8 @@ describe('owner database isolation', () => {
       StartingPosition: 'TRIM_HORIZON',
       BisectBatchOnFunctionError: true,
       MaximumRetryAttempts: 10,
+      MaximumRecordAgeInSeconds: 43_200,
+      Tags: Match.absent(),
       DestinationConfig: { OnFailure: { Destination: Match.anyValue() } },
     });
     template.hasResourceProperties('AWS::Lambda::EventSourceMapping', {
@@ -982,11 +1006,31 @@ describe('owner database isolation', () => {
     expect(owner).toHaveLength(5);
     expect(owner.every((fn) => fn.Properties.VpcConfig === undefined)).toBe(true);
 
-    synth(stageConfig('production')).template.hasResource('AWS::RDS::DBCluster', {
-      DeletionPolicy: 'Snapshot',
+    const production = synth(stageConfig('production')).template;
+    production.hasResource('AWS::RDS::DBCluster', {
+      DeletionPolicy: 'Retain',
       UpdateReplacePolicy: 'Snapshot',
       Properties: { DeletionProtection: true, BackupRetentionPeriod: 14, StorageEncrypted: true },
     });
+    production.hasResource('AWS::RDS::DBInstance', {
+      DeletionPolicy: 'Retain',
+      Properties: { DBInstanceClass: 'db.serverless' },
+    });
+    template.hasResource('AWS::RDS::DBCluster', {
+      DeletionPolicy: 'Delete',
+      UpdateReplacePolicy: 'Delete',
+      Properties: { DBClusterIdentifier: 'longtweet-staging-owner' },
+    });
+    for (const suffix of ['database', 'admin-db', 'ingest-db']) {
+      template.hasResource('AWS::SecretsManager::Secret', {
+        DeletionPolicy: 'Delete',
+        Properties: { Name: `LongTweet-staging-owner-${suffix}` },
+      });
+      production.hasResource('AWS::SecretsManager::Secret', {
+        DeletionPolicy: 'Retain',
+        Properties: { Name: `LongTweet-production-owner-${suffix}` },
+      });
+    }
   });
 
   it('keeps CloudFront and the default publish route independent of owner resources', () => {
@@ -1001,12 +1045,14 @@ describe('owner database isolation', () => {
     const publicId = stack.getLogicalId(stack.fn.node.defaultChild as never);
     const ownerId = stack.getLogicalId(stack.admin.node.defaultChild as never);
     const cdnId = stack.getLogicalId(stack.distribution.node.defaultChild as never);
-    const secretId = Object.entries(resources).find(
-      ([, item]) =>
-        item.Type === 'AWS::SecretsManager::Secret' &&
-        item.Properties.Name === 'LongTweet-staging-owner-database',
-    )?.[0];
-    if (!secretId) throw new Error('Missing owner Data API secret');
+    const secretIds = Object.entries(resources)
+      .filter(
+        ([, item]) =>
+          item.Type === 'AWS::SecretsManager::Secret' &&
+          String(item.Properties.Name).startsWith('LongTweet-staging-owner-'),
+      )
+      .map(([id]) => id);
+    expect(secretIds).toHaveLength(3);
     const routes = Object.entries(resources).filter(
       ([, item]) => item.Type === 'AWS::ApiGatewayV2::Route',
     );
@@ -1035,7 +1081,7 @@ describe('owner database isolation', () => {
       }
     }
     for (const id of [cdnId, publicId, defaultRoute]) visit(id);
-    for (const id of [clusterId, queueId, ownerId, secretId]) expect(seen).not.toContain(id);
+    for (const id of [clusterId, queueId, ownerId, ...secretIds]) expect(seen).not.toContain(id);
     expect(json(resources[publicId]?.Properties)).not.toMatch(/OWNER_(CLUSTER|SECRET)_ARN/);
     expect(routes.map(([, resource]) => resource.Properties.RouteKey)).toEqual(
       expect.arrayContaining(['ANY /api/admin/{proxy+}', 'ANY /api/admin-auth/{proxy+}']),

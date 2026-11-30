@@ -1,6 +1,7 @@
 import AxeBuilder from '@axe-core/playwright';
 import { expect, test, type CDPSession } from '@playwright/test';
 import { ADMIN_TEST_TOKEN, E2E_BASE_URL, E2E_PORT } from './env';
+import { ADMIN_SESSION_COOKIE } from '../src/shared/constants';
 
 // Enrollment consumes a token for this server run.
 test.describe.configure({ retries: 0 });
@@ -29,6 +30,7 @@ test('owner enrolls and signs in with WebAuthn, then verifies to add another pas
 
   const landing = await page.goto('/admin/enroll');
   expect(landing?.headers()['x-robots-tag']).toBe('noindex, nofollow');
+  expect(landing?.headers()['cache-control']).toBe('no-store');
   const unauthenticated = await page.request.get('/api/admin/content');
   expect(unauthenticated.status()).toBe(401);
   expect(unauthenticated.headers()['cache-control']).toBe('no-store');
@@ -88,19 +90,19 @@ test('owner enrolls and signs in with WebAuthn, then verifies to add another pas
   await expect(page.getByText('Passkey added.')).toBeVisible();
   await expect(page.getByText('2 of 5 passkeys registered.')).toBeVisible();
 
-  const bearer = await page.evaluate(() => {
-    const token = sessionStorage.getItem('longtweet:admin-session');
-    if (!token || localStorage.getItem('longtweet:admin-session')) {
-      throw new Error('Expected the admin bearer only in sessionStorage');
-    }
-    return token;
-  });
+  const cookie = (await context.cookies()).find(({ name }) => name === ADMIN_SESSION_COOKIE);
+  expect(cookie).toMatchObject({ httpOnly: true, secure: true, sameSite: 'Strict', path: '/' });
+  expect(await page.evaluate(() => document.cookie)).not.toContain(ADMIN_SESSION_COOKIE);
+  expect(await page.evaluate(() => sessionStorage.getItem('longtweet:admin-session'))).toBeNull();
+  expect(await page.evaluate(() => localStorage.getItem('longtweet:admin-session'))).toBeNull();
+  await page.reload();
+  await expect(page.getByRole('heading', { name: 'Admin dashboard' })).toBeVisible();
   await page.getByRole('button', { name: 'Sign out' }).click();
   await expect(page.getByRole('heading', { name: 'Admin sign-in' })).toBeVisible();
   expect(
     (
       await page.request.get('/api/admin/session', {
-        headers: { Authorization: `Bearer ${bearer}` },
+        headers: { Cookie: `${ADMIN_SESSION_COOKIE}=${cookie?.value ?? ''}` },
       })
     ).status(),
   ).toBe(401);
