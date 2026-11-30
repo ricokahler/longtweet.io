@@ -1,10 +1,9 @@
 import { DynamoDBClient } from '@aws-sdk/client-dynamodb';
 import { SendMessageBatchCommand, SQSClient } from '@aws-sdk/client-sqs';
-import type { DynamoDBStreamEvent } from 'aws-lambda';
 import { DynamoKeyValueStore } from '../adapters/dynamodb';
 import type { KeyValueStore } from '../adapters/types';
 import { sha256Hex } from '../ids';
-import { streamEvents, type ContentEvent } from './events';
+import { streamEvents, type ContentEvent, type RelayStreamRecord } from './events';
 
 const BATCH_SIZE = 10;
 const FALLBACK_PREFIX = 'owner-relay/';
@@ -29,7 +28,7 @@ export function enqueueContent(client: SQSClient, queueUrl: string) {
 }
 
 type Fallback = Pick<KeyValueStore, 'set' | 'get' | 'listPage' | 'delete'>;
-type RelayEvent = DynamoDBStreamEvent | { replay: true };
+type RelayEvent = { Records: RelayStreamRecord[] } | { replay: true };
 
 export function relayHandler(enqueue: ReturnType<typeof enqueueContent>, fallback: Fallback) {
   return async (event: RelayEvent) => {

@@ -1,6 +1,12 @@
 import type { DynamoDBRecord } from 'aws-lambda';
 import type { Provider } from '../../shared/types';
 
+export type RelayStreamRecord = Omit<DynamoDBRecord, 'dynamodb'> & {
+  dynamodb?: Omit<NonNullable<DynamoDBRecord['dynamodb']>, 'ApproximateCreationDateTime'> & {
+    ApproximateCreationDateTime?: number | string;
+  };
+};
+
 interface EventBase {
   entity_id: string;
   created_at: string;
@@ -20,12 +26,31 @@ function object(value: unknown): Record<string, unknown> | null {
     : null;
 }
 
-function date(value: unknown) {
-  if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}T/.test(value)) return null;
-  const ms = Date.parse(value);
-  if (!Number.isFinite(ms)) return null;
-  const iso = new Date(ms).toISOString();
+function isoDate(milliseconds: number) {
+  const timestamp = new Date(milliseconds);
+  if (!Number.isFinite(timestamp.getTime())) return null;
+  const iso = timestamp.toISOString();
   return /^[0-9]{4}-/.test(iso) && !iso.startsWith('0000-') ? iso : null;
+}
+
+function date(value: unknown) {
+  return typeof value === 'string' && /^\d{4}-\d{2}-\d{2}T/.test(value)
+    ? isoDate(Date.parse(value))
+    : null;
+}
+
+function streamDate(value: unknown) {
+  if (typeof value === 'number') return isoDate(value * 1000);
+  if (
+    typeof value !== 'string' ||
+    !/^\d{4}-\d{2}-\d{2}T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})$/.test(
+      value,
+    )
+  )
+    return null;
+  const day = value.slice(0, 10);
+  if (isoDate(Date.parse(`${day}T00:00:00Z`))?.slice(0, 10) !== day) return null;
+  return date(value);
 }
 
 function identifier(value: unknown, max = 200): value is string {
@@ -91,23 +116,18 @@ function image(value: string | undefined): unknown {
   }
 }
 
-export function streamEvents(record: DynamoDBRecord): ContentEvent[] {
+export function streamEvents(record: RelayStreamRecord): ContentEvent[] {
   const stream = record.dynamodb;
   const pk = stream?.Keys?.pk?.S;
   const id = stream?.Keys?.sk?.S;
   if (pk !== 'posts' && pk !== 'users') return [];
-  const seconds = stream?.ApproximateCreationDateTime;
   const sequence = stream?.SequenceNumber;
-  if (
-    seconds === undefined ||
-    !identifier(id) ||
-    !identifier(record.eventSourceARN, 512) ||
-    !streamSequence(sequence)
-  )
+  if (!identifier(id) || !identifier(record.eventSourceARN, 512) || !streamSequence(sequence))
     throw new Error('Incomplete content stream record');
   const streamKey = `${record.eventSourceARN}/${pk}/${id}`;
   if (!identifier(streamKey, 512)) throw new Error('Invalid content stream key');
-  const occurred = new Date(seconds * 1000).toISOString();
+  const occurred = streamDate(stream?.ApproximateCreationDateTime);
+  if (!occurred) throw new Error('Invalid content stream timestamp');
   const before = image(stream?.OldImage?.v?.S);
   const after = image(stream?.NewImage?.v?.S);
   const identify = (event: ContentEvent | null): ContentEvent[] =>

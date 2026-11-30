@@ -29,7 +29,7 @@ import type { SessionResponse } from '../../shared/types';
 import { createSiteListener } from '../site-listener';
 import { readPostgresContent } from './content';
 import { DataApi, OWNER_DATABASE, dbRequestDeadline } from './data';
-import { streamEvents } from './events';
+import { streamEvents, type RelayStreamRecord } from './events';
 import { ingestHandler } from './ingest';
 import { migrate, readMigrations } from './migrate';
 import { PostgresOwnerStore } from './owner-store';
@@ -381,6 +381,95 @@ it('serves and deletes public posts during outages and replays a deletion after 
     );
   }
 }, 30_000);
+
+it('replays a deletion from the AWS CLI v2 GetRecords payload', async () => {
+  const streamArn =
+    'arn:aws:dynamodb:us-east-1:111111111111:table/example/stream/2026-11-30T12:00:00.000';
+  const id = 'cli-replay';
+  const cliPage = {
+    NextShardIterator: 'fixture-next-iterator',
+    Records: [
+      {
+        eventID: 'fixture-event-id',
+        eventName: 'MODIFY',
+        eventVersion: '1.1',
+        eventSource: 'aws:dynamodb',
+        awsRegion: 'us-east-1',
+        dynamodb: {
+          ApproximateCreationDateTime: '2026-11-30T12:30:00+00:00',
+          Keys: { pk: { S: 'posts' }, sk: { S: id } },
+          OldImage: {
+            v: {
+              S: JSON.stringify({
+                id,
+                authorId: 'test-writer',
+                createdAt: '2026-11-27T09:00:00Z',
+                lang: 'en',
+                provider: 'local',
+              }),
+            },
+          },
+          NewImage: { v: { S: '{"deleted":true}' } },
+          SequenceNumber: '123456789012345678901',
+          SizeBytes: 180,
+          StreamViewType: 'NEW_AND_OLD_IMAGES',
+        },
+      },
+    ],
+  } as const;
+  // The runbook's jq step adds the source ARN and drops the shard iterator.
+  const payload = {
+    Records: cliPage.Records.map((record) => ({ ...record, eventSourceARN: streamArn })),
+  };
+  const sqs = new SQSClient({ region: 'us-east-1' });
+  const queue = mockClient(sqs);
+  queue.on(SendMessageBatchCommand).resolves({});
+  try {
+    await relayHandler(enqueueContent(sqs, 'test-queue'), createMemoryStorage(clock).kv)(payload);
+    const messages = queue.commandCalls(SendMessageBatchCommand).flatMap(({ args }) =>
+      (args[0].input.Entries ?? []).map(({ Id, MessageBody }) => ({
+        messageId: Id ?? '',
+        body: MessageBody ?? '',
+      })),
+    );
+    expect(messages.map(({ body }) => JSON.parse(body) as unknown)).toContainEqual({
+      kind: 'post_deleted',
+      entity_id: id,
+      author_id: 'test-writer',
+      language: 'en',
+      provider: 'local',
+      created_at: '2026-11-27T09:00:00.000Z',
+      occurred_at: '2026-11-30T12:30:00.000Z',
+      stream_key: `${streamArn}/posts/${id}`,
+      stream_sequence: '123456789012345678901',
+    });
+    expect(await ingestHandler(db)({ Records: messages } as SQSEvent)).toEqual({
+      batchItemFailures: [],
+    });
+    expect(
+      (
+        await pg.query('SELECT id FROM posts WHERE id = $1 AND deleted_at = $2', [
+          id,
+          '2026-11-30T12:30:00.000Z',
+        ])
+      ).rows,
+    ).toEqual([{ id }]);
+  } finally {
+    queue.restore();
+  }
+});
+
+it.each([undefined, null, {}, true, Infinity, 1e20, '1796041800', '2026-02-31T12:30:00Z'])(
+  'rejects invalid stream timestamps (%s) without a RangeError',
+  (timestamp) => {
+    const record = streamRecord('posts', 'cli-replay', null, {}, '12');
+    const malformed = {
+      ...record,
+      dynamodb: { ...record.dynamodb, ApproximateCreationDateTime: timestamp },
+    } as RelayStreamRecord;
+    expect(() => streamEvents(malformed)).toThrow('Invalid content stream timestamp');
+  },
+);
 
 it('acknowledges healthy queue messages when validation and SQL reject individual records', async () => {
   await pg.exec("ALTER TABLE content_events ADD CHECK (entity_id <> 'fixture-row-error')");
