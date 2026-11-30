@@ -333,12 +333,9 @@ describe('GitHubOidcStack', () => {
     });
 
     it('reaches the secrets only by name and by the stage tag', () => {
-      const names = [
-        'OriginSecret*',
-        'StateSecret*',
-        'AdminEnrollmentSecret*',
-        'LongTweet-production-*',
-      ].map((name) => `arn:aws:secretsmanager:us-east-1:${ACCOUNT}:secret:${name}`);
+      const names = ['OriginSecret*', 'StateSecret*', 'LongTweet-production-*'].map(
+        (name) => `arn:aws:secretsmanager:us-east-1:${ACCOUNT}:secret:${name}`,
+      );
       expect(statement(policy, 'CreateStageSecrets')).toMatchObject({
         Action: ['secretsmanager:CreateSecret', 'secretsmanager:TagResource'],
         Resource: names,
