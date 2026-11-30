@@ -79,7 +79,7 @@
     "preact-render-to-string": "^5.1.9",
     "react": "^16.13.1",
     "react-dom": "^16.13.1",
-    "rollup": "^2.21.0",
+    "rollup": "^2.80.0",
     "rollup-plugin-terser": "^6.1.0",
     "sanitize-html": "^1.27.0",
     "shortid": "^2.2.15",
