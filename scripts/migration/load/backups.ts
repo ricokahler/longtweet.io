@@ -7,6 +7,7 @@ const BACKUP_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 
 export interface ApplyWindow {
   exportedAt: string;
+  /** Apply start on the ledger database clock. */
   startedAt: string;
 }
 

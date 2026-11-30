@@ -12,7 +12,7 @@ afterAll(async () => {
   await Promise.all(connections.map((db) => db.close()));
 });
 
-export async function ledgerDb() {
+export async function ledgerDb(clock?: () => number) {
   const pg = new PGlite();
   connections.push(pg);
   const dir = fileURLToPath(new URL('../../../src/server/owner-db/migrations', import.meta.url));
@@ -29,7 +29,7 @@ export async function ledgerDb() {
   let fault: (
     sql: string,
     values: Map<string | undefined, string | number | null>,
-  ) => boolean = () => false;
+  ) => boolean | Promise<boolean> = () => false;
   sdk.on(ExecuteStatementCommand).callsFake(async (input: ExecuteStatementCommand['input']) => {
     const values = new Map(
       input.parameters?.map(({ name, value }) => [
@@ -37,7 +37,11 @@ export async function ledgerDb() {
         value?.stringValue ?? value?.longValue ?? null,
       ]),
     );
-    if (!input.sql || fault(input.sql, values)) throw new Error('Test database unavailable');
+    if (!input.sql || (await fault(input.sql, values)))
+      throw new Error('Test database unavailable');
+    if (clock && input.sql === 'SELECT to_json(now())::text') {
+      return { records: [[{ stringValue: JSON.stringify(new Date(clock()).toISOString()) }]] };
+    }
     const names: string[] = [];
     const sql = input.sql.replace(/(?<!:):([a-z_][a-z_0-9]*)/g, (match, name: string) => {
       if (!values.has(name)) return match;

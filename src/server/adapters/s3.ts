@@ -174,11 +174,15 @@ export class S3BlobStore implements BlobStore {
     return this.write(key, body, { ...options, ifNoneMatch: '*' });
   }
 
-  async read(key: string): Promise<BlobObject | null> {
+  async read(key: string, versionId?: string): Promise<BlobObject | null> {
     assertValidKey(key);
     try {
       const result = await this.#client.send(
-        new GetObjectCommand({ Bucket: this.#bucket, Key: key }),
+        new GetObjectCommand({
+          Bucket: this.#bucket,
+          Key: key,
+          ...(versionId === undefined ? {} : { VersionId: versionId }),
+        }),
       );
       const body = result.Body ? await result.Body.transformToByteArray() : new Uint8Array();
       return {
@@ -190,7 +194,8 @@ export class S3BlobStore implements BlobStore {
         ...(result.CacheControl ? { cacheControl: result.CacheControl } : {}),
       };
     } catch (error) {
-      if (await this.#isMissingKey(key, error)) return null;
+      if (versionId === undefined ? await this.#isMissingKey(key, error) : isMissing(error))
+        return null;
       throw error;
     }
   }

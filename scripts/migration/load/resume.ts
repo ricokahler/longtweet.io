@@ -33,15 +33,21 @@ export async function reconcilePending(
       const versions = await target.blobVersions(entry.key);
       const matches = versions.filter((version) => version.writeId === entry.writeId);
       const version = matches.length === 1 ? matches[0] : undefined;
-      if (version && isAddressableVersion(version.versionId)) {
+      if (
+        version &&
+        isAddressableVersion(version.versionId) &&
+        (entry.versionId === undefined || entry.versionId === version.versionId)
+      ) {
         const predecessor = versions[versions.indexOf(version) + 1]?.versionId;
-        const blob = version.current ? await target.blobGet(entry.key) : null;
-        // A unique historical receipt proves the write landed. The resume
-        // planner still checks current ownership before completing this post.
-        const matchesCurrent =
-          !version.current ||
-          (blob?.versionId === version.versionId && sha256(blob.body) === entry.sha256);
-        if (matchesCurrent && (!entry.previous || predecessor === entry.previous.versionId)) {
+        const blob = await target.blobGet(entry.key, version.versionId);
+        if (
+          blob?.versionId === version.versionId &&
+          blob.writeId === entry.writeId &&
+          sha256(blob.body) === entry.sha256 &&
+          version.current &&
+          (!entry.previous || predecessor === entry.previous.versionId) &&
+          (await target.blobGet(entry.key))?.versionId === version.versionId
+        ) {
           const outcome = {
             versionId: version.versionId,
             ...(entry.previous && predecessor ? { predecessorVersionId: predecessor } : {}),

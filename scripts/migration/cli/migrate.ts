@@ -47,7 +47,6 @@ async function isEmptyOrMissing(dir: string): Promise<boolean> {
 export interface CliDeps extends TargetDeps {
   log?: (line: string) => void;
   lockSettleMs?: number;
-  now?: () => number;
   ledger?: (spec?: TargetSpec) => MigrationLedger;
   verifyBackups?: (spec: TargetSpec, proof: BackupProof, window: ApplyWindow) => Promise<void>;
 }
@@ -93,9 +92,9 @@ async function main(argv: string[], deps: CliDeps): Promise<number> {
   await db.ping();
   const reader = openSnapshot(a.snapshot, a['snapshot-region']);
   const { manifest, hash } = await reader.readVerifiedManifest();
-  const startedAt = new Date((deps.now ?? Date.now)()).toISOString();
-  const runId = a.resume ?? `run-${newSnapshotId(startedAt)}`;
   const previous = a.resume ? await db.run(a.resume) : null;
+  const startedAt = previous?.startedAt ?? (await db.databaseNow());
+  const runId = a.resume ?? `run-${newSnapshotId(new Date(startedAt).toISOString())}`;
   const site = {
     siteUrl: a['site-url'] ?? previous?.site.siteUrl ?? DEFAULT_SITE.siteUrl,
     siteName: a['site-name'] ?? previous?.site.siteName ?? DEFAULT_SITE.siteName,
@@ -131,7 +130,7 @@ async function main(argv: string[], deps: CliDeps): Promise<number> {
     if (!backups?.dynamodb || !backups.aurora) fail('Apply requires both recorded backups', 2);
     await (deps.verifyBackups ?? verifyBackups)(spec, backups, {
       exportedAt: manifest.completedAt,
-      startedAt: previous?.startedAt ?? startedAt,
+      startedAt,
     });
   }
 

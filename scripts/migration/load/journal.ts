@@ -70,7 +70,7 @@ export type EntryStatus = 'done' | 'not-applied' | 'reverted' | 'ambiguous';
 export interface OutcomeLine {
   type: 'outcome';
   seq: number;
-  status: Exclude<EntryStatus, 'ambiguous'>;
+  status: EntryStatus;
   reason?: string;
   /** Blobs: the version the write created (S3 VersionId). */
   versionId?: string;
@@ -213,7 +213,7 @@ export async function readJournal(
     } catch {
       // A line cut short by a crash. An intent cut short was never written
       // (the write starts only after the intent is synced); an outcome cut
-      // short leaves its entry ambiguous, which rollback resolves.
+      // short leaves its entry ambiguous for reconciliation.
       continue;
     }
     if (line.type === 'header') header = line;

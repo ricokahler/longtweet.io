@@ -418,15 +418,9 @@ export async function applyUnit(u: Unit, ctx: LoadContext): Promise<UnitOutcome>
         applied.push(written);
         const notWritten = () => applied.splice(applied.indexOf(written), 1);
         let version: BlobVersion | null;
+        const attempt = { journal, seq };
         try {
-          version = await writeBlob(
-            ctx.target,
-            op,
-            cur,
-            writeId,
-            ctx.lock,
-            journal.assertAvailable,
-          );
+          version = await writeBlob(ctx.target, op, cur, writeId, ctx.lock, attempt);
         } catch (err) {
           if (err instanceof UncertainWrite || err instanceof StopRun) throw err;
           // S3 itself refused it, every time: nothing was written.
@@ -448,6 +442,7 @@ export async function applyUnit(u: Unit, ctx: LoadContext): Promise<UnitOutcome>
         // a failed post, nor by rollback, which refuses the post.
         const below = cur ? await versionBelow(ctx.target, op.key, version.versionId) : undefined;
         const confirmed = cur === null || (below !== undefined && below === previous?.versionId);
+        await verifyPutFence(ctx.lock, attempt, version);
         written.unconfirmed = !confirmed;
         await journal.outcome(seq, 'done', {
           versionId: version.versionId,
@@ -719,6 +714,34 @@ async function lookUp(
   return found ? addressable(key, found.versionId) : null;
 }
 
+interface BlobAttempt {
+  journal: WriteJournal;
+  seq: number;
+}
+
+async function verifyPutFence(
+  lock: RunLock | undefined,
+  attempt: BlobAttempt,
+  submitted?: Partial<BlobVersion>,
+) {
+  if (!lock) return;
+  try {
+    await lock.verify();
+  } catch (cause) {
+    const lost =
+      cause instanceof LockLost
+        ? cause
+        : new LockLost('Could not verify the migration fence; stopping', { cause });
+    await attempt.journal.outcome(attempt.seq, submitted ? 'ambiguous' : 'not-applied', {
+      ...submitted,
+      reason: submitted
+        ? 'Migration fence lost after the S3 PUT'
+        : 'Migration fence lost before the S3 PUT',
+    });
+    throw lost;
+  }
+}
+
 /**
  * A conditional blob write. Returns the version it created, or null when it
  * was not applied. On a failed condition (412) or an error, the key's
@@ -736,15 +759,16 @@ async function writeBlob(
   cur: Current,
   writeId: string,
   lock: RunLock | undefined,
-  assertAvailable?: () => void,
+  checkpoint: BlobAttempt,
 ): Promise<BlobVersion | null> {
   const options = { ...op.options, writeId };
   let version: BlobVersion | null;
   // The SDK does not retry S3 writes (store.ts): a retry would skip the lease
   // check and could create a second version.
   for (let attempt = 1; ; attempt++) {
-    // The lease, checked immediately before the PUT: S3 cannot be fenced.
-    assertAvailable?.();
+    // The fence read and lease check precede each PUT, including retries.
+    await verifyPutFence(lock, checkpoint);
+    checkpoint.journal.assertAvailable?.();
     lock?.assertHeld();
     try {
       version =
@@ -756,8 +780,8 @@ async function writeBlob(
               op.body,
               options,
             );
-      break;
     } catch (err) {
+      await verifyPutFence(lock, checkpoint, {});
       // No version id at all cannot be undone exactly: a hard stop.
       if (err instanceof MissingVersionId) throw new StopRun(err.message, { cause: err });
       const message = (err as Error).message;
@@ -771,7 +795,10 @@ async function writeBlob(
         );
       }
       if (attempt >= BLOB_REQUEST_ATTEMPTS) throw err;
+      continue;
     }
+    await verifyPutFence(lock, checkpoint, version ?? {});
+    break;
   }
   if (version === null) return lookUp(target, op.key, writeId, 'the PUT was refused (412)');
   return addressable(op.key, version.versionId);

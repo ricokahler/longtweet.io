@@ -44,9 +44,7 @@ bucket is the snapshot exporter, run by hand with a narrow read-only role
     adapters do the same in process). So a run that was paused (stopped,
     swapped out, a laptop lid) and woke up after its lock expired and a
     successor took it writes nothing to the key-value store. Blob writes
-    cannot be fenced: the lease is checked immediately before every PUT
-    and every DELETE (for a DELETE, again after the fenced lock is read
-    back), and each post ends with a fenced commit of its record. The AWS
+    cannot be fenced atomically. The tool reads the fence and checks the lease immediately before each PUT and DELETE. Each post ends with a fenced commit of its record. The AWS
     SDK does not retry S3 PUTs and DELETEs (they go through a client with
     `maxAttempts` 1): a retry would skip that check and could create a
     second version. The run retries a PUT itself only after an S3 error
@@ -214,20 +212,17 @@ Run the production import before cutover. New posts or deletions after cutover m
 
   The Postgres ledger records each write intent before the target write and its outcome afterward. Rollback reads these entries and previous DynamoDB values from Postgres. An optional local report can provide the run ID. A post with any uncertain write is listed for manual review and left alone. Rollback exits 3 when it encounters such a post.
 
-  If the process loses its lock or the ledger becomes unavailable, it stops writing. Resume with the same apply run ID, export and target. Resume verifies pending outcomes against fenced DynamoDB markers or exact S3 versions and reuses the confirmed steps. A write whose outcome still cannot be proved stays untouched and requires manual review.
+  If the process loses its lock or the ledger becomes unavailable, it stops writing. Resume with the same apply run ID, export and target. Resume verifies pending outcomes against fenced DynamoDB markers or the exact S3 version’s write ID, SHA-256 and current status. It reuses the confirmed steps. A write whose outcome still cannot be proved stays untouched and requires manual review.
 
 ## Residual risk
 
-S3 writes cannot be fenced by DynamoDB. A run checks its lease immediately
-before every S3 request, but a process that is suspended for more than half
-the lease between that check and the request (a laptop lid closed at that
-very moment, a VM paused) could still land one stale write after a
-successor took over. What keeps that unlikely and repairable:
+The tool rereads the DynamoDB fence immediately before every S3 PUT, including retries, and checks it again after the request. S3 and DynamoDB cannot share an atomic fence. A small window remains between the last fence read and S3 receiving the PUT. A request sent in that window may land after a successor takes over. If the tool detects fence loss after the PUT, it marks the outcome uncertain and stops before committing the post.
+
+These checks also limit stale writes:
 
 - the run stops itself once half its lease has passed without a heartbeat,
   and nothing revives it;
-- a successor can only take the lock once the lease and a 2-minute margin
-  have passed since the last heartbeat;
+- automatic takeover waits for the lease and a 2-minute margin after the last heartbeat;
 - run migrations from a machine that will not sleep: AWS CloudShell or a
   CI runner, not a laptop;
 - every run reads back every post it migrated and checks it, so a stale
@@ -305,7 +300,7 @@ traffic and cost come from the metrics in policy 1 of
 
 See the [runbook](runbook.md#rehearsing-the-legacy-post-migration) for staging and production commands, backup requirements, verification and rollback. Use `--report-dir` with apply to save a local copy of the report and write entries. The Postgres ledger is authoritative. `--batch-size` and `--concurrency` bound import work. `--site-url` and `--site-name` control the rebuilt page metadata.
 
-A `stage:` target reads the table, bucket, cluster and migration secret from the same stack outputs. A `config:` file selects the stack with `{"stage":"staging","region":"us-east-1"}`. The region is optional. `folder:` supports read-only planning with `MIGRATION_CLUSTER_ARN` and `MIGRATION_SECRET_ARN`. AWS apply checks both backup timestamps against the verified export and the original apply window.
+A `stage:` target reads the table, bucket, cluster and migration secret from the same stack outputs. A `config:` file selects the stack with `{"stage":"staging","region":"us-east-1"}`. The region is optional. `folder:` supports read-only planning with `MIGRATION_CLUSTER_ARN` and `MIGRATION_SECRET_ARN`. AWS apply checks both backup timestamps against the verified export and the original apply start recorded from the database clock.
 
 The operator needs these permissions on the destination stage.
 

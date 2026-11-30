@@ -74,7 +74,7 @@ export const isUncertain = (e: JournalEntry) =>
   (e.status === 'done' &&
     (e.predecessorUnconfirmed || (e.store === 'blob' && !isAddressableVersion(e.versionId))));
 
-const uncertainWrite = `(w.outcome IS NULL OR w.outcome @> '{"predecessorUnconfirmed":true}'
+const uncertainWrite = `(w.outcome IS NULL OR w.outcome->>'status' = 'ambiguous' OR w.outcome @> '{"predecessorUnconfirmed":true}'
   OR (w.outcome->>'status' = 'done' AND w.intent->>'store' = 'blob'
     AND COALESCE(w.outcome->>'versionId', '') IN ('', 'null')))`;
 
@@ -112,6 +112,10 @@ export class MigrationLedger {
 
   async ping() {
     await this.#execute('SELECT run_id FROM migration_runs LIMIT 0');
+  }
+
+  databaseNow() {
+    return this.#json<string>('SELECT to_json(now())::text');
   }
 
   async start(run: LedgerRun) {

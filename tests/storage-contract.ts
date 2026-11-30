@@ -717,6 +717,21 @@ export function blobContract(name: string, create: () => BlobStore | Promise<Blo
       expect([first?.versionId, second?.versionId]).not.toContain(third?.versionId);
     });
 
+    it('versions: reads the requested version and its own metadata', async () => {
+      const blobs = await create();
+      const key = 'posts/abc123xyz';
+      const first = await blobs.writeVersion(key, 'earlier', {
+        metadata: { 'lt-write-id': 'first' },
+      });
+      const second = await blobs.writeVersion(key, 'current');
+      const earlier = await blobs.read(key, first?.versionId);
+      expect(text(earlier)).toBe('earlier');
+      expect(earlier?.versionId).toBe(first?.versionId);
+      expect(earlier?.metadata).toEqual({ 'lt-write-id': 'first' });
+      expect((await blobs.read(key))?.versionId).toBe(second?.versionId);
+      expect(await blobs.read(key, 'missing-version')).toBeNull();
+    });
+
     it('versions: writeVersion has the same conditions as write', async () => {
       const blobs = await create();
       const key = 'posts/abc123xyz';

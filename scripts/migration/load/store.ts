@@ -119,7 +119,7 @@ export interface MigrationStore {
   ): Promise<boolean>;
   /** All or nothing: see KeyValueStore.transact. */
   kvTransact(ops: KvTransactOp[], conditions?: KvCondition[]): Promise<KvTransactResult>;
-  blobGet(key: string): Promise<StoredBlob | null>;
+  blobGet(key: string, versionId?: string): Promise<StoredBlob | null>;
   /** Writes a new version only if the blob is absent; null when it is not. */
   blobCreate(key: string, body: Uint8Array, options: BlobWriteOptions): Promise<BlobVersion | null>;
   /** Writes a new version only if the blob's ETag is still `etag`; null otherwise. */
@@ -247,8 +247,8 @@ export class AdapterMigrationStore implements MigrationStore {
     }
     return false;
   }
-  async blobGet(key: string): Promise<StoredBlob | null> {
-    const b = await this.storage.blobs.read(key);
+  async blobGet(key: string, versionId?: string): Promise<StoredBlob | null> {
+    const b = await this.storage.blobs.read(key, versionId);
     return b
       ? {
           body: b.body,
@@ -315,7 +315,7 @@ export function readOnly(store: MigrationStore): MigrationStore {
     kvGet: (k) => store.kvGet(k),
     kvList: (p) => store.kvList(p),
     postPageCount: () => store.postPageCount(),
-    blobGet: (k) => store.blobGet(k),
+    blobGet: (key, versionId) => store.blobGet(key, versionId),
     blobVersions: (k) => store.blobVersions(k),
     preflight: () => store.preflight(),
     kvCreate: refuse,
@@ -481,7 +481,7 @@ export function s3ClientsFor(
 function splitBlobStore(reads: BlobStore, writes: BlobStore): BlobStore {
   return {
     get: (key) => reads.get(key),
-    read: (key) => reads.read(key),
+    read: (key, versionId) => reads.read(key, versionId),
     listVersions: (key) => reads.listVersions(key),
     put: (key, body, options) => writes.put(key, body, options),
     delete: (key) => writes.delete(key),

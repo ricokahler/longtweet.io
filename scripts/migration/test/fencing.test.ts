@@ -951,6 +951,51 @@ describe('S3 requests', () => {
     }
   });
 
+  it('records a PUT as uncertain without committing when a successor takes the fence during the PUT', async () => {
+    const snap = await legacyBucketSnapshot();
+    const key = 'posts/bNoTitle7';
+    const clock = testClock();
+    const takeover: { successor?: MigrationLock } = {};
+    class TakeoverDuringPut extends AdapterMigrationStore {
+      override async blobCreate(...args: Parameters<AdapterMigrationStore['blobCreate']>) {
+        const result = await super.blobCreate(...args);
+        if (args[0] === key) {
+          const holder = await this.kvGet(MIGRATION_LOCK_KEY);
+          assert.equal(await this.kvDeleteIf(MIGRATION_LOCK_KEY, holder), true);
+          takeover.successor = await MigrationLock.acquire(this, lockOptions(clock, 'run-b'));
+        }
+        return result;
+      }
+    }
+    const target = new TakeoverDuringPut('memory', createMemoryStorage(clock.now));
+    const lock = await MigrationLock.acquire(target, lockOptions(clock, 'run-a'));
+    const journal = await journalFor('run-a');
+    try {
+      await assert.rejects(
+        runMigration({
+          reader: new LocalSnapshot(snap),
+          target,
+          targetDescription: 'memory',
+          journal,
+          lock,
+          concurrency: 1,
+        }),
+        LockLost,
+      );
+      const { entries } = await readJournal(path.join(journal.dir, 'written.jsonl'));
+      const page = must(entries.find((entry) => entry.store === 'blob' && entry.key === key));
+      assert.equal(page.status, 'ambiguous');
+      assert.equal(page.versionId, must(await target.blobGet(key)).versionId);
+      assert.match(page.reason ?? '', /fence lost after/);
+      assert.equal(((await target.kvGet(key)) as PostRecord).state, 'publishing');
+      assert.ok(!entries.some((entry) => entry.key === key && entry.commit));
+    } finally {
+      await journal.close();
+      await lock.release();
+      await takeover.successor?.release();
+    }
+  });
+
   it('a PUT whose error does not prove it was refused is never sent again: its post stays publishing, reported', async () => {
     const snap = await legacyBucketSnapshot();
     const key = 'posts/bNoTitle7';
