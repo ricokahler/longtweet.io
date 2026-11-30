@@ -59,7 +59,11 @@ export interface BlobStore {
    * (S3: a delete marker is the latest). S3: ListObjectVersions, then a
    * HeadObject per version for its metadata.
    */
-  listVersions(key: string, abortSignal?: AbortSignal): Promise<BlobVersionInfo[]>;
+  listVersions(
+    key: string,
+    abortSignal?: AbortSignal,
+    includeDeleteMarkers?: boolean,
+  ): Promise<BlobVersionInfo[]>;
 }
 
 export interface BlobVersionInfo {

@@ -36,6 +36,8 @@ import { canonicalJson, sha256 } from '../util/common';
 import { LockLost } from './journal';
 
 export const WRITE_ID_METADATA = 'lt-write-id';
+export const RUN_ID_METADATA = 'lt-run-id';
+export const ATTEMPT_ID_METADATA = 'lt-put-attempt';
 export const MARKER_FIELD = '_migration';
 
 export interface WriteMarker {
@@ -47,6 +49,8 @@ export interface StoredBlob {
   body: Uint8Array;
   etag: string;
   writeId: string | null;
+  runId?: string;
+  attemptId?: string;
   /** The current version's id. */
   versionId: string;
 }
@@ -61,6 +65,8 @@ export interface BlobVersionInfo {
   /** True for the version a plain read returns. */
   current: boolean;
   writeId: string | null;
+  runId?: string;
+  attemptId?: string;
 }
 
 /** A key that must hold exactly this value for a write to happen (the run's lock). */
@@ -92,6 +98,8 @@ export interface BlobWriteOptions extends Omit<
   'metadata' | 'ifMatch' | 'ifNoneMatch'
 > {
   writeId?: string;
+  runId?: string;
+  attemptId?: string;
 }
 
 export interface MigrationStore {
@@ -251,6 +259,7 @@ export class AdapterMigrationStore implements MigrationStore {
           body: b.body,
           etag: b.etag,
           writeId: b.metadata[WRITE_ID_METADATA] ?? null,
+          ...blobPutMetadata(b.metadata),
           // Empty only when the bucket is not versioned.
           versionId: b.versionId ?? '',
         }
@@ -288,11 +297,12 @@ export class AdapterMigrationStore implements MigrationStore {
     return this.storage.blobs.deleteVersion(key, versionId);
   }
   async blobVersions(key: string, abortSignal?: AbortSignal): Promise<BlobVersionInfo[]> {
-    const versions = await this.storage.blobs.listVersions(key, abortSignal);
+    const versions = await this.storage.blobs.listVersions(key, abortSignal, true);
     return versions.map((v) => ({
       versionId: v.versionId,
       current: v.current,
       writeId: v.metadata[WRITE_ID_METADATA] ?? null,
+      ...blobPutMetadata(v.metadata),
     }));
   }
   close() {
@@ -300,8 +310,29 @@ export class AdapterMigrationStore implements MigrationStore {
   }
 }
 
-function putOptions({ writeId, ...rest }: BlobWriteOptions): AdapterWriteOptions {
-  return { ...rest, ...(writeId ? { metadata: { [WRITE_ID_METADATA]: writeId } } : {}) };
+function blobPutMetadata(metadata: Record<string, string>) {
+  const runId = metadata[RUN_ID_METADATA];
+  const attemptId = metadata[ATTEMPT_ID_METADATA];
+  return { ...(runId ? { runId } : {}), ...(attemptId ? { attemptId } : {}) };
+}
+
+export function runIdOfWrite(writeId: string | null): string | undefined {
+  return writeId?.match(/^(.+):\d+$/u)?.[1];
+}
+
+export function blobRunId(blob: Pick<StoredBlob, 'runId' | 'writeId'>): string | undefined {
+  return blob.runId ?? runIdOfWrite(blob.writeId);
+}
+
+function putOptions({ writeId, runId, attemptId, ...rest }: BlobWriteOptions): AdapterWriteOptions {
+  return {
+    ...rest,
+    metadata: {
+      ...(writeId ? { [WRITE_ID_METADATA]: writeId } : {}),
+      ...(runId ? { [RUN_ID_METADATA]: runId } : {}),
+      ...(attemptId ? { [ATTEMPT_ID_METADATA]: attemptId } : {}),
+    },
+  };
 }
 
 /** A read-only view, for dry runs: every write is refused. */
@@ -479,7 +510,7 @@ function splitBlobStore(reads: BlobStore, writes: BlobStore): BlobStore {
   return {
     get: (key) => reads.get(key),
     read: (key, versionId, signal) => reads.read(key, versionId, signal),
-    listVersions: (key, signal) => reads.listVersions(key, signal),
+    listVersions: (key, signal, markers) => reads.listVersions(key, signal, markers),
     put: (key, body, options) => writes.put(key, body, options),
     delete: (key) => writes.delete(key),
     write: (key, body, options) => writes.write(key, body, options),

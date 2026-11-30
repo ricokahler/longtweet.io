@@ -1,6 +1,7 @@
 import { writeFile } from 'node:fs/promises';
 import { CloudFormationClient, DescribeStacksCommand } from '@aws-sdk/client-cloudformation';
 import {
+  DeleteObjectCommand,
   GetObjectCommand,
   HeadObjectCommand,
   ListObjectVersionsCommand,
@@ -22,7 +23,7 @@ import { verifyBackups, type ApplyWindow } from '../load/backups';
 import { PUT_SETTLE_MS } from '../load/ledger';
 import { MigrationLock } from '../load/lock';
 import { S3_REQUEST_TIMEOUT_MS } from '../load/s3-deadline';
-import { awsStore, kvWriteId } from '../load/store';
+import { ATTEMPT_ID_METADATA, awsStore, kvWriteId, withoutMarker } from '../load/store';
 import { userPostKey } from '../target/model';
 import { LocalSnapshot, publishSnapshot } from '../snapshot/store';
 import { must } from '../util/common';
@@ -165,6 +166,7 @@ async function target(label: string) {
     migrateCli([...targetArgs, '--snapshot', snapshot, '--concurrency', '1', ...opts], deps);
   const backup = ['--dynamodb-backup', proof.dynamodb, '--aurora-snapshot', proof.aurora];
   return {
+    bucket,
     dynamo,
     s3,
     ddbStub,
@@ -573,7 +575,7 @@ it('two successive takeovers share one pending PUT and the third runner waits', 
     const key = must(submitted[0]);
     const pending = must((await ledger.entries(id)).find((entry) => entry.store === 'blob'));
     const retry = new Date(applyAt + PUT_SETTLE_MS).toISOString();
-    expect(Date.parse(must(pending.putStartedAt))).toBe(applyAt);
+    expect(Date.parse(must(pending.putSentAt))).toBe(applyAt);
     const firstFence = must(await ledger.run(id)).writeFence;
     const oldLock = await t.store.kvGet(MIGRATION_LOCK_KEY);
     expect(await t.store.kvDeleteIf(MIGRATION_LOCK_KEY, oldLock)).toBe(true);
@@ -605,7 +607,7 @@ it('two successive takeovers share one pending PUT and the third runner waits', 
   }
 });
 
-it('checks again after the database-clock settle window and keeps the gate closed on absence', async () => {
+it('replays an absent PUT a day later using the recorded plan', async () => {
   const t = await target('pending-put-expiry');
   const snapshot = await t.snapshot('source', 'First', [first]);
   const submitted: string[] = [];
@@ -637,33 +639,211 @@ it('checks again after the database-clock settle window and keeps the gate close
       ),
     );
 
-    databaseTime++;
+    databaseTime = applyAt + 24 * 60 * 60_000;
     const before = t.s3.calls().length;
-    expect(await t.run(snapshot, '--resume', id)).toBe(2);
+    expect(await t.run(snapshot, '--resume', id)).toBe(0);
     expect((await ledger.entries(id)).find((e) => e.seq === entry.seq)).toMatchObject({
-      status: 'ambiguous',
+      status: 'done',
+      expiredPuts: [must(delayed).input.Metadata?.[ATTEMPT_ID_METADATA]],
     });
-    expect((await ledger.entries(id)).find((e) => e.seq === entry.seq)?.putSettled).toBeUndefined();
     const calls = t.s3.calls().slice(before);
     const check = calls.findIndex(
       ({ command, input }) =>
         command === 'ListObjectVersionsCommand' && (input as { Prefix?: string }).Prefix === key,
     );
     expect(check).toBeGreaterThanOrEqual(0);
-    expect(submitted).toEqual([key]);
-    expect(await t.store.blobVersions(key)).toHaveLength(0);
-    expect(await t.store.kvGet(MIGRATION_LOCK_KEY)).toBeNull();
-    expect(errors).toHaveBeenLastCalledWith(expect.stringContaining('still unsettled'));
-
-    await t.s3.client.send(new PutObjectCommand(must(delayed).input));
-    expect(await t.run(snapshot, '--resume', id)).toBe(0);
-    expect(submitted.filter((submittedKey) => submittedKey === key)).toEqual([key]);
+    expect(submitted.filter((submittedKey) => submittedKey === key)).toEqual([key, key]);
     expect(await t.store.blobVersions(key)).toHaveLength(1);
+    expect(await t.store.kvGet(MIGRATION_LOCK_KEY)).toBeNull();
+    expect(await t.undo('--run', id, '--dry-run')).toBe(3);
+    expect(t.lines.join('\n')).toContain('an expired PUT may still land after rollback');
   } finally {
     databaseTime = applyAt;
     errors.mockRestore();
   }
 });
+
+it('refuses to send changed bytes under the expired PUT intent', async () => {
+  const t = await target('expired-put-changed-plan');
+  const snapshot = await t.snapshot('source', 'First', [first]);
+  let sent = 0;
+  t.deps.aws.s3 = () =>
+    probePuts(t.s3.client, () => {
+      sent++;
+      return Promise.reject(Object.assign(new Error('PUT timed out'), { name: 'TimeoutError' }));
+    });
+  const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+  try {
+    expect(await t.run(snapshot, ...t.backup)).toBe(2);
+    const id = t.runId();
+    const entries = await postgres.ledger().entries(id);
+    const pending = must(entries.find((entry) => entry.putSentAt));
+    await postgres.pg.query(
+      "UPDATE migration_writes SET intent = jsonb_set(intent, '{sha256}', to_jsonb($3::text)) WHERE run_id = $1 AND seq = $2",
+      [id, pending.seq, 'different-planned-hash'],
+    );
+    databaseTime += PUT_SETTLE_MS;
+    expect(await t.run(snapshot, '--resume', id)).toBe(2);
+    expect(sent).toBe(1);
+    expect(errors).toHaveBeenLastCalledWith(expect.stringContaining('different bytes'));
+  } finally {
+    databaseTime = applyAt;
+    errors.mockRestore();
+  }
+});
+
+it('resumes immediately when a takeover finds an armed PUT that was never sent', async () => {
+  const t = await target('armed-put-takeover');
+  const snapshot = await t.snapshot('source', 'First', [first]);
+  let release!: () => void;
+  const allowSend = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  let armed!: () => void;
+  const beforeSend = new Promise<void>((resolve) => {
+    armed = resolve;
+  });
+  let paused = false;
+  postgres.failQueries(async (sql) => {
+    if (!paused && sql.includes('SET put_sent_at = clock_timestamp()')) {
+      paused = true;
+      armed();
+      await allowSend;
+    }
+    return false;
+  });
+  const old = t.run(snapshot, ...t.backup);
+  const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+  try {
+    await beforeSend;
+    const id = t.runId();
+    const ledger = postgres.ledger();
+    const intent = must((await ledger.entries(id)).find((entry) => entry.store === 'blob'));
+    expect(intent.putAttemptId).toBeDefined();
+    expect(intent.putSentAt).toBeUndefined();
+    const oldLock = await t.store.kvGet(MIGRATION_LOCK_KEY);
+    expect(await t.store.kvDeleteIf(MIGRATION_LOCK_KEY, oldLock)).toBe(true);
+    expect(await t.run(snapshot, '--resume', id)).toBe(0);
+    release();
+    expect(await old).toBe(2);
+    expect((await ledger.entries(id)).find((entry) => entry.seq === intent.seq)).toMatchObject({
+      status: 'not-applied',
+      putSettled: true,
+    });
+    expect(await t.store.blobVersions(intent.key)).toHaveLength(1);
+  } finally {
+    release();
+    await old;
+    postgres.failQueries(() => false);
+    errors.mockRestore();
+  }
+});
+
+it('verifies identical replacements after a late PUT and rolls back to the exact predecessor', async () => {
+  const t = await target('identical-replayed-replacement');
+  const snapshot = await t.snapshot('source', 'First', [first]);
+  const key = `posts/${first}`;
+  expect(await t.run(snapshot, ...t.backup)).toBe(0);
+  const base = must(await t.store.blobGet(key));
+  const recorded = await t.store.kvGet(key);
+  const original = withoutMarker(recorded);
+  expect(await t.store.kvReplace(key, recorded, original)).toBe(true);
+
+  let release!: () => void;
+  const allowLanding = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  let entered!: () => void;
+  const displaced = new Promise<void>((resolve) => {
+    entered = resolve;
+  });
+  const writes: PutObjectCommand[] = [];
+  t.deps.aws.s3 = () =>
+    probePuts(t.s3.client, async (putKey, _signal, put) => {
+      if (putKey !== key) return;
+      writes.push(put);
+      if (writes.length === 1) {
+        entered();
+        await allowLanding;
+      }
+    });
+  const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+  const old = t.run(snapshot, ...t.backup);
+  try {
+    await displaced;
+    const id = t.runId();
+    const ledger = postgres.ledger();
+    const oldLock = await t.store.kvGet(MIGRATION_LOCK_KEY);
+    expect(await t.store.kvDeleteIf(MIGRATION_LOCK_KEY, oldLock)).toBe(true);
+    databaseTime = applyAt + PUT_SETTLE_MS;
+    // Deliver the original request after replay succeeds, just before verify.
+    postgres.failQueries(async (_sql, values) => {
+      if (String(values.get('intent')).includes('"commit":true')) {
+        release();
+        expect(await old).toBe(2);
+      }
+      return false;
+    });
+    expect(await t.run(snapshot, '--resume', id)).toBe(0);
+    expect(writes.map(({ input }) => input.IfMatch)).toEqual([base.etag, base.etag]);
+    expect(writes.map(({ input }) => input.Body)).toEqual([base.body, base.body]);
+    const versions = await t.store.blobVersions(key);
+    expect(versions.map(({ runId }) => runId)).toEqual([id, id, base.runId]);
+    expect(versions.map(({ attemptId }) => attemptId).slice(0, 2)).toEqual([
+      writes[0]?.input.Metadata?.[ATTEMPT_ID_METADATA],
+      writes[1]?.input.Metadata?.[ATTEMPT_ID_METADATA],
+    ]);
+    expect(await t.store.blobGet(key)).toMatchObject({ body: base.body, runId: id });
+    expect(await ledger.counts(id)).toMatchObject({ imported: 1, uncertain: 0 });
+
+    postgres.failQueries(() => false);
+    expect(await t.run(snapshot, ...t.backup)).toBe(0);
+    expect(await ledger.counts(t.runId())).toMatchObject({ skipped: 1 });
+    expect(await t.store.blobVersions(key)).toEqual(versions);
+    expect(await t.undo('--run', id)).toBe(0);
+    expect(await t.store.blobVersions(key)).toHaveLength(1);
+    expect(await t.store.blobGet(key)).toEqual(base);
+    expect(await t.store.kvGet(key)).toEqual(original);
+  } finally {
+    release();
+    await old;
+    postgres.failQueries(() => false);
+    databaseTime = applyAt;
+    errors.mockRestore();
+  }
+});
+
+it.each(['displaced', 'successor'] as const)(
+  'rejects different replacement bytes when the %s PUT reaches S3 first',
+  async (winner) => {
+    const t = await target(`different-bytes-${winner}`);
+    const key = 'posts/fixture';
+    const Bucket = t.bucket;
+    await t.s3.client.send(new PutObjectCommand({ Bucket, Key: key, Body: 'Previous bytes' }));
+    const baseline = must(await t.store.blobGet(key));
+    const loser = winner === 'displaced' ? 'successor' : 'displaced';
+    const first = await t.s3.client.send(
+      new PutObjectCommand({
+        Bucket,
+        Key: key,
+        Body: `Bytes from the ${winner}`,
+        IfMatch: baseline.etag,
+      }),
+    );
+    await expect(
+      t.s3.client.send(
+        new PutObjectCommand({
+          Bucket,
+          Key: key,
+          Body: `Bytes from the ${loser}`,
+          IfMatch: baseline.etag,
+        }),
+      ),
+    ).rejects.toMatchObject({ $metadata: { httpStatusCode: 412 } });
+    expect(await t.store.blobGet(key)).toMatchObject({ versionId: first.VersionId });
+    expect(await t.store.blobVersions(key)).toHaveLength(2);
+  },
+);
 
 it('rejects a displaced PUT after a successor replaces the recorded ETag', async () => {
   const t = await target('pending-put-successor-first');
@@ -750,7 +930,7 @@ it('reconciles a 412 when the displaced PUT landed first with the planned bytes'
   );
   expect(entry).toMatchObject({ status: 'done', versionId });
   expect(await t.store.blobVersions(key)).toEqual([
-    { versionId, current: true, writeId: entry.writeId },
+    expect.objectContaining({ versionId, current: true, writeId: entry.writeId }),
   ]);
   expect(
     t.s3
@@ -951,52 +1131,64 @@ it('imports A, B, then A and skips only the currently confirmed source hash', as
   expect(await t.store.blobGet(key)).toEqual(edited);
 });
 
-it.each(['author edit', 'page version', 'content version', 'index edit'] as const)(
-  'rollback keeps the whole post after a later %s',
-  async (edit) => {
-    const name = `undo-${edit.replaceAll(' ', '-')}`;
-    const t = await target(name);
-    const before = await t.snapshot('a', 'First', [first]);
-    const after = await t.snapshot('b', 'Second', [first]);
-    expect(await t.run(before, ...t.backup)).toBe(0);
-    expect(await t.run(after, ...t.backup)).toBe(0);
-    const id = t.runId();
-    const key = `posts/${first}`;
-    const content = `content/${first}.json`;
-    const index = userPostKey('x-100100', first);
-    const value = (await t.store.kvGet(key)) as Record<string, unknown>;
-    if (edit === 'author edit') {
-      expect(await t.store.kvReplace(key, value, { ...value, title: 'A later author edit' })).toBe(
-        true,
-      );
-      const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
-      try {
-        expect(await t.undo('--run', id, '--include-changed')).toBe(64);
-      } finally {
-        errors.mockRestore();
-      }
-    } else if (edit === 'index edit') {
-      const entry = (await t.store.kvGet(index)) as Record<string, unknown>;
-      expect(
-        await t.store.kvReplace(index, entry, { ...entry, createdAt: '2020-07-21T00:00:00Z' }),
-      ).toBe(true);
-    } else {
-      const changed = edit === 'page version' ? key : content;
-      const blob = must(await t.store.blobGet(changed));
-      expect(await t.store.blobReplace(changed, blob.etag, blob.body, {})).not.toBeNull();
+it.each([
+  'author edit',
+  'page version',
+  'content version',
+  'index edit',
+  'interleaved page version',
+  'interleaved delete marker',
+] as const)('rollback keeps the whole post after a later %s', async (edit) => {
+  const name = `undo-${edit.replaceAll(' ', '-')}`;
+  const t = await target(name);
+  const before = await t.snapshot('a', 'First', [first]);
+  const after = await t.snapshot('b', 'Second', [first]);
+  expect(await t.run(before, ...t.backup)).toBe(0);
+  expect(await t.run(after, ...t.backup)).toBe(0);
+  const id = t.runId();
+  const key = `posts/${first}`;
+  const content = `content/${first}.json`;
+  const index = userPostKey('x-100100', first);
+  const value = (await t.store.kvGet(key)) as Record<string, unknown>;
+  if (edit === 'author edit') {
+    expect(await t.store.kvReplace(key, value, { ...value, title: 'A later author edit' })).toBe(
+      true,
+    );
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      expect(await t.undo('--run', id, '--include-changed')).toBe(64);
+    } finally {
+      errors.mockRestore();
     }
-    const record = await t.store.kvGet(key);
-    const pageVersions = await t.store.blobVersions(key);
-    const contentVersions = await t.store.blobVersions(content);
-    const indexBefore = await t.store.kvGet(index);
-    expect(await t.undo('--run', id)).toBe(3);
-    expect(t.lines).toContain(`  kept kv ${key}`);
-    expect(await t.store.kvGet(key)).toEqual(record);
-    expect(await t.store.blobVersions(key)).toEqual(pageVersions);
-    expect(await t.store.blobVersions(content)).toEqual(contentVersions);
-    expect(await t.store.kvGet(index)).toEqual(indexBefore);
-  },
-);
+  } else if (edit === 'index edit') {
+    const entry = (await t.store.kvGet(index)) as Record<string, unknown>;
+    expect(
+      await t.store.kvReplace(index, entry, { ...entry, createdAt: '2020-07-21T00:00:00Z' }),
+    ).toBe(true);
+  } else {
+    const changed = edit === 'content version' ? content : key;
+    const blob = must(await t.store.blobGet(changed));
+    if (edit === 'interleaved delete marker') {
+      await t.s3.client.send(new DeleteObjectCommand({ Bucket: t.bucket, Key: key }));
+      expect(await t.store.blobCreate(key, blob.body, { runId: id })).not.toBeNull();
+    } else {
+      expect(await t.store.blobReplace(changed, blob.etag, blob.body, {})).not.toBeNull();
+      if (edit === 'interleaved page version') {
+        expect(await t.store.blobReplace(key, blob.etag, blob.body, { runId: id })).not.toBeNull();
+      }
+    }
+  }
+  const record = await t.store.kvGet(key);
+  const pageVersions = await t.store.blobVersions(key);
+  const contentVersions = await t.store.blobVersions(content);
+  const indexBefore = await t.store.kvGet(index);
+  expect(await t.undo('--run', id)).toBe(3);
+  expect(t.lines).toContain(`  kept kv ${key}`);
+  expect(await t.store.kvGet(key)).toEqual(record);
+  expect(await t.store.blobVersions(key)).toEqual(pageVersions);
+  expect(await t.store.blobVersions(content)).toEqual(contentVersions);
+  expect(await t.store.kvGet(index)).toEqual(indexBefore);
+});
 
 it('resumes after an uncertain write without overwriting or rolling back the uncertain post', async () => {
   const t = await target('resume');

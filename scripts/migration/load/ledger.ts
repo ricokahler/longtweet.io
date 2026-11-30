@@ -2,11 +2,11 @@ import { randomUUID } from 'node:crypto';
 import { RDSDataClient, type SqlParameter } from '@aws-sdk/client-rds-data';
 import { DataApi, OWNER_DATABASE, parameter } from '../../../src/server/owner-db/data';
 import type { SiteInfo } from '../../../src/server/posts/store';
-import { contentKey } from '../target/model';
 import { sha256 } from '../util/common';
 import {
   LedgerUnavailable,
   LockLost,
+  StopRun,
   type IntentLine,
   type JournalEntry,
   type OutcomeLine,
@@ -236,27 +236,19 @@ export class MigrationLedger {
     );
   }
 
-  recordedPostVersions(target: string, post: SourcePost, writeId: string) {
-    return this.#json<{ page: string | null; content: string | null } | null>(
-      `SELECT COALESCE((SELECT json_build_object(
-           'page', p.s3_version_id,
-           'content', (SELECT w.outcome->>'versionId'
-             FROM migration_writes AS w
-             WHERE w.run_id = p.run_id AND w.intent->>'unitKind' = 'post'
-               AND w.intent->>'unit' = :post AND w.intent->>'key' = :body
-               AND w.outcome->>'status' = 'done'
-             ORDER BY w.seq DESC LIMIT 1)
-         )
+  recordedPostRun(target: string, post: SourcePost, writeId: string) {
+    return this.#json<string | null>(
+      `SELECT COALESCE((SELECT to_json(p.run_id)
          FROM migration_ledger AS p JOIN migration_runs AS r USING (run_id)
          WHERE r.target = :target AND r.mode = 'apply' AND p.legacy_post_id = :post AND p.source_hash = :hash
            AND p.status = 'imported' AND p.rolled_back_at IS NULL AND p.write_id = :write_id
          ORDER BY r.started_at DESC LIMIT 1
        ), 'null'::json)::text`,
-      { target, post: post.id, hash: post.hash, write_id: writeId, body: contentKey(post.id) },
+      { target, post: post.id, hash: post.hash, write_id: writeId },
     );
   }
 
-  async uncertainUnits(target: string) {
+  async uncertainUnits(target: string, resumeRunId?: string) {
     const result = new Set<string>();
     let cursor = '';
     for (;;) {
@@ -267,10 +259,12 @@ export class MigrationLedger {
            FROM migration_writes AS w JOIN migration_runs AS r USING (run_id)
            WHERE r.target = :target
              AND ${uncertainWrite}
+             AND NOT (r.run_id = COALESCE(:resume, '') AND w.put_replay_ready AND w.put_settled
+                      AND (w.outcome IS NULL OR w.outcome->>'status' = 'ambiguous'))
              AND ((w.intent->>'unitKind') || ':' || (w.intent->>'unit')) > :cursor
            ORDER BY cursor LIMIT 50
          ) AS page`,
-        { target, cursor },
+        { target, cursor, resume: resumeRunId },
       );
       for (const row of rows) result.add(unitKey(row.kind, row.id));
       const last = rows.at(-1);
@@ -324,24 +318,36 @@ export class MigrationLedger {
     let after = 0;
     for (;;) {
       const rows = await this.#execute(
-        `SELECT intent::text, outcome::text, to_json(put_started_at)::text, put_settled::text, put_refused::text
+        `SELECT intent::text, outcome::text, json_strip_nulls(json_build_object(
+           'putSentAt', put_sent_at, 'putAttemptId', put_attempt,
+           'putSettled', NULLIF(put_settled, false),
+           'putRefused', NULLIF(put_refused, false), 'putReplayReady', NULLIF(put_replay_ready, false),
+           'expiredPuts', NULLIF(ARRAY(SELECT unnest(put_expired_attempts)
+                                     EXCEPT SELECT unnest(put_expired_receipts)), '{}')
+         ))::text
          FROM migration_writes
          WHERE run_id = :id AND seq > :after ORDER BY seq LIMIT 100`,
         { id, after },
       );
       const page = rows.records ?? [];
       if (page.length === 0) return all;
-      for (const [a, b, started, settled, refused] of page) {
+      for (const [a, b, attempts] of page) {
         const intent = JSON.parse(a?.stringValue ?? '') as IntentLine;
         const outcome = b?.stringValue ? (JSON.parse(b.stringValue) as OutcomeLine) : null;
-        const putStartedAt = JSON.parse(started?.stringValue ?? 'null') as string | null;
+        const put = JSON.parse(attempts?.stringValue ?? '{}') as Pick<
+          JournalEntry,
+          | 'putSentAt'
+          | 'putAttemptId'
+          | 'putSettled'
+          | 'putRefused'
+          | 'putReplayReady'
+          | 'expiredPuts'
+        >;
         all.push({
           ...intent,
           ...outcome,
           status: outcome?.status ?? 'ambiguous',
-          ...(putStartedAt ? { putStartedAt } : {}),
-          ...(settled?.stringValue === 'true' ? { putSettled: true } : {}),
-          ...(refused?.stringValue === 'true' ? { putRefused: true } : {}),
+          ...put,
         });
         after = intent.seq;
       }
@@ -352,25 +358,45 @@ export class MigrationLedger {
     id: string,
     seq: number,
     fence: number,
-    settlement: 'visible' | 'refused' | 'unstarted',
+    settlement: 'visible' | 'refused' | 'unstarted' | 'expired-replayed',
   ) {
     const result = await this.#execute(
       `WITH owned AS (${ownedRun})
        UPDATE migration_writes SET put_settled = true,
-         outcome = CASE WHEN :settlement <> 'visible' AND outcome->>'versionId' IS NULL
+         put_replay_ready = CASE WHEN :settlement = 'visible' THEN false
+           ELSE put_replay_ready OR :settlement = 'expired-replayed' END,
+         put_expired_attempts = CASE WHEN :settlement = 'expired-replayed'
+           THEN array_append(put_expired_attempts, put_attempt) ELSE put_expired_attempts END,
+         outcome = CASE WHEN :settlement IN ('unstarted', 'refused')
+           AND NOT put_replay_ready AND outcome->>'versionId' IS NULL
            THEN jsonb_build_object('type', 'outcome', 'seq', seq, 'status', 'not-applied',
-             'reason', CASE WHEN put_started_at IS NULL THEN 'PUT was never armed'
+             'reason', CASE WHEN put_sent_at IS NULL THEN 'PUT was never sent'
                            ELSE 'S3 definitively refused the recorded PUT attempt' END)
            ELSE outcome END
        WHERE run_id = :id AND seq = :seq AND intent->>'store' = 'blob'
          AND NOT put_settled AND (outcome IS NULL OR outcome->>'status' = 'ambiguous')
          AND EXISTS (SELECT 1 FROM owned)
          AND (:settlement = 'visible'
-           OR (:settlement = 'unstarted' AND put_started_at IS NULL)
-           OR (:settlement = 'refused' AND put_refused))`,
-      { id, seq, fence, settlement },
+           OR (:settlement = 'unstarted' AND put_sent_at IS NULL)
+           OR (:settlement = 'refused' AND put_refused)
+           OR (:settlement = 'expired-replayed' AND put_sent_at <=
+               clock_timestamp() - CAST(:settle_seconds AS integer) * interval '1 second'
+               AND outcome->>'versionId' IS NULL))`,
+      { id, seq, fence, settlement, settle_seconds: PUT_SETTLE_MS / 1000 },
     );
     if (!result.numberOfRecordsUpdated) throw new LockLost('The pending PUT could not be settled');
+  }
+
+  async confirmExpiredPuts(id: string, seq: number, attempts: string[]) {
+    await this.#execute(
+      `UPDATE migration_writes SET put_expired_receipts = ARRAY(
+         SELECT unnest(put_expired_receipts) UNION
+         SELECT attempt FROM unnest(put_expired_attempts) AS attempt
+         WHERE attempt IN (SELECT jsonb_array_elements_text(CAST(:attempts AS jsonb)))
+       )
+       WHERE run_id = :id AND seq = :seq`,
+      { id, seq, attempts: JSON.stringify(attempts) },
+    );
   }
 
   async journal(id: string, fence: number): Promise<WriteJournal> {
@@ -407,39 +433,67 @@ export class MigrationLedger {
         if (!insert.numberOfRecordsUpdated) throw new LockLost('The apply journal was superseded');
         return { seq: next, writeId };
       },
-      beginPut: async (seq) => {
+      beginPut: async (seq, hash, previous) => {
         const attempt = randomUUID();
         const result = await this.#execute(
           `WITH owned AS (${ownedRun})
-           UPDATE migration_writes
-           SET put_started_at = clock_timestamp(), put_attempt = :attempt, put_refused = false
-           WHERE run_id = :id AND seq = :seq AND intent->>'store' = 'blob'
-             AND outcome IS NULL AND NOT put_settled AND EXISTS (SELECT 1 FROM owned)
+           UPDATE migration_writes AS w
+           SET put_started_at = clock_timestamp(), put_sent_at = NULL, put_attempt = :attempt,
+             put_precondition = CAST(:previous AS jsonb), put_refused = false, put_settled = false
+           WHERE w.run_id = :id AND w.seq = :seq AND w.intent->>'store' = 'blob'
+             AND w.intent->>'sha256' = :hash AND EXISTS (SELECT 1 FROM owned)
+             AND ((w.outcome IS NULL AND NOT w.put_settled AND
+                   (w.put_sent_at IS NULL OR w.put_refused)) OR
+                  (w.put_replay_ready AND (w.put_settled OR w.put_refused)))
+             AND NOT EXISTS (
+               SELECT 1 FROM migration_writes AS same_key WHERE same_key.run_id = :id
+                 AND same_key.intent->>'store' = 'blob'
+                 AND same_key.intent->>'key' = w.intent->>'key'
+                 AND same_key.intent->>'sha256' <> :hash
+             )
              AND NOT EXISTS (
                SELECT 1 FROM migration_writes AS pending
                WHERE pending.run_id = :id AND pending.seq <> :seq
-                 AND pending.put_started_at IS NOT NULL AND NOT pending.put_settled
+                 AND pending.put_sent_at IS NOT NULL AND NOT pending.put_settled
                  AND (pending.outcome IS NULL OR pending.outcome->>'status' = 'ambiguous')
              )`,
-          { id, seq, fence, attempt },
+          { id, seq, fence, attempt, hash, previous: JSON.stringify(previous) },
         );
         if (!result.numberOfRecordsUpdated)
-          throw new LockLost('A PUT is already pending or this apply run was superseded');
-        // A displaced worker can report S3's refusal of this exact attempt.
-        // This receipt cannot replace an outcome or apply to a newer attempt.
-        return async () => {
-          await this.#execute(
-            `UPDATE migration_writes SET put_refused = true
-             WHERE run_id = :id AND seq = :seq AND put_attempt = :attempt AND NOT put_settled
-               AND (outcome IS NULL OR outcome->>'status' = 'ambiguous')`,
-            { id, seq, attempt },
+          throw new StopRun(
+            'Cannot arm the PUT: the planned bytes changed, a PUT is pending, or the fence was lost',
           );
+        return {
+          id: attempt,
+          sent: async () => {
+            const sent = await this.#execute(
+              `WITH owned AS (${ownedRun})
+               UPDATE migration_writes SET put_sent_at = clock_timestamp()
+               WHERE run_id = :id AND seq = :seq AND put_attempt = :attempt
+                 AND put_sent_at IS NULL AND NOT put_settled AND EXISTS (SELECT 1 FROM owned)`,
+              { id, seq, fence, attempt },
+            );
+            if (!sent.numberOfRecordsUpdated) throw new LockLost('The armed S3 PUT was superseded');
+          },
+          refused: async () => {
+            await this.#execute(
+              `UPDATE migration_writes SET
+                 put_refused = put_refused OR put_attempt = :attempt,
+                 put_expired_receipts = CASE WHEN :attempt = ANY(put_expired_attempts)
+                   AND NOT :attempt = ANY(put_expired_receipts)
+                   THEN array_append(put_expired_receipts, :attempt) ELSE put_expired_receipts END
+               WHERE run_id = :id AND seq = :seq
+                 AND (put_attempt = :attempt OR :attempt = ANY(put_expired_attempts))`,
+              { id, seq, attempt },
+            );
+          },
         };
       },
       outcome: async (seq, status, extra) => {
         await this.#execute(
           `WITH owned AS (${ownedRun}), recorded AS (
-             UPDATE migration_writes SET outcome = CAST(:outcome AS jsonb)
+             UPDATE migration_writes SET outcome = CAST(:outcome AS jsonb),
+               put_replay_ready = CASE WHEN :status = 'done' THEN false ELSE put_replay_ready END
              WHERE run_id = :id AND seq = :seq AND EXISTS (SELECT 1 FROM owned)
                AND (outcome IS NULL
                  OR (outcome->>'status' = 'ambiguous' AND :status = 'done')

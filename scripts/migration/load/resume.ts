@@ -1,17 +1,25 @@
-import { sha256 } from '../util/common';
+import { attemptOf, checkBlobHistory, isRunBlob } from './blob-proof';
 import { StopRun, type JournalEntry, type WriteJournal } from './journal';
 import { PUT_SETTLE_MS, type MigrationLedger } from './ledger';
 import type { RunLock } from './lock';
 import { readForSettlement } from './s3-deadline';
-import { isAddressableVersion, kvContentHash, kvWriteId, type MigrationStore } from './store';
+import {
+  blobRunId,
+  isAddressableVersion,
+  kvContentHash,
+  kvWriteId,
+  type MigrationStore,
+} from './store';
 
-// Settle in-flight PUTs before any unit is allowed to write again.
+type Resume = { db: MigrationLedger; runId: string; fence: number };
+
+// Settle or explicitly allow replay of pending PUTs before any unit can write.
 export async function reconcilePending(
   entries: JournalEntry[],
   target: MigrationStore,
   journal: WriteJournal,
   lock: RunLock,
-  run: { db: MigrationLedger; runId: string; fence: number },
+  run: Resume,
 ): Promise<JournalEntry[]> {
   const reconciled: JournalEntry[] = [];
   for (const entry of entries) {
@@ -20,103 +28,98 @@ export async function reconcilePending(
       reconciled.push(entry);
       continue;
     }
-    if (entry.store === 'kv') {
-      const value = await target.kvGet(entry.key);
-      if (
-        value !== null &&
-        kvWriteId(value) === entry.writeId &&
-        kvContentHash(value) === entry.sha256
-      ) {
-        await lock.verify();
-        await journal.outcome(entry.seq, 'done');
-        reconciled.push({ ...entry, status: 'done' });
-        continue;
-      }
-    } else {
-      const pending = !entry.putSettled;
-      if (pending && !entry.putStartedAt) {
-        await lock.verify();
-        await run.db.settlePut(run.runId, entry.seq, run.fence, 'unstarted');
-        reconciled.push({
-          ...entry,
-          putSettled: true,
-          status: entry.versionId ? 'ambiguous' : 'not-applied',
-        });
-        continue;
-      }
-      const retryAt =
-        pending && entry.putStartedAt ? Date.parse(entry.putStartedAt) + PUT_SETTLE_MS : null;
-      // Read the clock before listing so an expired window gets a final S3 check.
-      const dbTime = retryAt === null ? null : Date.parse(await run.db.databaseNow());
-      const versions = await readForSettlement(entry.key, (signal) =>
-        target.blobVersions(entry.key, signal),
-      );
-      const matches = versions.filter((version) => version.writeId === entry.writeId);
-      if (pending && !matches.length && !entry.putRefused) {
-        if (retryAt !== null && dbTime !== null && dbTime < retryAt) {
-          throw new StopRun(
-            `The S3 PUT for ${entry.key} may still land. Retry at or after ${new Date(retryAt).toISOString()} (database time)`,
-          );
-        }
-        throw new StopRun(
-          `The S3 PUT for ${entry.key} is still unsettled after the 15-minute window. Retry with --resume when S3 shows the write or its refusal is recorded`,
-        );
-      }
-      const version = matches.length === 1 ? matches[0] : undefined;
-      let confirmed: { versionId: string; predecessorVersionId?: string } | undefined;
-      if (
-        version &&
-        isAddressableVersion(version.versionId) &&
-        (entry.versionId === undefined || entry.versionId === version.versionId)
-      ) {
-        const predecessor = versions[versions.indexOf(version) + 1]?.versionId;
-        const blob = await readForSettlement(entry.key, (signal) =>
-          target.blobGet(entry.key, version.versionId, signal),
-        );
-        if (
-          blob?.versionId === version.versionId &&
-          blob.writeId === entry.writeId &&
-          sha256(blob.body) === entry.sha256 &&
-          version.current &&
-          (!entry.previous || predecessor === entry.previous.versionId) &&
-          (
-            await readForSettlement(entry.key, (signal) =>
-              target.blobGet(entry.key, undefined, signal),
-            )
-          )?.versionId === version.versionId
-        ) {
-          confirmed = {
-            versionId: version.versionId,
-            ...(entry.previous && predecessor ? { predecessorVersionId: predecessor } : {}),
-          };
-        }
-      }
-      // Keep the pending gate in place until all settlement reads have finished.
-      if (pending) {
-        await lock.verify();
-        await run.db.settlePut(
-          run.runId,
-          entry.seq,
-          run.fence,
-          matches.length ? 'visible' : 'refused',
-        );
-        if (!matches.length && !entry.versionId) {
-          reconciled.push({ ...entry, putSettled: true, status: 'not-applied' });
-          continue;
-        }
-      }
-      if (confirmed) {
-        await lock.verify();
-        await journal.outcome(entry.seq, 'done', confirmed);
-        reconciled.push({ ...entry, ...confirmed, status: 'done' });
-        continue;
-      }
-      reconciled.push({ ...entry, putSettled: true });
+    if (entry.store === 'blob') {
+      reconciled.push(await reconcileBlob(entry, target, journal, lock, run));
       continue;
     }
-    reconciled.push(entry);
+    const value = await target.kvGet(entry.key);
+    if (
+      value !== null &&
+      kvWriteId(value) === entry.writeId &&
+      kvContentHash(value) === entry.sha256
+    ) {
+      await lock.verify();
+      await journal.outcome(entry.seq, 'done');
+      reconciled.push({ ...entry, status: 'done' });
+    } else reconciled.push(entry);
   }
   return reconciled;
+}
+
+async function reconcileBlob(
+  entry: JournalEntry,
+  target: MigrationStore,
+  journal: WriteJournal,
+  lock: RunLock,
+  run: Resume,
+): Promise<JournalEntry> {
+  const pending = !entry.putSettled;
+  if (pending && !entry.putSentAt && !entry.putReplayReady) {
+    await lock.verify();
+    await run.db.settlePut(run.runId, entry.seq, run.fence, 'unstarted');
+    return { ...entry, putSettled: true, status: entry.versionId ? 'ambiguous' : 'not-applied' };
+  }
+  const retryAt = pending && entry.putSentAt ? Date.parse(entry.putSentAt) + PUT_SETTLE_MS : null;
+  const dbTime = retryAt === null ? null : Date.parse(await run.db.databaseNow());
+  const listed = await readForSettlement(entry.key, (signal) =>
+    target.blobVersions(entry.key, signal),
+  );
+  const own = listed.filter((version) => blobRunId(version) === run.runId);
+  const sentVisible =
+    entry.putAttemptId !== undefined &&
+    own.some((version) => attemptOf(version, entry) === entry.putAttemptId);
+  if (
+    pending &&
+    retryAt !== null &&
+    !sentVisible &&
+    !entry.putRefused &&
+    dbTime !== null &&
+    dbTime < retryAt
+  ) {
+    throw new StopRun(
+      `The S3 PUT for ${entry.key} may still land. Retry at or after ${new Date(retryAt).toISOString()} (database time)`,
+    );
+  }
+  const history = own.length ? await checkBlobHistory(target, entry, run.runId, listed) : null;
+  const current =
+    history?.status === 'confirmed' && history.versions.length
+      ? await readForSettlement(entry.key, (signal) => target.blobGet(entry.key, undefined, signal))
+      : null;
+  // This is read after the version history in case the current version changed during the proof.
+  const confirmed =
+    isAddressableVersion(current?.versionId) && isRunBlob(current, run.runId, entry.sha256);
+  let replay = entry.putReplayReady;
+  if (pending) {
+    const settlement = sentVisible
+      ? 'visible'
+      : entry.putRefused
+        ? 'refused'
+        : !entry.putSentAt
+          ? 'unstarted'
+          : 'expired-replayed';
+    if (settlement === 'expired-replayed' && entry.versionId) {
+      throw new StopRun(
+        `The S3 version recorded for ${entry.key} is missing. Review its history before retrying with --resume`,
+      );
+    }
+    // A timed-out read above must leave the gate in place.
+    await lock.verify();
+    await run.db.settlePut(run.runId, entry.seq, run.fence, settlement);
+    replay = settlement === 'visible' ? false : replay || settlement === 'expired-replayed';
+    if (!replay && !own.length && !entry.versionId) {
+      return { ...entry, putSettled: true, status: 'not-applied' };
+    }
+  }
+  if (confirmed && current) {
+    const outcome = {
+      versionId: current.versionId,
+      ...(entry.previous?.versionId ? { predecessorVersionId: entry.previous.versionId } : {}),
+    };
+    await lock.verify();
+    await journal.outcome(entry.seq, 'done', outcome);
+    return { ...entry, ...outcome, putSettled: true, putReplayReady: false, status: 'done' };
+  }
+  return { ...entry, putSettled: true, putReplayReady: replay && own.length === 0 };
 }
 
 export function confirmedPosts(entries: JournalEntry[]) {

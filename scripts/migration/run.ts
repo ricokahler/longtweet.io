@@ -14,8 +14,9 @@ import { routeRequest } from '../../src/shared/routing';
 import { parseDocument } from './legacy/html';
 import { type ObjectKind } from './legacy/parse';
 import { readEntry, scanSnapshot, type UnreadableObject } from './legacy/scan';
-import type { WriteJournal } from './load/journal';
-import { unitKey, type MigrationLedger, type SourcePost } from './load/ledger';
+import { isRunBlob } from './load/blob-proof';
+import { StopRun, type WriteJournal } from './load/journal';
+import { isUncertain, unitKey, type MigrationLedger, type SourcePost } from './load/ledger';
 import type { RunLock } from './load/lock';
 import {
   applyUnits,
@@ -27,10 +28,17 @@ import {
   type UnitOutcome,
 } from './load/load';
 import { confirmedPosts, reconcilePending } from './load/resume';
-import { kvContentHash, kvWriteId, type MigrationStore } from './load/store';
+import { kvContentHash, kvWriteId, runIdOfWrite, type MigrationStore } from './load/store';
 import type { SnapshotEntry } from './snapshot/layout';
 import type { SnapshotReader } from './snapshot/store';
-import { LEGACY_FILES, LEGACY_SOURCE, legacyFileKey, pageKey, postRecordKey } from './target/model';
+import {
+  contentKey,
+  LEGACY_FILES,
+  LEGACY_SOURCE,
+  legacyFileKey,
+  pageKey,
+  postRecordKey,
+} from './target/model';
 import { classifyImage, linksAndImages } from './transform/content';
 import {
   buildUsers,
@@ -195,18 +203,26 @@ export async function runMigration(opts: RunOptions): Promise<RunResult> {
           ledger,
         )
       : null;
-  const blocked = await ledger?.db.uncertainUnits(opts.targetDescription);
+  const blocked = await ledger?.db.uncertainUnits(
+    opts.targetDescription,
+    resumed ? ledger.runId : undefined,
+  );
+  const replayBlobs = new Map<string, NonNullable<typeof resumed>[number]>();
+  for (const entry of resumed ?? []) {
+    if (entry.putReplayReady && entry.putSettled) replayBlobs.set(entry.key, entry);
+    else if (isUncertain(entry)) blocked?.add(unitKey(entry.unitKind, entry.unit));
+  }
   const sources = new Map<string, SourcePost>();
   const ctx: LoadContext = {
     target: opts.target,
     journal: opts.journal,
-    ...(resumed ? { resumePosts: confirmedPosts(resumed) } : {}),
+    ...(resumed ? { resumePosts: confirmedPosts(resumed), replayBlobs } : {}),
     ...(ledger
       ? {
-          recordedPostVersions: (id: string, writeId: string) => {
+          recordedPostRun: (id: string, writeId: string) => {
             const post = sources.get(id);
             if (!post) throw new Error(`No source hash for ${id}`);
-            return ledger.db.recordedPostVersions(opts.targetDescription, post, writeId);
+            return ledger.db.recordedPostRun(opts.targetDescription, post, writeId);
           },
         }
       : {}),
@@ -322,6 +338,7 @@ export async function runMigration(opts: RunOptions): Promise<RunResult> {
         meta: PostMeta;
         recordHash: string;
         pageHash: string;
+        bodyHash: string;
         authorId: string;
         createdAt: string;
       }
@@ -369,14 +386,16 @@ export async function runMigration(opts: RunOptions): Promise<RunResult> {
       }
       const recordOp = t.ops.find((op) => op.key === postRecordKey(t.id) && op.store === 'kv');
       const pageOp = t.ops.find((op) => op.key === pageKey(t.id) && op.store === 'blob');
-      if (!recordOp || !pageOp)
-        throw new Error(`publishPost did not write ${t.id}'s record and page`);
+      const bodyOp = t.ops.find((op) => op.key === contentKey(t.id) && op.store === 'blob');
+      if (!recordOp || !pageOp || !bodyOp)
+        throw new Error(`publishPost did not write ${t.id}'s record, page and body`);
       pending.set(t.id, {
         checks: t.checks,
         externalImages,
         meta,
         recordHash: hashOp(recordOp),
         pageHash: hashOp(pageOp),
+        bodyHash: hashOp(bodyOp),
         authorId: t.record.authorId,
         createdAt: t.record.createdAt,
       });
@@ -403,19 +422,32 @@ export async function runMigration(opts: RunOptions): Promise<RunResult> {
       let versionId: string | undefined;
       let writeId: string | undefined;
       if (!dryRun && o.status !== 'failed') {
-        // Read back: the record and the page in the target are the ones rebuilt here.
-        const record = await opts.target.kvGet(postRecordKey(o.unit));
-        const page = await opts.target.blobGet(pageKey(o.unit));
+        const [record, page, body] = await Promise.all([
+          opts.target.kvGet(postRecordKey(o.unit)),
+          opts.target.blobGet(pageKey(o.unit)),
+          opts.target.blobGet(contentKey(o.unit)),
+        ]);
+        writeId = kvWriteId(record) ?? undefined;
+        const owner = o.status === 'written' ? opts.journal?.runId : runIdOfWrite(writeId ?? null);
+        const sameRun = (blob: typeof page, hash: string) =>
+          owner
+            ? isRunBlob(blob, owner, hash)
+            : !ledger && blob !== null && sha256(blob.body) === hash;
         const recordOk = record !== null && kvContentHash(record) === p.recordHash;
         const pageOk =
           page !== null &&
-          sha256(page.body) === p.pageHash &&
+          sameRun(page, p.pageHash) &&
           hasNoindex(parseDocument(new TextDecoder().decode(page.body)));
-        verified = recordOk && pageOk;
+        const bodyOk = sameRun(body, p.bodyHash);
+        verified =
+          recordOk && pageOk && bodyOk && (!ledger || runIdOfWrite(writeId ?? null) === owner);
         versionId = page?.versionId;
-        writeId = kvWriteId(record) ?? undefined;
         if (!verified) {
-          const bad = [recordOk ? null : 'record', pageOk ? null : 'page']
+          const bad = [
+            recordOk && (!ledger || runIdOfWrite(writeId ?? null) === owner) ? null : 'record',
+            pageOk ? null : 'page',
+            bodyOk ? null : 'body',
+          ]
             .filter(Boolean)
             .join(' and ');
           reason = `read back from the target: the ${bad} does not match what was rebuilt`;
@@ -485,6 +517,12 @@ export async function runMigration(opts: RunOptions): Promise<RunResult> {
     ? []
     : [...sourceIds].filter((id) => !targetLegacyIds.has(id) && !deletedIds.has(id)).sort();
 
+  if (replayBlobs.size) {
+    const key = replayBlobs.keys().next().value;
+    throw new StopRun(
+      `The resumed plan did not confirm the expired PUT for ${String(key)}. Review its journal`,
+    );
+  }
   return { report: buildReport(), posts: results, users: userOutcomes, files, targetPostCount };
 
   function buildReport(): MigrationReport {

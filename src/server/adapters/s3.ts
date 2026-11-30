@@ -241,9 +241,13 @@ export class S3BlobStore implements BlobStore {
     }
   }
 
-  async listVersions(key: string, abortSignal?: AbortSignal): Promise<BlobVersionInfo[]> {
+  async listVersions(
+    key: string,
+    abortSignal?: AbortSignal,
+    includeDeleteMarkers = false,
+  ): Promise<BlobVersionInfo[]> {
     assertValidKey(key);
-    const found: Array<{ versionId: string; current: boolean }> = [];
+    const found: Array<{ versionId: string; current: boolean; at: number; marker?: true }> = [];
     let keyMarker: string | undefined;
     let versionIdMarker: string | undefined;
     for (;;) {
@@ -259,7 +263,23 @@ export class S3BlobStore implements BlobStore {
       // Prefix also matches longer keys (posts/abc and posts/abcd): keep this key only.
       for (const version of page.Versions ?? []) {
         if (version.Key === key && version.VersionId !== undefined) {
-          found.push({ versionId: version.VersionId, current: version.IsLatest === true });
+          found.push({
+            versionId: version.VersionId,
+            current: version.IsLatest === true,
+            at: version.LastModified?.getTime() ?? 0,
+          });
+        }
+      }
+      if (includeDeleteMarkers) {
+        for (const marker of page.DeleteMarkers ?? []) {
+          if (marker.Key === key && marker.VersionId !== undefined) {
+            found.push({
+              versionId: marker.VersionId,
+              current: marker.IsLatest === true,
+              marker: true,
+              at: marker.LastModified?.getTime() ?? Number.MAX_SAFE_INTEGER,
+            });
+          }
         }
       }
       // Keys come in order and this key sorts before every longer one, so
@@ -272,7 +292,16 @@ export class S3BlobStore implements BlobStore {
       versionIdMarker = page.NextVersionIdMarker;
     }
     const versions: BlobVersionInfo[] = [];
-    for (const { versionId, current } of found) {
+    if (found.some((version) => version.marker)) {
+      // S3 returns markers and object versions in separate arrays. With tied
+      // times, put markers first so rollback treats the order conservatively.
+      found.sort((a, b) => b.at - a.at || Number(Boolean(b.marker)) - Number(Boolean(a.marker)));
+    }
+    for (const { versionId, current, marker } of found) {
+      if (marker) {
+        versions.push({ versionId, current, metadata: {} });
+        continue;
+      }
       try {
         const head = await this.#client.send(
           new HeadObjectCommand({ Bucket: this.#bucket, Key: key, VersionId: versionId }),

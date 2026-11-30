@@ -445,6 +445,7 @@ export function fakeS3(bucket: string, options: FakeS3Options = {}): FakeS3 {
     const page = entries.slice(start, start + size);
     const last = page.at(-1);
     const truncated = start + size < entries.length;
+    const lastModified = (versionId: string) => new Date(Number(versionId.slice(1, 7)) || 0);
     return {
       Versions: page
         .filter((entry) => entry.object)
@@ -452,12 +453,18 @@ export function fakeS3(bucket: string, options: FakeS3Options = {}): FakeS3 {
           Key: entry.key,
           VersionId: entry.versionId,
           IsLatest: entry.latest,
+          LastModified: lastModified(entry.versionId),
           ETag: entry.object?.etag,
           Size: entry.object?.body.length,
         })),
       DeleteMarkers: page
         .filter((entry) => !entry.object)
-        .map((entry) => ({ Key: entry.key, VersionId: entry.versionId, IsLatest: entry.latest })),
+        .map((entry) => ({
+          Key: entry.key,
+          VersionId: entry.versionId,
+          IsLatest: entry.latest,
+          LastModified: lastModified(entry.versionId),
+        })),
       IsTruncated: truncated,
       ...(truncated && last
         ? { NextKeyMarker: last.key, NextVersionIdMarker: last.versionId }

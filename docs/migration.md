@@ -171,15 +171,13 @@ Run the production import before cutover. New posts or deletions after cutover m
   metadata on blobs.
 
   Blobs (pages, content, legacy images) live in a versioned bucket, and the
-  journal records the version id of every blob the run wrote. Rollback, and
-  the undo of a half-written post during a run, delete exactly that
-  version. The previous version becomes current again (or the key is gone,
-  if the run created it), and a later write by anyone else, even with the
-  same bytes, is its own version and stays current. A post's blobs follow
-  its record: they are only removed while the record still carries this
-  run's claim, so a post that a later run or the app has taken keeps its
-  page. The folder target keeps blobs the same way: each write is an
-  immutable version, with a pointer to the current one.
+  journal records the pre-migration version and the planned SHA-256 for
+  each blob. Rollback removes every version above that predecessor after
+  checking that each one carries the run ID and contains the planned
+  bytes. The exact predecessor becomes current again. If the run created
+  the key, rollback removes it. A foreign version above the predecessor,
+  even with identical bytes, keeps the whole post in place. The folder
+  target also keeps each write as an immutable version.
 
   Before anything is written, the run checks that the bucket has versioning
   enabled and exits otherwise. A write whose response has no version id,
@@ -188,11 +186,9 @@ Run the production import before cutover. New posts or deletions after cutover m
   never deletes a version `null`: a post whose journal names one is refused
   as a whole.
 
-  A conditional write can fail, or time out, after it really landed (an SDK
-  retry of a successful PUT gets "precondition failed"). So on any failed
-  condition or error, the run looks for its own write id in the target (for
-  blobs, in every version of the key) before deciding; if it is there, the
-  write is journaled as applied with its version ID. An uncertain write without a confirmed outcome is left for manual review.
+  On a failed condition, the tool reads the current version. It confirms
+  the blob only when the run ID and body SHA-256 match the plan. A timeout
+  stops the run and leaves the PUT pending in the ledger.
 
   Key-value records are undone only while they still carry that run's write
   id: keys the run created are deleted, keys it replaced get their previous
@@ -210,15 +206,17 @@ Run the production import before cutover. New posts or deletions after cutover m
 
   The Postgres ledger records each write intent before the target write and its outcome afterward. Rollback reads these entries and previous DynamoDB values from Postgres. An optional local report can provide the run ID. A post with any uncertain write is listed for manual review and left alone. Rollback exits 3 when it encounters such a post.
 
-  If the process loses its lock or the ledger becomes unavailable, it stops writing. Resume with the same apply run ID, export and target. Resume verifies pending outcomes against fenced DynamoDB markers or the exact S3 version’s write ID, SHA-256 and current status. It reuses the confirmed steps. A write whose outcome still cannot be proved stays untouched and requires manual review.
+  If the process loses its lock or the ledger becomes unavailable, it stops writing. Resume with the same apply run ID, export and target. Resume verifies pending outcomes against fenced DynamoDB markers or the S3 run ID and SHA-256. It reuses the confirmed steps. Rollback leaves any unresolved post for manual review.
 
 ## Residual risk
 
-The tool sends one S3 PUT at a time and rereads the DynamoDB fence immediately before and after each attempt. Every PUT uses `If-None-Match: *` for a new key or `If-Match` with the ETag of the current version recorded under the fence. A 412 stops retries for that PUT. The tool confirms the write only if the current version carries its write ID and the planned SHA-256. [S3 conditional writes on versioned buckets](https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes.html)
+The tool sends one S3 PUT at a time and rereads the DynamoDB fence immediately before and after each attempt. Every PUT uses `If-None-Match: *` for a new key or `If-Match` with the ETag of the current version recorded under the fence. A 412 stops retries for that PUT. [S3 conditional writes on versioned buckets](https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes.html)
 
-S3 and DynamoDB cannot share an atomic fence. A later write that changes the ETag prevents a displaced replacement from landing while that ETag is current. Identical bytes can keep the same ETag. Across all takeovers of the same run, at most one displaced PUT can still land after a takeover because the ledger blocks every successor from sending a new PUT while an earlier one may still land.
+The source hash fixes the run's plan. Every PUT for a key in that run must send byte-identical content, which the tool checks against the ledger hash before sending. S3 refuses an old precondition when the current ETag differs. If both attempts land because the bytes have the same ETag, the displaced PUT can only create a byte-identical extra version of the run's planned content. Resume, verification and rollback identify those versions by run ID and SHA-256.
 
-Before sending an attempt, the tool records its start on the database clock. A timeout or unknown outcome stops the run. If the write ID is absent in S3, resume initially gives a retry time 15 minutes after the recorded start. An empty listing after that window leaves the gate closed. Resume needs a version carrying the write ID or a definitive S3 refusal recorded for that attempt. A visible version still has to pass the normal checks to count as confirmed. Each settlement read has a 60-second deadline, including version-list pagination and metadata reads. If a read times out, resume releases the lock, leaves the gate in place and asks the operator to retry.
+The ledger records an attempt as armed before the request is built, then records the send time on the database clock. An armed attempt with no send can be cleared immediately. After an unknown send, resume waits up to 15 minutes from that time for evidence of the attempt. If no version appears, the ledger records it as expired for replay. The new runner rereads the predecessor under its fence before sending a fresh conditional PUT with the original bytes. Every settlement read has a 60-second deadline, including version-list pagination and metadata reads. A read timeout releases the lock and preserves the pending record.
+
+Before restoring an older ETag, rollback checks that expired attempts either landed or received a definitive refusal. It leaves the entire post alone if a PUT could still land after rollback.
 
 If the runner loses its fence after a PUT, it stops before committing the post. The ledger uses the runner’s fence to preserve outcomes already confirmed by a successor.
 

@@ -52,8 +52,10 @@ import {
   type WriteJournal,
 } from './journal';
 import type { RunLock } from './lock';
+import { checkBlobHistory, isRunBlob } from './blob-proof';
 import { readForSettlement, S3_REQUEST_TIMEOUT_MS } from './s3-deadline';
 import {
+  blobRunId,
   isAddressableVersion,
   kvContentHash,
   kvWriteId,
@@ -100,10 +102,8 @@ export interface LoadContext {
   journal: WriteJournal | null;
   blocked?(unit: Unit): boolean;
   resumePosts?: Map<string, Map<string, JournalEntry>>;
-  recordedPostVersions?(
-    post: string,
-    writeId: string,
-  ): Promise<{ page: string | null; content: string | null } | null>;
+  replayBlobs?: Map<string, JournalEntry>;
+  recordedPostRun?(post: string, writeId: string): Promise<string | null>;
   /** The migration lock: checked before every write, and every KV write is fenced on it. */
   lock?: RunLock;
 }
@@ -203,11 +203,13 @@ async function applyUnit(u: Unit, ctx: LoadContext): Promise<UnitOutcome> {
     for (const entry of history.values()) {
       const index = u.ops.findIndex((op) => op.store === entry.store && op.key === entry.key);
       const value = current[index];
+      const op = u.ops[index];
       if (
         !value ||
-        writeIdOf(value) !== entry.writeId ||
         contentHash(value) !== entry.sha256 ||
-        (value.store === 'blob' && value.versionId !== entry.versionId)
+        (value.store === 'blob'
+          ? !op || hashOp(op) !== entry.sha256 || blobRunId(value) !== ctx.journal?.runId
+          : writeIdOf(value) !== entry.writeId)
       ) {
         return failed(u.unit, u.kind, `confirmed write for ${entry.key} changed since the run`);
       }
@@ -237,6 +239,7 @@ async function applyUnit(u: Unit, ctx: LoadContext): Promise<UnitOutcome> {
     }
     if (contentHash(cur) === hashOp(op)) {
       plan.push({ store: op.store, key: op.key, action: 'unchanged' });
+      if (op.store === 'blob' && ctx.replayBlobs?.has(op.key)) todo.push(i);
       return;
     }
     if (u.kind === 'file') {
@@ -262,19 +265,15 @@ async function applyUnit(u: Unit, ctx: LoadContext): Promise<UnitOutcome> {
     return { unit: u.unit, kind: u.kind, status: 'kept-existing', notes, plan };
   }
   if (fileTaken) return { ...failed(u.unit, u.kind, fileTaken), plan };
-  if (u.kind === 'post' && !history && ctx.recordedPostVersions) {
+  if (u.kind === 'post' && !history && ctx.recordedPostRun) {
     const writeId = record ? writeIdOf(record) : null;
-    const versions = writeId ? await ctx.recordedPostVersions(u.unit, writeId) : null;
-    if (versions) {
-      const matchesVersion = (key: string, expected: string | null) => {
+    const run = writeId ? await ctx.recordedPostRun(u.unit, writeId) : null;
+    if (run) {
+      const matchesRun = (key: string) => {
         const blob = current[u.ops.findIndex((op) => op.store === 'blob' && op.key === key)];
-        return blob?.store === 'blob' && blob.versionId === expected;
+        return blob?.store === 'blob' && blobRunId(blob) === run;
       };
-      if (
-        todo.length > 0 ||
-        !matchesVersion(pageKey(u.unit), versions.page) ||
-        !matchesVersion(contentKey(u.unit), versions.content)
-      ) {
+      if (todo.length > 0 || !matchesRun(pageKey(u.unit)) || !matchesRun(contentKey(u.unit))) {
         return failed(u.unit, u.kind, 'the post changed after its confirmed import');
       }
       return { unit: u.unit, kind: u.kind, status: 'skipped', notes, plan };
@@ -291,8 +290,9 @@ async function applyUnit(u: Unit, ctx: LoadContext): Promise<UnitOutcome> {
       const entry = plan[i];
       if (
         i !== recordIndex &&
-        (op.store === 'blob' || ctx.recordedPostVersions) &&
+        (op.store === 'blob' || ctx.recordedPostRun) &&
         entry?.action === 'unchanged' &&
+        !ctx.replayBlobs?.has(op.key) &&
         !(resumedClaim && history?.has(`${op.store}:${op.key}`))
       ) {
         entry.action = 'rewrite';
@@ -346,6 +346,9 @@ async function applyUnit(u: Unit, ctx: LoadContext): Promise<UnitOutcome> {
       let cur: Current = step.commit
         ? { store: 'kv', value: (claim as { written: unknown }).written }
         : step.cur;
+      const replay = op.store === 'blob' ? ctx.replayBlobs?.get(op.key) : undefined;
+      const hash = op.store === 'blob' ? sha256(op.body) : kvContentHash(step.value ?? op.value);
+      let alreadyLanded: BlobVersion | undefined;
       if (op.store === 'blob') {
         // Read the key again right before the PUT: the version current now is
         // the one this write replaces, and what the journal records.
@@ -354,7 +357,20 @@ async function applyUnit(u: Unit, ctx: LoadContext): Promise<UnitOutcome> {
           ctx.target.blobGet(op.key, undefined, signal),
         );
         const was = cur?.store === 'blob' ? cur : null;
-        if (now?.etag !== was?.etag || now?.versionId !== was?.versionId) {
+        if (replay) {
+          if (hash !== replay.sha256)
+            throw new StopRun(`${op.key}: the replay plan has different bytes from the armed PUT`);
+          if (now && isRunBlob(now, journal.runId, hash)) {
+            alreadyLanded = addressable(op.key, now.versionId);
+          } else if (
+            now?.versionId !== replay.previous?.versionId ||
+            (now && sha256(now.body) !== replay.previous?.sha256)
+          ) {
+            throw new StopRun(
+              `${op.key}: the target changed since the expired PUT. Review it before retrying`,
+            );
+          }
+        } else if (now?.etag !== was?.etag || now?.versionId !== was?.versionId) {
           throw new ConcurrentChange(`${op.key} changed while migrating; not overwritten`);
         }
         if (now && !now.etag) throw new StopRun(`S3 returned no ETag for ${op.key}`);
@@ -363,29 +379,33 @@ async function applyUnit(u: Unit, ctx: LoadContext): Promise<UnitOutcome> {
       const value = op.store === 'kv' ? (step.value ?? op.value) : undefined;
       // KV values are saved for rollback; blobs need no copy, the bucket keeps
       // every version and rollback only ever deletes the version written here.
-      const previous: PreviousValue | null = cur
-        ? {
-            sha256: contentHash(cur),
-            ...(cur.store === 'kv'
-              ? { backup: await journal.backup(storedBytes(cur)) }
-              : { versionId: cur.versionId, etag: cur.etag }),
-            writeId: writeIdOf(cur),
-          }
-        : null;
+      const previous: PreviousValue | null = replay
+        ? replay.previous
+        : cur
+          ? {
+              sha256: contentHash(cur),
+              ...(cur.store === 'kv'
+                ? { backup: await journal.backup(storedBytes(cur)) }
+                : { versionId: cur.versionId, etag: cur.etag }),
+              writeId: writeIdOf(cur),
+            }
+          : null;
       ctx.lock?.assertHeld();
-      const { seq, writeId } = await journal.intent({
-        store: op.store,
-        key: op.key,
-        unit: u.unit,
-        unitKind: u.kind,
-        ...(step.commit ? { commit: true as const } : {}),
-        sha256: op.store === 'kv' ? kvContentHash(value) : sha256(op.body),
-        previous,
-        ...(op.store === 'blob' && op.options ? { options: op.options } : {}),
-        // A replacement is uncertain from before it is sent until its outcome
-        // confirms the version it replaced.
-        ...(op.store === 'blob' && cur !== null ? { uncertain: true as const } : {}),
-      });
+      const { seq, writeId } =
+        replay ??
+        (await journal.intent({
+          store: op.store,
+          key: op.key,
+          unit: u.unit,
+          unitKind: u.kind,
+          ...(step.commit ? { commit: true as const } : {}),
+          sha256: hash,
+          previous,
+          ...(op.store === 'blob' && op.options ? { options: op.options } : {}),
+          // A replacement is uncertain from before it is sent until its outcome
+          // confirms the version it replaced.
+          ...(op.store === 'blob' && cur !== null ? { uncertain: true as const } : {}),
+        }));
       // From here until the outcome is journaled the write is ambiguous: an
       // error may hide a write that landed. Both helpers look for this
       // write's id in the target before they report "not applied".
@@ -422,37 +442,53 @@ async function applyUnit(u: Unit, ctx: LoadContext): Promise<UnitOutcome> {
         applied.push(written);
         const notWritten = () => applied.splice(applied.indexOf(written), 1);
         let version: BlobVersion | null;
-        const attempt = { journal, seq };
+        const attempt = { journal, seq, sha256: hash, replay: Boolean(replay) };
         try {
-          version = await writeBlob(ctx.target, op, cur, writeId, ctx.lock, attempt);
+          version =
+            alreadyLanded ?? (await writeBlob(ctx.target, op, cur, writeId, ctx.lock, attempt));
         } catch (err) {
           if (err instanceof UncertainWrite || err instanceof StopRun) throw err;
+          if (replay)
+            throw new StopRun(`${op.key}: the replay was refused. Retry with --resume`, {
+              cause: err,
+            });
           // S3 itself refused it, every time: nothing was written.
           notWritten();
           await journal.outcome(seq, 'not-applied', { reason: (err as Error).message });
           throw err;
         }
         if (!version) {
+          if (replay)
+            throw new StopRun(`${op.key}: the replay precondition failed. Retry with --resume`);
           notWritten();
           await journal.outcome(seq, 'not-applied', { reason: 'the key changed while migrating' });
           throw new ConcurrentChange(`${op.key} changed while migrating; not overwritten`);
         }
         written.written = version.versionId;
-        // A replacement stays unconfirmed until the listing below says otherwise.
-        written.unconfirmed = cur !== null;
-        // The version right below ours must be exactly the one read before the
-        // PUT. If it is not (something removed or slipped in a version
-        // meanwhile), this write cannot be undone exactly: not by the undo of
-        // a failed post, nor by rollback, which refuses the post.
-        const below = cur ? await versionBelow(ctx.target, op.key, version.versionId) : undefined;
-        const confirmed = cur === null || (below !== undefined && below === previous?.versionId);
+        const checkHistory = Boolean(previous || replay);
+        if (checkHistory) {
+          const listed = await readForSettlement(op.key, (signal) =>
+            ctx.target.blobVersions(op.key, signal),
+          );
+          const history = await checkBlobHistory(
+            ctx.target,
+            { key: op.key, previous, sha256: hash },
+            journal.runId,
+            listed,
+          );
+          written.unconfirmed = history.status !== 'confirmed' || !history.versions.length;
+        } else written.unconfirmed = false;
+        const confirmed = !written.unconfirmed;
         await verifyPutFence(ctx.lock, attempt, version);
-        written.unconfirmed = !confirmed;
+        // A replay may have older requests still in flight. Only explicit rollback
+        // checks their receipts and removes every identical version.
+        written.unconfirmed = !confirmed || Boolean(replay);
         await journal.outcome(seq, 'done', {
           versionId: version.versionId,
-          ...(cur && confirmed && below ? { predecessorVersionId: below } : {}),
+          ...(confirmed && previous?.versionId ? { predecessorVersionId: previous.versionId } : {}),
           ...(confirmed ? {} : { predecessorUnconfirmed: true }),
         });
+        if (replay) ctx.replayBlobs?.delete(op.key);
       }
     }
   } catch (err) {
@@ -534,17 +570,6 @@ interface Applied {
    * run; its post is not undone.
    */
   unconfirmed?: boolean;
-}
-
-/** The version listed right below `versionId` (older), if any. */
-async function versionBelow(
-  target: MigrationStore,
-  key: string,
-  versionId: string,
-): Promise<string | undefined> {
-  const versions = await readForSettlement(key, (signal) => target.blobVersions(key, signal));
-  const at = versions.findIndex((v) => v.versionId === versionId);
-  return at === -1 ? undefined : versions[at + 1]?.versionId;
 }
 
 /**
@@ -703,11 +728,12 @@ function refusedByS3(err: unknown): boolean {
   );
 }
 
-/** A refusal can only confirm the write if the planned bytes and write ID are current. */
+/** A refusal can only confirm the write if this run's planned bytes are current. */
 async function lookUpCurrent(
   target: MigrationStore,
   op: Extract<PlannedOp, { store: 'blob' }>,
-  writeId: string,
+  runId: string,
+  hash: string,
 ): Promise<BlobVersion | null> {
   let current;
   try {
@@ -721,9 +747,9 @@ async function lookUpCurrent(
       { cause: err },
     );
   }
-  if (current?.writeId !== writeId) return null;
-  if (sha256(current.body) !== sha256(op.body)) {
-    throw new StopRun(`${op.key}: Current S3 version has this write ID but different bytes`);
+  if (!current || blobRunId(current) !== runId) return null;
+  if (!isRunBlob(current, runId, hash)) {
+    throw new StopRun(`${op.key}: Current S3 version belongs to this run but has different bytes`);
   }
   return addressable(op.key, current.versionId);
 }
@@ -731,6 +757,8 @@ async function lookUpCurrent(
 interface BlobAttempt {
   journal: WriteJournal;
   seq: number;
+  sha256: string;
+  replay: boolean;
 }
 
 async function verifyPutFence(
@@ -746,12 +774,16 @@ async function verifyPutFence(
       cause instanceof LockLost
         ? cause
         : new LockLost('Could not verify the migration fence; stopping', { cause });
-    await attempt.journal.outcome(attempt.seq, submitted ? 'ambiguous' : 'not-applied', {
-      ...submitted,
-      reason: submitted
-        ? 'Migration fence lost after the S3 PUT'
-        : 'Migration fence lost before the S3 PUT',
-    });
+    await attempt.journal.outcome(
+      attempt.seq,
+      submitted || attempt.replay ? 'ambiguous' : 'not-applied',
+      {
+        ...submitted,
+        reason: submitted
+          ? 'Migration fence lost after the S3 PUT'
+          : 'Migration fence lost before the S3 PUT',
+      },
+    );
     throw lost;
   }
 }
@@ -771,30 +803,42 @@ async function writeBlob(
   // The SDK does not retry S3 writes (store.ts): a retry would skip the lease
   // check and could create a second version.
   for (let attempt = 1; ; attempt++) {
-    const recordRefusal = await checkpoint.journal.beginPut?.(checkpoint.seq);
+    const runId = checkpoint.journal.runId;
+    const precondition =
+      cur?.store === 'blob' ? { etag: cur.etag, versionId: cur.versionId } : null;
+    const armed = await checkpoint.journal.beginPut?.(
+      checkpoint.seq,
+      checkpoint.sha256,
+      precondition,
+    );
+    const body = new Uint8Array(op.body);
+    if (sha256(body) !== checkpoint.sha256) {
+      throw new StopRun(`${op.key}: the planned bytes changed before the S3 PUT`);
+    }
     const options = {
       ...op.options,
       writeId,
+      runId,
+      ...(armed ? { attemptId: armed.id } : {}),
       abortSignal: AbortSignal.timeout(S3_REQUEST_TIMEOUT_MS),
     };
     // The fence read and lease check precede each PUT, including retries.
     await verifyPutFence(lock, checkpoint);
+    if (armed) {
+      await armed.sent();
+      await verifyPutFence(lock, checkpoint);
+    }
     checkpoint.journal.assertAvailable?.();
     lock?.assertHeld();
     let version: BlobVersion | null;
     try {
       version =
-        cur === null
-          ? await target.blobCreate(op.key, op.body, options)
-          : await target.blobReplace(
-              op.key,
-              cur.store === 'blob' ? cur.etag : '',
-              op.body,
-              options,
-            );
+        precondition === null
+          ? await target.blobCreate(op.key, body, options)
+          : await target.blobReplace(op.key, precondition.etag, body, options);
     } catch (err) {
       const refused = refusedByS3(err);
-      if (refused) await recordRefusal?.();
+      if (refused) await armed?.refused();
       await verifyPutFence(lock, checkpoint, {});
       // No version id at all cannot be undone exactly: a hard stop.
       if (err instanceof MissingVersionId) throw new StopRun(err.message, { cause: err });
@@ -804,7 +848,7 @@ async function writeBlob(
         await checkpoint.journal.outcome(checkpoint.seq, 'ambiguous', { reason });
         throw new StopRun(reason, { cause: err });
       }
-      const found = await lookUpCurrent(target, op, writeId);
+      const found = await lookUpCurrent(target, op, runId, checkpoint.sha256);
       const error = err as {
         name?: string;
         Code?: string;
@@ -820,9 +864,11 @@ async function writeBlob(
       if (attempt >= BLOB_REQUEST_ATTEMPTS) throw err;
       continue;
     }
-    if (!version) await recordRefusal?.();
+    if (!version) await armed?.refused();
     await verifyPutFence(lock, checkpoint, version ?? {});
-    return version ? addressable(op.key, version.versionId) : lookUpCurrent(target, op, writeId);
+    return version
+      ? addressable(op.key, version.versionId)
+      : lookUpCurrent(target, op, runId, checkpoint.sha256);
   }
 }
 

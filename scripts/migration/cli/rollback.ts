@@ -136,6 +136,7 @@ async function main(argv: string[], deps: CliDeps): Promise<number> {
         dryRun,
         ...(lock ? { lock, beforeWrite: () => db.ping() } : {}),
         readBackup: (name) => db.readBackup(id, name),
+        confirmPutAttempts: (seq, attempts) => db.confirmExpiredPuts(id, seq, attempts),
         afterPost: async (post, status) => {
           if (dryRun) {
             if (status === 'restored') summary.imported++;

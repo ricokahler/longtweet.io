@@ -10,8 +10,8 @@
 // still has this run's id but different content (the app edited it and kept
 // the field) is kept.
 //
-// Blobs: the bucket is versioned. Rollback deletes the recorded version
-// only if it carries this run's write ID. A missing outcome blocks rollback
+// Blobs: the bucket is versioned. Rollback deletes every version above the
+// exact predecessor with this run's ID and planned hash. A missing outcome blocks rollback
 // of the unit. A "null" version id is never deleted.
 //
 //
@@ -21,24 +21,26 @@
 //
 // Old versions expire 30 days after they stop being current. Before it
 // changes anything in a post, rollback checks every blob this run replaced,
-// current or not: the version right below ours must be exactly the one read
-// just before the write (journaled), and the run must have confirmed that
-// right after it. If not, the whole post is refused, reported, and the
+// current or not: the recorded predecessor must still exist below ours.
+// If it has expired, the whole post is refused, reported, and the
 // command exits 3.
 //
 // A user (record and handle) is kept while any post still on the stack
 // belongs to them: posts of other runs, the app's, or this run's posts that
 // were kept. Legacy site files are append-only and never deleted.
 //
-// A blob version is deleted only if it carries this run's write id, with
+// A blob version is deleted only if it carries this run's ID and bytes, with
 // the lease and the fenced lock checked immediately before the DELETE.
 
 import { readBackup, type JournalEntry } from './journal';
+import { attemptOf, checkBlobHistory } from './blob-proof';
 import { deleteVersionChecked } from './load';
 import type { RunLock } from './lock';
 import type { RunManifest } from './run-manifest';
 import { postRecordKey, userPostsPrefix } from '../target/model';
+import { readForSettlement } from './s3-deadline';
 import {
+  blobRunId,
   isAddressableVersion,
   kvContentHash,
   kvWriteId,
@@ -78,6 +80,7 @@ export interface RollbackOptions {
   readBackup?: (name: string) => Promise<Buffer>;
   beforeWrite?: () => Promise<void>;
   afterPost?: (id: string, status: 'restored' | 'skipped' | 'failed') => Promise<void>;
+  confirmPutAttempts?: (seq: number, attempts: string[]) => Promise<void>;
   /** The migration lock: checked before every change, and every KV change is fenced on it. */
   lock?: RunLock;
 }
@@ -155,7 +158,10 @@ export async function rollback(
       result.changedSinceRun.length + result.conflicts.length + result.refused.length > failures;
     const restored =
       result.deleted.length + result.restored.length > changes ||
-      (!failed && !opts.dryRun && opts.afterPost && (await hasOriginalValues(u, opts.target)));
+      (!failed &&
+        !opts.dryRun &&
+        opts.afterPost &&
+        (await hasOriginalValues(u, opts.target, manifest.header.runId)));
     await opts.afterPost?.(u.unit, failed ? 'failed' : restored ? 'restored' : 'skipped');
   }
   for (const u of newestFirst) if (u.kind === 'user') await rollbackUser(u, pass);
@@ -164,7 +170,11 @@ export async function rollback(
 
 // After an interrupted rollback, the checkpoint can be missing even though
 // every revert happened. Confirm the exact prior state before recording it.
-async function hasOriginalValues(u: UnitEntries, target: MigrationStore): Promise<boolean> {
+async function hasOriginalValues(
+  u: UnitEntries,
+  target: MigrationStore,
+  runId: string,
+): Promise<boolean> {
   const originals = new Map<string, JournalEntry>();
   for (const entry of u.entries) {
     if (entry.status === 'done') originals.set(`${entry.store}:${entry.key}`, entry);
@@ -186,15 +196,7 @@ async function hasOriginalValues(u: UnitEntries, target: MigrationStore): Promis
       const versions = await target.blobVersions(entry.key);
       const current = versions.find((version) => version.current);
       if (current?.versionId !== previous?.versionId) return false;
-      if (
-        u.entries.some(
-          (e) =>
-            e.store === 'blob' &&
-            e.key === entry.key &&
-            versions.some((version) => isOurs(e, version)),
-        )
-      )
-        return false;
+      if (versions.some((version) => blobRunId(version) === runId)) return false;
     }
   }
   return true;
@@ -230,44 +232,50 @@ async function rollbackUnit(u: UnitEntries, pass: Pass): Promise<void> {
     return;
   }
   // Before changing anything: can every blob of the unit be undone exactly?
-  const versions = new Map<string, BlobVersionInfo[]>();
+  const blobs = new Map<string, { entry: JournalEntry; versions: BlobVersionInfo[] }>();
   const problems: string[] = [];
-  for (const e of u.entries) {
+  let changed = false;
+  const runId = pass.manifest.header.runId;
+  // The oldest confirmed intent records the original baseline for this key.
+  // Every replay uses that intent, including the predecessor it recorded.
+  for (const e of [...u.entries].reverse()) {
     if (e.store !== 'blob') continue;
-    let listed = versions.get(e.key);
-    if (!listed) {
-      listed = await opts.target.blobVersions(e.key);
-      versions.set(e.key, listed);
-    }
+    if (blobs.has(e.key)) continue;
     if (e.versionId !== undefined && !isAddressableVersion(e.versionId)) {
       problems.push(
         `${e.key} was journaled with version id "${e.versionId}", which names no single version`,
       );
       continue;
     }
-    const at = listed.findIndex((v) => isOurs(e, v));
-    const ours = listed[at];
-    if (!ours) continue;
-    if (!isAddressableVersion(ours.versionId)) {
+    const listed = await readForSettlement(e.key, (signal) =>
+      opts.target.blobVersions(e.key, signal),
+    );
+    const ours = listed.some((v) => blobRunId(v) === runId);
+    if (e.status === 'not-applied' && !ours) continue;
+    if (e.predecessorUnconfirmed && ours) {
       problems.push(
-        `${e.key}: this run's version has id "${ours.versionId}", which names no single version`,
+        `${e.key}: the version below this run's was not the one read before the write, so it cannot be undone exactly`,
       );
       continue;
     }
-    // For every blob this run replaced, current or not: the version right
-    // below ours must be exactly the one that was current before the write.
-    if (e.previous) {
-      const predecessor = e.predecessorVersionId ?? e.previous.versionId;
-      const below = listed[at + 1]?.versionId;
-      if (e.predecessorUnconfirmed) {
-        problems.push(
-          `${e.key}: the version below this run's was not the one read before the write, so it cannot be undone exactly`,
-        );
-      } else if (!predecessor || below !== predecessor) {
-        problems.push(
-          `${e.key}: the version this run replaced (${predecessor ?? 'unknown'}) no longer exists right below ours (old versions expire after 30 days); deleting ours would not bring it back`,
-        );
-      }
+    const history = await checkBlobHistory(opts.target, e, runId, listed);
+    if (history.status === 'missing-predecessor') {
+      problems.push(
+        `${e.key}: the version this run replaced (${e.previous?.versionId ?? 'unknown'}) no longer exists (old versions expire after 30 days); deleting ours would not bring it back`,
+      );
+    } else if (history.status === 'unaddressable') {
+      problems.push(`${e.key}: a version above the predecessor has no addressable version ID`);
+    } else if (history.status === 'changed') {
+      changed = true;
+    } else if (
+      e.expiredPuts?.some((attempt) => !history.versions.some((v) => attemptOf(v, e) === attempt))
+    ) {
+      // Restoring the original ETag could let an older conditional PUT land.
+      problems.push(
+        `${e.key}: an expired PUT may still land after rollback; wait for it to appear or for S3 to refuse it`,
+      );
+    } else {
+      blobs.set(e.key, { entry: e, versions: history.versions });
     }
   }
   if (problems.length > 0) {
@@ -276,27 +284,35 @@ async function rollbackUnit(u: UnitEntries, pass: Pass): Promise<void> {
     return;
   }
 
-  if (u.kind === 'post' && (await postChanged(u, pass, versions))) {
+  if (changed || (u.kind === 'post' && (await postChanged(u, pass)))) {
     result.changedSinceRun.push(...unitKeys(u.entries));
     return;
   }
 
+  // Keep proof of each superseded attempt before deleting its version, so
+  // rollback can resume even after those versions have been removed.
+  if (!opts.dryRun) {
+    for (const { entry } of blobs.values()) {
+      if (entry.expiredPuts?.length) await opts.confirmPutAttempts?.(entry.seq, entry.expiredPuts);
+    }
+  }
   for (const e of u.entries) {
     opts.lock?.assertHeld();
     if (e.store === 'kv') await rollbackKv(e, pass);
-    else await rollbackBlob(e, versions.get(e.key) ?? [], pass);
+    else {
+      const blob = blobs.get(e.key);
+      if (!blob) continue;
+      blobs.delete(e.key);
+      await rollbackBlob(blob.entry, blob.versions, pass);
+    }
   }
 }
 
 /** Permit recorded current writes or the exact state already restored by a rollback. */
-async function postChanged(
-  unit: UnitEntries,
-  pass: Pass,
-  versions: Map<string, BlobVersionInfo[]>,
-) {
+async function postChanged(unit: UnitEntries, pass: Pass) {
   const components = new Map<string, JournalEntry[]>();
   for (const entry of unit.entries) {
-    if (entry.status !== 'done') continue;
+    if (entry.status !== 'done' || entry.store !== 'kv') continue;
     const key = `${entry.store}:${entry.key}`;
     const changes = components.get(key) ?? [];
     changes.push(entry);
@@ -305,26 +321,16 @@ async function postChanged(
   for (const changes of components.values()) {
     const original = changes.at(-1);
     if (!original) continue;
-    if (original.store === 'kv') {
-      const value = await read(pass, original.key);
-      if (value === null) {
-        if (original.previous) return true;
-        continue;
-      }
-      const marker = kvWriteId(value);
-      const hash = kvContentHash(value);
-      if (changes.some((entry) => entry.writeId === marker && entry.sha256 === hash)) continue;
-      if (original.previous?.writeId === marker && original.previous.sha256 === hash) continue;
-      return true;
+    const value = await read(pass, original.key);
+    if (value === null) {
+      if (original.previous) return true;
+      continue;
     }
-    const listed = versions.get(original.key) ?? [];
-    const current = listed.find((version) => version.current);
-    if (current && changes.some((entry) => isOurs(entry, current))) continue;
-    if (
-      current?.versionId !== original.previous?.versionId ||
-      listed.some((version) => changes.some((entry) => isOurs(entry, version)))
-    )
-      return true;
+    const marker = kvWriteId(value);
+    const hash = kvContentHash(value);
+    if (changes.some((entry) => entry.writeId === marker && entry.sha256 === hash)) continue;
+    if (original.previous?.writeId === marker && original.previous.sha256 === hash) continue;
+    return true;
   }
   return false;
 }
@@ -396,15 +402,6 @@ async function rollbackKv(e: JournalEntry, pass: Pass): Promise<void> {
   } else done();
 }
 
-/**
- * Our version: the one journaled (or, without an outcome, found by this
- * write's id), and only if it carries this write's id: a version is never
- * deleted unless its lt-write-id is this run's own.
- */
-function isOurs(e: JournalEntry, v: BlobVersionInfo): boolean {
-  return v.writeId === e.writeId && (e.versionId === undefined || v.versionId === e.versionId);
-}
-
 async function rollbackBlob(
   e: JournalEntry,
   versions: readonly BlobVersionInfo[],
@@ -412,17 +409,22 @@ async function rollbackBlob(
 ): Promise<void> {
   const { opts, result } = pass;
   const ref = refOf(e);
-  const ours = versions.find((v) => isOurs(e, v));
-  if (!ours) {
+  if (!versions.length) {
     // Never landed, or already removed.
     if (e.status !== 'not-applied') result.alreadyGone.push(ref);
     return;
   }
   if (!opts.dryRun) {
     // The lease and the fenced lock, checked immediately before the DELETE.
-    await deleteVersionChecked(opts.target, e.key, ours.versionId, opts.lock, opts.beforeWrite);
+    for (const version of versions) {
+      await deleteVersionChecked(
+        opts.target,
+        e.key,
+        version.versionId,
+        opts.lock,
+        opts.beforeWrite,
+      );
+    }
   }
-  // Under a later write by someone else, ours only leaves the history.
-  if (!ours.current) result.notThisRun.push(ref);
-  else (e.previous ? result.restored : result.deleted).push(ref);
+  (e.previous ? result.restored : result.deleted).push(ref);
 }

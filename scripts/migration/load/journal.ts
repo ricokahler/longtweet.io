@@ -92,9 +92,12 @@ export interface OutcomeLine {
 
 export interface JournalEntry extends Omit<IntentLine, 'type'> {
   status: EntryStatus;
-  putStartedAt?: string;
+  putSentAt?: string;
+  putAttemptId?: string;
   putSettled?: boolean;
   putRefused?: boolean;
+  putReplayReady?: boolean;
+  expiredPuts?: string[];
   reason?: string;
   versionId?: string;
   predecessorVersionId?: string;
@@ -110,8 +113,12 @@ export class LedgerUnavailable extends StopRun {}
 
 export type WriteJournal = Pick<RunJournal, 'runId' | 'intent' | 'outcome' | 'backup'> & {
   assertAvailable?: () => void;
-  /** Arm one PUT and return the receipt writer for a definitive refusal of that attempt. */
-  beginPut?: (seq: number) => Promise<() => Promise<void>>;
+  /** Arm one PUT against the observed version before constructing the request. */
+  beginPut?: (
+    seq: number,
+    sha256: string,
+    previous: { etag: string; versionId: string } | null,
+  ) => Promise<{ id: string; sent(): Promise<void>; refused(): Promise<void> }>;
 };
 
 /** The run's lock is no longer its own (expired, or a successor took it): stop at once. */
