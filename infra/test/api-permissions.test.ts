@@ -114,11 +114,16 @@ beforeAll(() => {
       .filter((p) => JSON.stringify(p.Properties.Roles).includes(`"${id}"`))
       .flatMap((p) => p.Properties.PolicyDocument.Statement);
   const identity = grantsFor(roleId);
+  const ownerFunction = (name: string) => {
+    const child = stack.ownerDb.node.findChild(name);
+    if (!(child instanceof NodejsFunction)) throw new Error(`Missing owner function ${name}`);
+    return child;
+  };
   const functions: [string, NodejsFunction][] = [
     ['admin', stack.admin],
-    ['relay', stack.ownerDb.node.findChild('OwnerStream') as NodejsFunction],
-    ['ingest', stack.ownerDb.node.findChild('OwnerIngest') as NodejsFunction],
-    ['schema', stack.ownerDb.node.findChild('OwnerSchema') as NodejsFunction],
+    ['relay', ownerFunction('OwnerStream')],
+    ['ingest', ownerFunction('OwnerIngest')],
+    ['schema', ownerFunction('OwnerSchema')],
   ];
   roles = Object.fromEntries(
     functions.map(([name, fn]) => [
