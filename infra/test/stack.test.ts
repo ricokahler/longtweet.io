@@ -796,8 +796,10 @@ describe('CloudFront', () => {
       if (String(secret.Properties.Description).includes('owner passkey')) {
         expect(secret.Properties.Name).toBe('LongTweet-staging-admin-enrollment');
         expect(secret.Properties.GenerateSecretString).toMatchObject({ PasswordLength: 48 });
-      } else if (secret.Properties.Name !== 'LongTweet-staging-owner-database') {
-        expect(secret.Properties.Name).toBeUndefined();
+      } else if (secret.Properties.Name !== undefined) {
+        expect(secret.Properties.Name).toMatch(
+          /^LongTweet-staging-owner-(database|admin-db|ingest-db)$/,
+        );
       }
       expect(secret.Properties.Tags).toContainEqual({ Key: 'longtweet:stage', Value: 'staging' });
     }

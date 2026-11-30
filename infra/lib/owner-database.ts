@@ -132,6 +132,11 @@ export class OwnerDatabase extends Construct {
     });
     subnets.applyRemovalPolicy(removal);
     securityGroup.applyRemovalPolicy(removal);
+    const schemaSecret = new rds.DatabaseSecret(this, 'SchemaSecret', {
+      username: 'longtweet',
+      secretName: `${prefix}-owner-database`,
+    });
+    schemaSecret.applyRemovalPolicy(removal);
     this.cluster = new rds.DatabaseCluster(this, 'Cluster', {
       engine: rds.DatabaseClusterEngine.auroraPostgres({
         version: rds.AuroraPostgresEngineVersion.VER_16_13,
@@ -142,9 +147,7 @@ export class OwnerDatabase extends Construct {
       }),
       clusterIdentifier: dbName,
       defaultDatabaseName: DATABASE,
-      credentials: rds.Credentials.fromGeneratedSecret('longtweet', {
-        secretName: `${prefix}-owner-database`,
-      }),
+      credentials: rds.Credentials.fromSecret(schemaSecret, 'longtweet'),
       vpc: network,
       subnetGroup: subnets,
       securityGroups: [securityGroup],
