@@ -1,3 +1,157 @@
+LONGTWEET: SIGNAL R2 (round 3, files signal-r2.*)
+A re-roll of Signal after Rico's review. Notebook is out. Exploration only: no app code changed, nothing ships.
+
+WHAT CHANGED AND WHY
+Signal keeps its layout, reading size (17 to 19px sans body at line height 1.65), 36em line length and
+dark-mode approach (a brand-tinted near-black, every color a light-dark() pair). What makes it distinct
+now is a maroon brand red, serif titles and headings over sans body text, a new logo, and Markdown
+elements that each got a designed treatment. Bold where it counts (a 38 to 68px serif title under a
+maroon bar, maroon section dots, a serif italic pull quote) and calm everywhere else, so it still reads
+as a long read.
+
+- Name: "Longtweet", one word, on every product surface: masthead, editor, footer sentence, share card,
+  page titles, labels. Rico's own article text is unchanged (it says "Longtweet is also open-source" and
+  uses his original title).
+- FLAG, type: Rico said near the end "making sure titles are sans-serif". We read that as a dictation
+  slip, since the rest of the note asks for serif titles, so titles and headings are serif here. If he
+  meant sans titles, Signal r1 is that version.
+- Typefaces, all system fonts: titles and headings ui-serif, Charter, Georgia, Noto Serif, serif (New York
+  on Apple Safari, Charter in Chrome on a Mac, Georgia on Windows, Noto Serif on Android). Body
+  system-ui. Code ui-monospace, Menlo, Consolas.
+
+FILES
+signal-r2.post.phone.light.png / .dark.png      post page, first screen, 390x844 at 2x
+signal-r2.post.desktop.light.png / .dark.png    post page, first screen, 1440x900
+signal-r2.elements.phone.light.png / .dark.png  the added section to the end of the page, 390 wide at 2x:
+                                                h2, h3, ordered and unordered lists, inline code, image with
+                                                caption, blockquote, code block, table, link, section
+                                                break, footer
+signal-r2.compose-write.phone.light.png / .dark.png    editor, Write tab, 390x844 at 2x
+signal-r2.compose-preview.phone.light.png / .dark.png  editor, Preview tab
+signal-r2.card.png                              the one fixed share image (1200x630), the dark card
+signal-r2.x-preview.light.png / .dark.png       that card in a light and a dark X timeline
+signal-r2.swatches.png                          the three maroon candidates, light and dark, with contrast
+signal-r2.logo-1-long-l.png ... logo-6-page.png one sheet per logo: masthead at actual size and 2x, the
+                                                favicon in a tab, 16 and 32 px pixels zoomed, app icon,
+                                                and the X card, each in light and dark
+signal-r2.logos.png                             all six side by side
+Every mockup uses Maroon and logo 1 (Long L).
+
+MAROON CANDIDATES (signal-r2.swatches.png)
+  Maroon   #7a1426  dark-mode brand #c21e3c, dark bg #1c0c0f. brand on bg 10.74 light, 3.20 dark; white on brand 10.74
+  Wine     #8a1538  dark-mode brand #bf1d4d, dark bg #1e0c12. brand on bg 9.35 light, 3.13 dark; white on brand 9.35
+  Oxblood  #6e1b14  dark-mode brand #b92f22, dark bg #1a0d0c. brand on bg 11.48 light, 3.16 dark; white on brand 11.48
+Picked: Maroon. In dark mode it becomes a deeper crimson on a maroon-black and still reads as the same
+red. Wine turns pink in dark mode, Oxblood turns orange.
+
+PALETTE (Maroon). Base colors, the only picked values: paper #ffffff, brand #7a1426.
+Every other value is computed with color2k. mix(a, b, w) is w of b; "until" repeats the step until the
+check passes.
+  bg        #ffffff / #1c0c0f    light: paper (base). dark: mix(mix(readableColor(paper), brand, 0.16), paper, 0.035), a maroon-tinted near-black
+  ink       #221619 / #efeeee    light: mix(mix(readableColor(paper), brand, 0.12), paper, 0.08). dark: mix(paper, bg, 0.07)
+  tint      #f8f3f4 / #2b1c1f    light: mix(bg, brand, 0.05). dark: mix(bg, ink, 0.07). Code and panels
+  ink-2     #6e6667 / #9f9899    mix(ink, bg, 0.38), then mix(c, ink, 0.1) until 4.5:1 on tint (steps: light 1, dark 0)
+  line      #959091 / #756b6d    mix(bg, ink, 0.42), then mix(c, ink, 0.1) until 3:1 on bg (steps: light 1, dark 0). Button borders
+  brand     #7a1426 / #c21e3c    fills: logo, title bar, underlines, quote rule, section dots. light: brand, at least 3:1 on bg. dark: brand, then 8 steps of lighten(c, 0.02) until 3:1 on bg
+  on-brand  #ffffff / #ffffff    readableColor(brand). Text and glyphs on a brand fill
+Contrast, measured (WCAG). All text is at least 4.5:1; brand fills and button borders at least 3:1.
+  light  ink on bg 17.55, ink on tint 15.97, ink-2 on bg 5.59, ink-2 on tint 5.09, on-brand on brand 10.74, brand on bg 10.74, line on bg 3.15
+  dark   ink on bg 16.35, ink on tint 14.07, ink-2 on bg 6.70, ink-2 on tint 5.76, on-brand on brand 5.92, brand on bg 3.20, line on bg 3.68
+Links are ink with a maroon underline in both modes, so no maroon text has to pass 4.5:1 on the dark
+background. Numbered-list numbers stay in ink for the same reason; bullets are maroon.
+
+MARKDOWN ELEMENTS
+- h2 and h3: serif bold, 1.75em and 1.3em. The title sits under a short maroon bar.
+- Section break (---): three maroon dots, centered.
+- Blockquote: serif italic at 1.25em with a 4px maroon rule, a pull quote.
+- Inline and fenced code: monospace on a rose tint (a dark tint in dark mode), rounded panels.
+- Tables: a maroon rule under the header, tinted zebra rows, numbers right-aligned as written.
+- Lists: maroon bullets, ink numbers.
+- Images: rounded corners. Captions in serif italic. The renderer drops an image's title today, so a
+  caption needs a small renderer change (keep the title, emit figure and figcaption).
+
+LOGOS (signal-r2.logos.png and one sheet each). Each mark is one SVG path. On a post page it costs a
+masthead SVG (the tile for logos 1, 2 and 4 is drawn in CSS) plus the favicon. Favicons and app icons are
+the glyph in white on a maroon tile; the dark app icon is the glyph in dark-mode brand on maroon-black.
+  1. Long L       An L whose foot runs long: the first letter, stretched like the post.
+     mark SVG 161 B; on a post: masthead 98 B + favicon 207 B. Overhead: English 4,219 / 5,238, worst 4,291 / 5,312
+  2. LT monogram  A T and an L sharing one stem: Long and tweet in a single stroke.
+     mark SVG 170 B; on a post: masthead 107 B + favicon 216 B. Overhead: English 4,237 / 5,256, worst 4,309 / 5,330
+  3. Big quote    A heavy opening quote: someone is about to say something at length.
+     mark SVG 222 B; on a post: masthead 159 B + favicon 268 B. Overhead: English 4,300 / 5,319, worst 4,372 / 5,393
+  4. Read more    Dot, dot, and a long bar: the ellipsis that would cut a post off keeps going.
+     mark SVG 179 B; on a post: masthead 116 B + favicon 225 B. Overhead: English 4,255 / 5,274, worst 4,327 / 5,348
+  5. Long bubble  A speech bubble stretched wide: a short post that grew.
+     mark SVG 193 B; on a post: masthead 130 B + favicon 239 B. Overhead: English 4,242 / 5,261, worst 4,314 / 5,335
+  6. Folded page  A tall page with a turned corner: a letter, kept.
+     mark SVG 171 B; on a post: masthead 108 B + favicon 217 B. Overhead: English 4,198 / 5,217, worst 4,270 / 5,291
+Pick for the mockups: 1, Long L. It is clean at 16px, the cheapest in bytes, and a letterform Longtweet
+can own. The expressive alternative is 3, Big quote (122 B more on every post). 4 reads like a menu
+icon, 6 like a generic document icon, and 5 is the closest to generic chat icons. None uses a bird or
+an X, or copies an existing brand mark.
+
+THEME TOGGLE
+Masthead, right side: a round outlined button with a half-filled circle, left of Write (on the editor,
+left of the @handle). It follows the system until tapped, then remembers the pick on this device
+(localStorage "theme").
+- Fixed from round 2: the post CSP allows scripts only by hash, which blocks an inline onclick, so
+  round 2's toggle would not have worked in production. r2 uses one window click listener.
+- The theme code and the existing author check are merged into one inline script in <head> (the author
+  check now runs on DOMContentLoaded), so the post page still has exactly one script and one CSP hash.
+  The DESIGN.md note on branch claude/long-tweet-three-design-directions-for-l-d20a09 then becomes
+  literally true.
+- Checked with the CSP on: the toggle switches light to dark, the pick survives a reload, and the page
+  logs no errors.
+- Bytes: script +312 B, button 59 B (English; 64 B in French), CSP +0 B (still one hash).
+
+THE SHARE CARD
+One fixed dark card per post, rendered at publish from the title and byline, never from anyone's theme:
+Longtweet mark and wordmark top left, maroon bar, serif title (three lines at most), byline bottom right.
+The bottom-left corner stays empty because X puts the domain there. Adds an og:image tag and the
+summary_large_image card type to every post (about 70 B).
+
+BYTES (fixed overhead: page bytes minus the article and the title twice)
+Measured with master's own renderer (renderPostPage) in all 39 post languages, over the budget test's
+matrix (plain, escaping-heavy, quotes-only and link-heavy posts; every-formatting posts; titles of 0,
+65, 91, 200 and 500 characters). The rounds before this one were measured on mockup pages without the
+CSP and robots tags, so their numbers were low.
+                                   plain post (limit 4,096)    every style (limit 5,120)
+  today's design, English          3,724                       4,703
+  today's design, worst (Hebrew)   3,796                       4,777
+  Signal r2 + Long L, English      4,219                       5,238
+  Signal r2 + Long L, Hebrew       4,291                       5,312
+Stylesheet: base 1,718 B (today's base is larger), conditional 1,036 B.
+
+IT IS OVER THE LIMIT: by 195 B (plain) and 192 B (every style) in the worst language, 123 and 118 B in English.
+Today's design has only 300 B of headroom in Hebrew, and the three new things cost more than that:
+toggle about 371 B, logo masthead 98 B, large card about 70 B.
+Already trimmed to get here:
+- Merged the two scripts into one (no second CSP hash) and compacted the toggle code.
+- Dropped a separate accent-text token, the hover color, the byline and footer hairlines and the table
+  row rules (tables use tinted zebra rows), and the letter-spacing on headings and the wordmark.
+- Block-axis physical properties (margin-top and so on) instead of logical ones, which is safe because
+  every supported language is written horizontally.
+- Inlined the sans stack, sized buttons by line-height, sized the logo with attributes, drew tile logos'
+  tiles in CSS, and wrote the favicon with plain brackets instead of %3C and %3E.
+Ways to close the rest (Rico's call):
+  A. Raise the limits by 256 B (to 4,352 and 5,376). Fits every logo except Big quote.
+  B. Keep the toggle button in the app only (editor, home, My posts). Posts still apply the reader's
+     stored pick with an 88 B script. Saves about 239 B: about 4,052 / 5,073 in Hebrew, inside both limits.
+  C. Wordmark only in the post masthead (the mark stays in the favicon, the card and the app) and drop
+     the title bar. Saves about 250 B and lands just under both limits in Hebrew.
+My recommendation: A if the toggle on posts matters, B if the 4 KB rule is fixed.
+
+NOTES
+- Fonts: this machine has only DejaVu, so the shots use Android's fonts (Roboto for system-ui, Noto
+  Serif) injected by the screenshot script. Apple and Windows will show New York or Charter, or Georgia.
+- The editor at 320px hides the wordmark (the mark stays) so the masthead fits.
+- No usage numbers anywhere. No em dashes in copy written for this; the ones on screen are in Rico's
+  2020 title and text.
+
+####################################################################################################
+EARLIER ROUNDS (kept for reference; their byte numbers were measured without the CSP and robots tags)
+####################################################################################################
+
 Long Tweet: three design directions (exploration only, no app changes)
 Round 2: dark mode is first-class, a theme toggle, palettes derived with color2k from base colors,
 dark share cards, and the compose editor.
