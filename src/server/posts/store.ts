@@ -425,6 +425,12 @@ export function toSummary(post: PostRecord, siteUrl: string): PostSummary {
   };
 }
 
+/**
+ * Runs `fn` over `items`, at most `limit` at a time, results in order. If
+ * one call fails, no new call starts, but the calls already running are
+ * waited for (they may be writing) before the first error is thrown: when
+ * this settles, nothing it started is still at work.
+ */
 export async function mapLimit<T, R>(
   items: readonly T[],
   limit: number,
@@ -432,12 +438,18 @@ export async function mapLimit<T, R>(
 ): Promise<R[]> {
   const results = new Array<R>(items.length);
   let next = 0;
+  const failure: { error?: unknown; failed: boolean } = { failed: false };
   const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
-    while (next < items.length) {
+    while (!failure.failed && next < items.length) {
       const index = next++;
-      results[index] = await fn(items[index] as T);
+      try {
+        results[index] = await fn(items[index] as T);
+      } catch (error) {
+        if (!failure.failed) Object.assign(failure, { failed: true, error });
+      }
     }
   });
-  await Promise.all(workers);
+  await Promise.allSettled(workers);
+  if (failure.failed) throw failure.error;
   return results;
 }

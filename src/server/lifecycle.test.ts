@@ -11,6 +11,7 @@ import { createApp } from './app';
 import { noopInvalidator } from './cdn';
 import { DEFAULT_LIMITS } from './config';
 import { createShutdown, Drain, trackFetch } from './lifecycle';
+import { mapLimit } from './posts/store';
 import { MemoryRateLimiter } from './rate-limit';
 import { claimServerPid, readServerPid } from './server-pid';
 import type { SessionResponse } from '../shared/types';
@@ -30,6 +31,22 @@ function dataDir(): string {
 
 const tick = (ms = 30) => new Promise((resolve) => setTimeout(resolve, ms));
 
+/** Every BlobStore method of `blobs`, bound, so a test can replace one of them. */
+function delegate(blobs: BlobStore): BlobStore {
+  return {
+    put: (...args) => blobs.put(...args),
+    get: (...args) => blobs.get(...args),
+    delete: (...args) => blobs.delete(...args),
+    read: (...args) => blobs.read(...args),
+    write: (...args) => blobs.write(...args),
+    putIfAbsent: (...args) => blobs.putIfAbsent(...args),
+    deleteIfMatch: (...args) => blobs.deleteIfMatch(...args),
+    writeVersion: (...args) => blobs.writeVersion(...args),
+    deleteVersion: (...args) => blobs.deleteVersion(...args),
+    listVersions: (...args) => blobs.listVersions(...args),
+  };
+}
+
 /** The local server's API wiring, over HTTP, with page writes that wait to be let through. */
 async function apiServer() {
   const storage = createMemoryStorage();
@@ -37,7 +54,7 @@ async function apiServer() {
   let reached: () => void = () => undefined;
   const atPage = new Promise<void>((resolve) => (reached = resolve));
   const pageMayGo = new Promise<void>((resolve) => (release = resolve));
-  const blobs: BlobStore = Object.create(storage.blobs) as BlobStore;
+  const blobs: BlobStore = delegate(storage.blobs);
   blobs.put = async (key, body, options) => {
     if (key.startsWith('posts/')) {
       reached();
@@ -240,5 +257,132 @@ describe('shutdown', () => {
     });
     await expect(shutdown()).rejects.toThrow('vite would not close');
     expect(readServerPid(dir)).toBeNull();
+  });
+});
+
+describe('mapLimit and work in flight', () => {
+  function deferred() {
+    let resolve: () => void = () => undefined;
+    const promise = new Promise<void>((done) => (resolve = done));
+    return { promise, resolve };
+  }
+
+  it('waits for every started call before throwing the first error, and starts no new ones', async () => {
+    const slow = [deferred(), deferred()];
+    const started: number[] = [];
+    const settled: number[] = [];
+    const running = mapLimit([0, 1, 2, 3, 4], 3, async (item) => {
+      started.push(item);
+      if (item === 0) throw new Error('first');
+      if (item === 1 || item === 2) {
+        await slow[item - 1]?.promise;
+        settled.push(item);
+        if (item === 2) throw new Error('second');
+        return item;
+      }
+      return item;
+    }).then(
+      () => 'resolved',
+      (error: unknown) => (error instanceof Error ? error.message : 'error'),
+    );
+    let outcome: string | null = null;
+    void running.then((value) => (outcome = value));
+    await tick();
+    // The first call failed, but its siblings are still at work: not settled yet.
+    expect(outcome).toBeNull();
+    expect(started).toEqual([0, 1, 2]);
+    slow[0]?.resolve();
+    await tick();
+    expect(outcome).toBeNull();
+    slow[1]?.resolve();
+    expect(await running).toBe('first');
+    expect(settled).toEqual([1, 2]);
+    // Nothing new started after the failure.
+    expect(started).toEqual([0, 1, 2]);
+  });
+
+  it('keeps a request counted as in flight until the sibling writes of a failed batch are done', async () => {
+    const storage = createMemoryStorage();
+    const gate = deferred();
+    let reached: () => void = () => undefined;
+    const atSibling = new Promise<void>((resolve) => (reached = resolve));
+    const finishedDeletes: string[] = [];
+    const blobs: BlobStore = delegate(storage.blobs);
+    const app = createApp({
+      kv: storage.kv,
+      blobs,
+      config: {
+        stage: 'local',
+        siteName: 'Long Tweet',
+        siteUrl: 'http://localhost',
+        signups: 'open',
+        x: null,
+        limits: { ...DEFAULT_LIMITS },
+      },
+      rateLimiter: new MemoryRateLimiter(),
+      cdn: noopInvalidator,
+    });
+    const drain = new Drain();
+    const fetch = trackFetch(app.fetch, drain);
+    const call = (method: string, url: string, body?: unknown, token?: string) =>
+      fetch(
+        new Request(`http://localhost${url}`, {
+          method,
+          headers: {
+            ...(body === undefined ? {} : { 'Content-Type': 'application/json' }),
+            ...(token ? { Authorization: `Bearer ${token}` } : {}),
+          },
+          body: body === undefined ? undefined : JSON.stringify(body),
+        }),
+      );
+    const me = (await (
+      await call('POST', '/api/auth/local/sign-up', { handle: 'rico', password: 'a long password' })
+    ).json()) as SessionResponse;
+    const ids: string[] = [];
+    for (let i = 0; i < 2; i++) {
+      const response = await call(
+        'POST',
+        '/api/posts',
+        { title: `T${i}`, markdown: 'Body', lang: 'en', uiLocale: 'en' },
+        me.token,
+      );
+      ids.push(((await response.json()) as { id: string }).id);
+    }
+    const [failing, sibling] = [...ids].sort();
+    // Account deletion deletes both pages side by side: one fails at once,
+    // the other is still writing.
+    blobs.delete = async (key) => {
+      if (key === `posts/${failing ?? ''}`) throw new Error('S3 hiccup');
+      if (key === `posts/${sibling ?? ''}`) {
+        reached();
+        await gate.promise;
+        await storage.blobs.delete(key);
+        finishedDeletes.push(key);
+        return;
+      }
+      await storage.blobs.delete(key);
+    };
+    let status: number | null = null;
+    const deleting = call('DELETE', '/api/me', undefined, me.token).then(
+      (r) => (status = r.status),
+    );
+    await atSibling;
+    await tick();
+    // The first delete failed, the sibling is still at work: no answer yet,
+    // and the request is still counted.
+    expect(status).toBeNull();
+    expect(drain.active).toBe(1);
+    let idle = false;
+    void drain.idle().then(() => (idle = true));
+    await tick();
+    expect(idle).toBe(false);
+
+    gate.resolve();
+    await deleting;
+    expect(status).toBe(500);
+    expect(finishedDeletes).toEqual([`posts/${sibling ?? ''}`]);
+    await tick();
+    expect(idle).toBe(true);
+    expect(drain.active).toBe(0);
   });
 });
