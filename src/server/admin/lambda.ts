@@ -6,6 +6,7 @@ import { normalizeSiteUrl } from '../config';
 import { DynamoRateLimiter } from '../rate-limit';
 import { readPostgresContent } from '../owner-db/content';
 import { ownerDataApi, parameter } from '../owner-db/data';
+import { readMigrationRuns } from '../owner-db/migration-runs';
 import { PostgresOwnerStore } from '../owner-db/owner-store';
 import { createAdminMetrics } from './metrics';
 import { createAdminApp } from './routes';
@@ -52,6 +53,7 @@ async function buildHandler() {
       origin,
       enrollmentToken: () => adminSecret(secrets, enrollmentSecret),
       readContent: (now) => readPostgresContent(db, now),
+      readMigrationRuns: () => readMigrationRuns(db),
       metrics: () => Promise.resolve(metrics),
     },
     rateLimiter: new DynamoRateLimiter({

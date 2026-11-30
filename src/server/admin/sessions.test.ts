@@ -77,10 +77,14 @@ it('rotates the HttpOnly cookie once, rejects its old value and checks the reque
     app.request(origin + path, {
       headers: sessionCookie ? { Cookie: sessionCookie } : {},
     });
-  for (const path of ['session', 'content', 'traffic/24h', 'cost', 'health']) {
+  for (const path of ['session', 'content', 'traffic/24h', 'cost', 'health', 'migration']) {
     expect((await get(`/api/admin/${path}`)).status).toBe(401);
   }
   expect((await get('/api/admin/content', cookie)).status).toBe(200);
+  const migration = await get('/api/admin/migration', cookie);
+  expect(migration.status).toBe(200);
+  expect(migration.headers.get('Cache-Control')).toBe('no-store');
+  expect(await migration.json()).toEqual([]);
   expect(
     (
       await app.request(origin + '/api/admin/content', {

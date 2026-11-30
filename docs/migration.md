@@ -17,8 +17,7 @@ bucket is the snapshot exporter, run by hand with a narrow read-only role
   It only writes to the new stack's table and bucket, by exact name from
   that stack's outputs (or an explicit config file); ARNs, access point
   aliases and the legacy names are refused.
-- It never reads DynamoDB. `longtweet-users` holds X OAuth tokens and is
-  never read. Everything the migration needs is in the public post pages.
+- It never reads the legacy DynamoDB tables. The source data comes from the exported public post pages.
 - It never touches CloudFront or DNS. Moving `longtweet.io` to the new stack
   is a separate, manual step that Rico does.
 - It never overwrites a post, user or handle it did not write, and it never
@@ -56,9 +55,7 @@ bucket is the snapshot exporter, run by hand with a narrow read-only role
     that proves the PUT was refused before anything was stored, after
     looking for its own write id and checking the lease again; after any
     other failure it never sends it again (see "When a run stops" below). A run that lost its lock writes
-    and deletes nothing more. If it stops for another reason (the journal
-    fails) before a post's commit, it deletes the blob versions it just
-    wrote, by version id.
+    and deletes nothing more. A ledger failure also stops new target writes and leaves unresolved writes for manual review.
   - **A run never adopts a blob it did not write.** Whenever it writes a
     post at all, it writes every blob of it again, as its own version under
     its own claim, even when the bytes are unchanged. So a page another
@@ -92,8 +89,7 @@ bucket is the snapshot exporter, run by hand with a narrow read-only role
     left to recover in the folder.
 - It never brings back a post its author deleted on the new stack: the
   tombstone the app leaves at `posts/<id>` is respected and reported.
-- A dry run writes nothing anywhere: not to the target (not even a lock
-  file), not even a local report. It prints to the terminal.
+- A dry run writes one Postgres run row and prints to the terminal. It leaves the target and local report directory untouched.
 - It never publishes anything: no index, feed or sitemap of posts. Every
   rebuilt page carries `<meta name="robots" content="noindex, nofollow">`,
   and the run fails if one does not.
@@ -104,11 +100,8 @@ bucket is the snapshot exporter, run by hand with a narrow read-only role
    into the staging snapshot bucket (or a local folder). Read-only on the
    source.
 2. **Dry run on staging.** Run the migration against the staging stack with
-   `--dry-run`. It reads the snapshot and the target, writes nothing, and
-   prints the plan and the checks.
-3. **Run on staging and check the counts.** Run it for real. The count
-   check must pass (see below). Save the run manifest and the report; they
-   stay private, outside git.
+   `--dry-run`. It reads the snapshot and the target, records the run and prints the plan and the checks.
+3. **Run on staging and check the counts.** Follow the [runbook](runbook.md#rehearsing-the-legacy-post-migration) to back up the target and apply. The count check must pass. Keep any local report private and outside git.
 4. **Review by Rico.** Rico reads the report (failed posts, text
    mismatches, posts with external images, copies, handle conflicts) and
    opens a sample of rebuilt pages on staging next to the originals: his
@@ -129,17 +122,14 @@ bucket is the snapshot exporter, run by hand with a narrow read-only role
    migration lock for its whole length, so nothing can be published or
    deleted on the new stack while it writes (the new stack answers 503 to
    those requests; nobody is using it yet at this point). The count check
-   must pass. Keep `run-manifest.json` and `report.json` privately.
+   must pass. Verify the recorded backups and check the run in the private dashboard.
 5. Open rebuilt pages on the production stack's own CloudFront address and
    compare them with the old pages.
 6. Rico points `longtweet.io` at the new distribution.
 7. Leave the old bucket, tables and distribution untouched for as long as
    rollback should stay possible.
 
-After cutover, do not run the migration against production again: authors
-can delete their posts on the new stack, and a rerun from an old snapshot
-would bring a deleted post back. (A rerun never removes posts; it reports
-migrated posts the snapshot no longer has, and that check fails.)
+Run the production import before cutover. New posts or deletions after cutover make the exact source and destination count check fail. A rerun leaves tombstones and posts absent from the export in place.
 
 ### Rollback
 
@@ -149,15 +139,13 @@ migrated posts the snapshot no longer has, and that check fails.)
 - **Of a migration run** (on staging, or on production before cutover):
 
   ```sh
-  npm run migrate:rollback -- --manifest data/migration/runs/<run id>/run-manifest.json
+  npm run migrate:rollback -- --target stage:staging --run "$apply_run"
   ```
 
   A rollback runs under the migration lock, like a run, and its key-value
   writes are fenced the same way. Roll runs back newest first.
 
-  **A post is undone as a whole, or not at all.** Its record, index entry,
-  content and page all follow the record: they are undone only while the
-  record still carries one of this run's write ids (or the post is gone).
+  Before undoing a post, rollback checks its recorded writes and S3 predecessors. Its record, index entry, content and page follow the record. Rollback proceeds only while the record carries one of this run’s write IDs or the post is already gone.
   A blob version is deleted only if its `lt-write-id` is this run's own,
   with the lease and the fenced lock checked immediately before the
   DELETE. Legacy site files are never deleted.
@@ -176,8 +164,7 @@ migrated posts the snapshot no longer has, and that check fails.)
   (a version was removed or slipped in meanwhile), the write is marked as
   not undoable exactly. A post with such a write is never undone by the
   run either, even if a later step of it fails: deleting the write could
-  expose older bytes. It stays claimed as `publishing`, is reported, and
-  the next run writes it again. Before it changes anything in a post, rollback
+  expose older bytes. The run leaves it claimed as `publishing` and reports it for manual review. Before it changes anything in a post, rollback
   lists the versions of each blob the run replaced, current or not
   (delete markers are not versions), and checks that the version
   immediately below ours is still exactly that one. If any blob of the
@@ -211,13 +198,11 @@ migrated posts the snapshot no longer has, and that check fails.)
   retry of a successful PUT gets "precondition failed"). So on any failed
   condition or error, the run looks for its own write id in the target (for
   blobs, in every version of the key) before deciding; if it is there, the
-  write is journaled as applied with its version id. Rollback does the same
-  search for writes that have no journaled outcome, so one that landed is
-  found even under a later write.
+  write is journaled as applied with its version ID. An uncertain write without a confirmed outcome is left for manual review.
 
   Key-value records are undone only while they still carry that run's write
   id: keys the run created are deleted, keys it replaced get their previous
-  value back (saved in the run folder's `backups/`), newest first, each
+  value back from the ledger backup, newest first, each
   step conditional on exactly the value just read. So:
 
   - a key another run or the app wrote since, even with the same content,
@@ -231,50 +216,9 @@ migrated posts the snapshot no longer has, and that check fails.)
 
   Add `--dry-run` to see the list first.
 
-  Every write is journaled in `written.jsonl` (and synced to disk) before it
-  is made, with its outcome after. A blob replacement is journaled as
-  uncertain before it is sent, and only an outcome that confirms the
-  version it replaced clears that. Rollback refuses a post with an
-  uncertain replacement, or with any write that has no outcome in the
-  journal (a blob create included: a version not listed yet is no proof
-  that the PUT did not land). That second check uses the journal alone,
-  before anything is read or listed, so no error elsewhere can hide it.
-  Both exit 3, and the next run writes that post again.
-  If a run crashed before it saved `run-manifest.json`, pass
-  `written.jsonl` instead: a write whose outcome was never recorded is
-  resolved from the write id in the target (undone only if it happened and
-  is still this run's).
+  The Postgres ledger records each write intent before the target write and its outcome afterward. Rollback reads these entries and previous DynamoDB values from Postgres. An optional local report can provide the run ID. A post with any uncertain write is listed for manual review and left alone. Rollback exits 3 when it encounters such a post.
 
-  When a run stops:
-
-  - **The migration lock is lost** (it expired, or a successor took it):
-    the run writes and deletes nothing more, not even its own blob versions.
-    Posts it had not committed stay claimed as `publishing`, with the blob
-    versions it wrote; the next run writes every blob of such a post again
-    as its own version and commits it, and a rollback of the stopped run
-    undoes what it wrote.
-  - **The journal cannot be written** (the lock still held): the run stops
-    at once, and deletes, by version id and after a lease check, the blob
-    versions of posts it had not committed, unless a post has an uncertain
-    write (below), which it leaves claimed as `publishing`.
-  - **A PUT fails without proof that it was refused**: a lost connection,
-    a timeout, or any S3 error other than the ones S3 returns before it
-    stores anything (`AccessDenied`, `SignatureDoesNotMatch`,
-    `InvalidArgument`, `EntityTooLarge`, `PreconditionFailed` and the
-    like; `RequestTimeout`, `InternalError`, `ServiceUnavailable` and
-    `SlowDown` are not among them). It may have landed, or still land, so
-    it is never sent again. The post is not undone, stays claimed as
-    `publishing`, and is reported; a later run reconciles it. A PUT refused
-    with one of those errors is sent again, up to 3 times, each after a
-    search for its write id and a lease check.
-  - **A key-value write fails without a refusal** (a timeout, a lost
-    connection, an internal error; a post's final commit among them): it
-    may have landed, or still land, even if a read right after does not
-    show it. Only a refusal from DynamoDB (a failed condition, a cancelled
-    transaction, a validation error) proves it will not. Otherwise nothing
-    of the post is undone (its blobs stay, even under a record that may now
-    be live), and it is reported; the next run reads the record and either
-    finds the post done or writes it again.
+  If the process loses its lock or the ledger becomes unavailable, it stops writing. Resume with the same apply run ID, export and target. Writes that had a recorded outcome can be reconciled using their write IDs. An intent with no recorded outcome may still have reached S3 or DynamoDB. Resume and rollback both leave it untouched.
 
 ## Residual risk
 
@@ -291,7 +235,7 @@ successor took over. What keeps that unlikely and repairable:
 - run migrations from a machine that will not sleep: AWS CloudShell or a
   CI runner, not a laptop;
 - every run reads back every post it migrated and checks it, so a stale
-  write shows up as a failed check, and a rerun repairs it.
+  write shows up as a failed check for investigation.
 
 ## Commands
 
@@ -363,68 +307,19 @@ traffic and cost come from the metrics in policy 1 of
 
 ### Migrate
 
-```sh
-# Plan only: reads the snapshot and the target, prints, writes nothing anywhere.
-npm run migrate -- --snapshot s3://STAGING_SNAPSHOT_BUCKET/snapshots/<id>/ \
-  --target stage:staging --dry-run
+See the [runbook](runbook.md#rehearsing-the-legacy-post-migration) for staging and production commands, backup requirements, verification and rollback. Use `--report-dir` with apply to save a local copy of the report and write entries. The Postgres ledger is authoritative. `--batch-size` and `--concurrency` bound import work. `--site-url` and `--site-name` control the rebuilt page metadata.
 
-# The real run. The table and bucket come from the LongTweet-staging stack outputs.
-npm run migrate -- --snapshot s3://STAGING_SNAPSHOT_BUCKET/snapshots/<id>/ \
-  --target stage:staging
+A `stage:` target reads the table, bucket and ledger ARNs from its stack outputs. An explicit `config:` target supplies the destination table, bucket and region. Set `MIGRATION_CLUSTER_ARN` and `MIGRATION_SECRET_ARN` if the config omits its `ledger.cluster` and `ledger.secret` ARNs. `folder:` supports read-only planning with a configured ledger. Actual apply requires verified AWS backup identifiers.
 
-# The same, with the two names given explicitly in a JSON file:
-#   {"table": "<new stack table>", "bucket": "<new stack site bucket>", "region": "us-east-1"}
-npm run migrate -- --snapshot <snapshot> --target config:target.json
+The operator needs these permissions on the destination stage.
 
-# Try it on a laptop, into a local copy of the new stack (the dev server's data folder).
-# Stop the dev server first: the run refuses a folder the server is running on.
-npm run migrate -- --snapshot data/migration/snapshots/<id> --target folder:data
-```
+- `cloudformation:DescribeStacks` on its stack when using a stage target.
+- `rds-data:ExecuteStatement` on its owner cluster and `secretsmanager:GetSecretValue` on its migration credential.
+- `dynamodb:GetItem` and `Query` on the table. Apply and rollback also need `PutItem`, `UpdateItem`, `DeleteItem` and `ConditionCheckItem` for fenced writes.
+- `s3:ListBucket`, `GetBucketVersioning` and `ListBucketVersions` on the site bucket. Use `s3:GetObject` and `GetObjectVersion` for the required objects. Apply and rollback need `s3:PutObject` and `DeleteObjectVersion` on the affected prefixes.
+- `dynamodb:DescribeBackup` and `rds:DescribeDBClusterSnapshots` to verify the backup identifiers supplied to apply.
 
-Other flags: `--report-dir` picks a new, empty folder for the journal, run manifest and
-report (not allowed with `--dry-run`), `--batch-size` sets how many posts
-are rebuilt and written at a time (memory stays bounded; default 50),
-`--site-url` and `--site-name` set what the pages show (default
-`https://longtweet.io` and `Long Tweet`).
-
-The credentials for a `stage:` or `config:` target are the new stack's, not
-production's old account resources: the run reads the stack outputs and
-writes the table and the site bucket (`posts/`, `content/` and `legacy/`).
-On the new stack only, the identity that runs it needs:
-
-- `cloudformation:DescribeStacks` on the `LongTweet-<stage>` stack;
-- `dynamodb:GetItem`, `PutItem`, `UpdateItem`, `DeleteItem`,
-  `ConditionCheckItem` (the fence in every write's transaction) and `Query`
-  on the table;
-- on the site bucket itself: `s3:ListBucket` (without it S3 answers 403
-  instead of 404 for a key that does not exist yet, and the first read of
-  every new post would fail), `s3:GetBucketVersioning` (the check before
-  the first write) and `s3:ListBucketVersions` (to find its own writes and
-  the versions before them);
-- on the bucket's objects: `s3:GetObject`, `s3:GetObjectVersion` (to read
-  the write id of an older version), `s3:PutObject`, and
-  `s3:DeleteObjectVersion` for rollback and for undoing a half-written
-  post. The app's own role does not have that last one, on purpose.
-
-A dry run needs only the read permissions in that list.
-
-Before the first write, and in a dry run too, the command checks the
-target: the bucket must have versioning enabled (the stack turns it on), a
-missing key must read as "not found" rather than "denied", and versions
-must be listable. If any of that fails it says which permission or setting
-is missing and exits without writing anything.
-
-A run is idempotent. Each key is compared by content (ignoring the write
-id) with what the target holds and is not written or journaled when it
-already matches; a second run with the same snapshot writes nothing. There
-is no flag to rewrite unchanged keys.
-
-Exit codes: 0 when every check passed, 1 when a check failed, 2 when the
-run stopped (the target failed its check, the lock is held by another run,
-the journal or the lock was lost, or it crashed), 64 for bad arguments.
-Rollback exits 3 when it kept keys that changed after the run or refused a
-post that cannot be undone exactly (a version it replaced has expired or
-was not confirmed right after the write, or a `null` version id). It exits 2 when its lock is lost; run it again.
+The tool checks bucket versioning and can read back post records and pages. Successful imports with the same source hash are skipped. Apply checks the source count against ledger successes plus skips, live DynamoDB posts and current S3 post pages. Exit 0 means all checks passed. Exit 1 means a migration check failed. Exit 2 means the command stopped or failed preflight. Exit 64 indicates bad arguments. Rollback exits 3 if it found uncertain or conflicting writes it had to leave for review.
 
 ## How a post maps to the new model
 
