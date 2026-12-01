@@ -62,6 +62,7 @@ import {
   MissingVersionId,
   withMarker,
   type BlobVersion,
+  type BlobWriteOptions,
   type Fence,
   type MigrationStore,
   type StoredBlob,
@@ -806,33 +807,35 @@ async function writeBlob(
     const runId = checkpoint.journal.runId;
     const precondition =
       cur?.store === 'blob' ? { etag: cur.etag, versionId: cur.versionId } : null;
-    const armed = await checkpoint.journal.beginPut?.(
-      checkpoint.seq,
-      checkpoint.sha256,
-      precondition,
-    );
-    const body = new Uint8Array(op.body);
-    if (sha256(body) !== checkpoint.sha256) {
-      throw new StopRun(`${op.key}: the planned bytes changed before the S3 PUT`);
-    }
-    const options = {
-      ...op.options,
-      writeId,
-      runId,
-      ...(armed ? { attemptId: armed.id, preserveS3Error: true } : {}),
-      abortSignal: AbortSignal.timeout(S3_REQUEST_TIMEOUT_MS),
-    };
-    // The fence read and lease check precede each PUT, including retries.
-    await verifyPutFence(lock, checkpoint);
-    if (armed) await armed.sent();
+    const put = checkpoint.journal.preparePut?.(checkpoint.seq, checkpoint.sha256, precondition);
+    let body: Uint8Array;
+    let options: BlobWriteOptions;
     try {
-      if (armed) await lock?.verify();
+      if (put) await put.arm();
+      body = new Uint8Array(op.body);
+      if (sha256(body) !== checkpoint.sha256) {
+        throw new StopRun(`${op.key}: the planned bytes changed before the S3 PUT`);
+      }
+      options = {
+        ...op.options,
+        writeId,
+        runId,
+        ...(put ? { attemptId: put.id, preserveS3Error: true } : {}),
+        abortSignal: AbortSignal.timeout(S3_REQUEST_TIMEOUT_MS),
+      };
+      // Reread the fence after the send mark and before entering the SDK.
+      await verifyPutFence(lock, checkpoint);
+      if (put) {
+        await put.sent();
+        await lock?.verify();
+      }
       checkpoint.journal.assertAvailable?.();
       lock?.assertHeld();
+      options.abortSignal?.throwIfAborted();
     } catch (cause) {
-      await armed?.neverDispatched();
+      await put?.neverDispatched();
       if (cause instanceof StopRun) throw cause;
-      throw new LockLost('Could not verify the fence before dispatching the S3 PUT', { cause });
+      throw new LockLost('Could not prepare to dispatch the S3 PUT', { cause });
     }
     let version: BlobVersion | null;
     try {
@@ -847,8 +850,8 @@ async function writeBlob(
         $metadata?: { httpStatusCode?: number };
       } | null;
       const failedCondition = error?.$metadata?.httpStatusCode === 412;
-      const refused = failedCondition || (!armed && refusedByS3(err));
-      if (failedCondition) await armed?.refused();
+      const refused = failedCondition || (!put && refusedByS3(err));
+      if (failedCondition) await put?.refused();
       await verifyPutFence(lock, checkpoint, {});
       // No version id at all cannot be undone exactly: a hard stop.
       if (err instanceof MissingVersionId) throw new StopRun(err.message, { cause: err });
@@ -869,7 +872,7 @@ async function writeBlob(
       if (attempt >= BLOB_REQUEST_ATTEMPTS) throw err;
       continue;
     }
-    if (!version) await armed?.refused();
+    if (!version) await put?.refused();
     await verifyPutFence(lock, checkpoint, version ?? {});
     return version
       ? addressable(op.key, version.versionId)

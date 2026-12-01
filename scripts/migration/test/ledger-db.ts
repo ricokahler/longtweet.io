@@ -19,25 +19,20 @@ export async function ledgerDb(clock?: () => number) {
   for (const file of await readMigrations(dir)) {
     for (const sql of migrationStatements(file.sql)) await pg.exec(sql);
   }
-  const client = new RDSDataClient({ region: 'us-east-1' });
-  const sdk = mockClient(client);
-  const db = new DataApi(client, {
-    resourceArn: 'example-cluster',
-    secretArn: 'example-secret',
-    database: OWNER_DATABASE,
-  });
   let fault: (
     sql: string,
     values: Map<string | undefined, string | number | null>,
+    client: RDSDataClient,
   ) => boolean | Promise<boolean> = () => false;
-  sdk.on(ExecuteStatementCommand).callsFake(async (input: ExecuteStatementCommand['input']) => {
+  let lostResponse: typeof fault = () => false;
+  async function execute(input: ExecuteStatementCommand['input'], client: RDSDataClient) {
     const values = new Map(
       input.parameters?.map(({ name, value }) => [
         name,
         value?.stringValue ?? value?.longValue ?? null,
       ]),
     );
-    if (!input.sql || (await fault(input.sql, values)))
+    if (!input.sql || (await fault(input.sql, values, client)))
       throw new Error('Test database unavailable');
     if (clock && input.sql === 'SELECT to_json(now())::text') {
       return { records: [[{ stringValue: JSON.stringify(new Date(clock()).toISOString()) }]] };
@@ -58,6 +53,7 @@ export async function ledgerDb(clock?: () => number) {
       sql,
       names.map((name) => values.get(name)),
     );
+    if (await lostResponse(input.sql, values, client)) throw new Error('Data API response lost');
     return {
       numberOfRecordsUpdated: result.affectedRows ?? 0,
       records: result.rows.map((row) =>
@@ -68,13 +64,28 @@ export async function ledgerDb(clock?: () => number) {
         ),
       ),
     };
-  });
+  }
+  function openDb() {
+    const client = new RDSDataClient({ region: 'us-east-1' });
+    mockClient(client)
+      .on(ExecuteStatementCommand)
+      .callsFake((input: ExecuteStatementCommand['input']) => execute(input, client));
+    return new DataApi(client, {
+      resourceArn: 'example-cluster',
+      secretArn: 'example-secret',
+      database: OWNER_DATABASE,
+    });
+  }
+  const db = openDb();
   return {
     pg,
     db,
-    ledger: () => new MigrationLedger(db),
+    ledger: () => new MigrationLedger(db, openDb),
     failQueries: (fn: typeof fault) => {
       fault = fn;
+    },
+    loseResponses: (fn: typeof lostResponse) => {
+      lostResponse = fn;
     },
   };
 }

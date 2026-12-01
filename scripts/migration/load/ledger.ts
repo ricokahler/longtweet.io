@@ -17,6 +17,7 @@ import { isAddressableVersion } from './store';
 
 /** Assumed maximum time from dispatch until S3 commits or rejects a PUT. */
 export const PUT_SETTLE_MS = 30 * 60_000;
+const NEVER_DISPATCHED_ATTEMPTS = 3;
 
 export interface BackupProof {
   dynamodb: string;
@@ -100,7 +101,10 @@ const uncertainWrite = `(w.outcome IS NULL OR w.outcome->>'status' = 'ambiguous'
 export class MigrationLedger {
   #unavailable?: LedgerUnavailable;
 
-  constructor(private readonly db: Pick<DataApi, 'execute' | 'json'>) {}
+  constructor(
+    private readonly db: Pick<DataApi, 'execute' | 'json'>,
+    private readonly openReceiptDb: () => DataApi,
+  ) {}
 
   assertAvailable() {
     if (this.#unavailable) throw this.#unavailable;
@@ -127,6 +131,36 @@ export class MigrationLedger {
 
   #json<T>(sql: string, values: Parameters<typeof params>[0] = {}) {
     return this.#query(() => this.db.json<T>(sql, params(values)));
+  }
+
+  async #recordNeverDispatched(id: string, seq: number, attempt: string) {
+    // The original client may have lost the response to a committed send mark.
+    // Keep its run stopped and retry only this idempotent receipt.
+    for (let retry = 1; retry <= NEVER_DISPATCHED_ATTEMPTS; retry++) {
+      let receiptDb: DataApi | undefined;
+      try {
+        receiptDb = this.openReceiptDb();
+        await receiptDb.execute(
+          `UPDATE migration_writes SET put_never_dispatched = true,
+             outcome = CASE WHEN outcome->>'versionId' IS NULL
+               THEN jsonb_build_object('type', 'outcome', 'seq', seq, 'status', 'not-applied',
+                 'reason', 'PUT was never dispatched')
+               ELSE outcome END
+           WHERE run_id = :id AND seq = :seq AND put_attempt = :attempt
+             AND NOT put_settled AND NOT put_never_dispatched`,
+          params({ id, seq, attempt }),
+        );
+        return;
+      } catch (cause) {
+        if (retry === NEVER_DISPATCHED_ATTEMPTS)
+          throw new LedgerUnavailable(
+            'Could not record the never-dispatched S3 PUT receipt. Check the ledger before resuming.',
+            { cause },
+          );
+      } finally {
+        receiptDb?.client.destroy();
+      }
+    }
   }
 
   async ping() {
@@ -488,59 +522,52 @@ export class MigrationLedger {
         if (!insert.numberOfRecordsUpdated) throw new LockLost('The apply journal was superseded');
         return { seq: next, writeId };
       },
-      beginPut: async (seq, hash, previous) => {
+      preparePut: (seq, hash, previous) => {
         const attempt = randomUUID();
-        const result = await this.#execute(
-          `WITH owned AS (${ownedPutRun})
-           UPDATE migration_writes AS w
-           SET put_started_at = clock_timestamp(), put_sent_at = NULL, put_attempt = :attempt,
-             put_precondition = CAST(:previous AS jsonb), put_refused = false,
-             put_never_dispatched = false, put_settled = false
-           WHERE w.run_id = :id AND w.seq = :seq AND w.intent->>'store' = 'blob'
-             AND w.intent->>'sha256' = :hash AND EXISTS (SELECT 1 FROM owned)
-             AND w.put_expired_attempts <@ w.put_expired_receipts
-             AND ((w.outcome IS NULL AND NOT w.put_settled AND
-                   (w.put_sent_at IS NULL OR w.put_refused)) OR
-                  (w.put_replay_ready AND (w.put_settled OR w.put_refused)))
-             AND NOT EXISTS (
-               SELECT 1 FROM migration_writes AS same_key WHERE same_key.run_id = :id
-                 AND same_key.intent->>'store' = 'blob'
-                 AND same_key.intent->>'key' = w.intent->>'key'
-                 AND same_key.intent->>'sha256' <> :hash
-             )
-             AND NOT EXISTS (
-               SELECT 1 FROM migration_writes AS w
-               WHERE (w.run_id <> :id OR w.seq <> :seq) AND ${unresolvedPut}
-             )`,
-          { id, seq, fence, attempt, hash, previous: JSON.stringify(previous) },
-        );
-        if (!result.numberOfRecordsUpdated)
-          throw new StopRun(
-            'Cannot arm the PUT: the planned bytes changed, a PUT is pending, or the fence was lost',
-          );
         return {
           id: attempt,
+          arm: async () => {
+            const result = await this.#execute(
+              `WITH owned AS (${ownedPutRun})
+               UPDATE migration_writes AS w
+               SET put_started_at = clock_timestamp(), put_sent_at = NULL, put_attempt = :attempt,
+                 put_precondition = CAST(:previous AS jsonb), put_refused = false,
+                 put_never_dispatched = false, put_settled = false
+               WHERE w.run_id = :id AND w.seq = :seq AND w.intent->>'store' = 'blob'
+                 AND w.intent->>'sha256' = :hash AND EXISTS (SELECT 1 FROM owned)
+                 AND w.put_expired_attempts <@ w.put_expired_receipts
+                 AND ((w.outcome IS NULL AND NOT w.put_settled AND
+                       (w.put_sent_at IS NULL OR w.put_refused)) OR
+                      (w.put_replay_ready AND (w.put_settled OR w.put_refused)))
+                 AND NOT EXISTS (
+                   SELECT 1 FROM migration_writes AS same_key WHERE same_key.run_id = :id
+                     AND same_key.intent->>'store' = 'blob'
+                     AND same_key.intent->>'key' = w.intent->>'key'
+                     AND same_key.intent->>'sha256' <> :hash
+                 )
+                 AND NOT EXISTS (
+                   SELECT 1 FROM migration_writes AS w
+                   WHERE (w.run_id <> :id OR w.seq <> :seq) AND ${unresolvedPut}
+                 )`,
+              { id, seq, fence, attempt, hash, previous: JSON.stringify(previous) },
+            );
+            if (!result.numberOfRecordsUpdated)
+              throw new StopRun(
+                'Cannot arm the PUT: the planned bytes changed, a PUT is pending, or the fence was lost',
+              );
+          },
           sent: async () => {
             const sent = await this.#execute(
               `WITH owned AS (${ownedPutRun})
                UPDATE migration_writes SET put_sent_at = clock_timestamp()
                WHERE run_id = :id AND seq = :seq AND put_attempt = :attempt
-                 AND put_sent_at IS NULL AND NOT put_settled AND EXISTS (SELECT 1 FROM owned)`,
+                 AND put_sent_at IS NULL AND NOT put_settled AND NOT put_never_dispatched
+                 AND EXISTS (SELECT 1 FROM owned)`,
               { id, seq, fence, attempt },
             );
             if (!sent.numberOfRecordsUpdated) throw new LockLost('The armed S3 PUT was superseded');
           },
-          neverDispatched: async () => {
-            await this.#execute(
-              `UPDATE migration_writes SET put_never_dispatched = true,
-                 outcome = CASE WHEN outcome->>'versionId' IS NULL
-                   THEN jsonb_build_object('type', 'outcome', 'seq', seq, 'status', 'not-applied',
-                     'reason', 'PUT was never dispatched')
-                   ELSE outcome END
-               WHERE run_id = :id AND seq = :seq AND put_attempt = :attempt AND NOT put_settled`,
-              { id, seq, attempt },
-            );
-          },
+          neverDispatched: () => this.#recordNeverDispatched(id, seq, attempt),
           refused: async () => {
             await this.#execute(
               `UPDATE migration_writes SET
@@ -660,11 +687,11 @@ export function openLedger(spec?: TargetSpec) {
     throw new LedgerUnavailable(
       'Migration ledger unavailable. Configure the cluster and migration secret ARNs.',
     );
-  return new MigrationLedger(
+  const openDb = () =>
     new DataApi(new RDSDataClient({ region: resourceArn.split(':')[3], maxAttempts: 1 }), {
       resourceArn,
       secretArn,
       database: OWNER_DATABASE,
-    }),
-  );
+    });
+  return new MigrationLedger(openDb(), openDb);
 }

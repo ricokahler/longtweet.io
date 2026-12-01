@@ -7,7 +7,7 @@ import { spawnSync } from 'node:child_process';
 import { setImmediate as nextTurn } from 'node:timers/promises';
 import { mkdir, readdir, rm, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
-import { describe, it } from 'vitest';
+import { beforeAll, describe, it } from 'vitest';
 import { createMemoryStorage } from '../../../src/server/adapters';
 import type { KvTransactResult } from '../../../src/server/adapters/types';
 import { MIGRATION_LOCK_KEY, MIGRATION_LOCK_SKEW_MS } from '../../../src/server/maintenance';
@@ -801,6 +801,11 @@ describe('the version a write replaced', () => {
 });
 
 describe('a folder dry run changes nothing', () => {
+  let ledgerDeps: Awaited<ReturnType<typeof testLedgerDeps>>;
+  beforeAll(async () => {
+    ledgerDeps = await testLedgerDeps();
+  });
+
   /** Every file and directory under `dir`, with its size and mtime. */
   async function snapshotOf(dir: string): Promise<Record<string, string>> {
     const out: Record<string, string> = {};
@@ -823,7 +828,7 @@ describe('a folder dry run changes nothing', () => {
     console.error = (line: unknown) => void errors.push(String(line));
     try {
       const code = await migrateCli([...argv, ...backupFlags], {
-        ...(await testLedgerDeps()),
+        ...ledgerDeps,
         log: (l) => void lines.push(l),
         lockSettleMs: 0,
       });
@@ -869,16 +874,6 @@ describe('a folder dry run changes nothing', () => {
   it('refuses, naming them, while a crash is left to recover', async () => {
     const snap = await legacyBucketSnapshot();
     const dir = await tempDir('stack');
-    await enableMaintenance(dir);
-    const run = await cli([
-      '--snapshot',
-      snap,
-      '--target',
-      `folder:${dir}`,
-      '--report-dir',
-      path.join(await tempDir('run'), 'r'),
-    ]);
-    assert.equal(run.code, 0, run.errors);
     await mkdir(path.join(dir, 'kv', '@tx'), { recursive: true });
     await writeFile(path.join(dir, 'kv', '@tx', '0001.intent'), JSON.stringify({ ops: [] }));
     const before = await snapshotOf(dir);

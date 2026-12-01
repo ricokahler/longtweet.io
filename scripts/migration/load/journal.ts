@@ -115,17 +115,18 @@ export class LedgerUnavailable extends StopRun {}
 
 export type WriteJournal = Pick<RunJournal, 'runId' | 'intent' | 'outcome' | 'backup'> & {
   assertAvailable?: () => void;
-  /** Arm one PUT against the observed version before constructing the request. */
-  beginPut?: (
+  /** Prepare a receipt handle before trying to arm the PUT against the observed version. */
+  preparePut?: (
     seq: number,
     sha256: string,
     previous: { etag: string; versionId: string } | null,
-  ) => Promise<{
+  ) => {
     id: string;
+    arm(): Promise<void>;
     sent(): Promise<void>;
     refused(): Promise<void>;
     neverDispatched(): Promise<void>;
-  }>;
+  };
 };
 
 /** The run's lock is no longer its own (expired, or a successor took it): stop at once. */

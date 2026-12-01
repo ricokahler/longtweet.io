@@ -11,6 +11,7 @@ import {
 } from '@aws-sdk/client-s3';
 import { DynamoDBClient, DescribeBackupCommand } from '@aws-sdk/client-dynamodb';
 import { RDSClient, DescribeDBClusterSnapshotsCommand } from '@aws-sdk/client-rds';
+import type { RDSDataClient } from '@aws-sdk/client-rds-data';
 import { mockClient } from 'aws-sdk-client-mock';
 import { beforeAll, beforeEach, expect, it, vi } from 'vitest';
 import path from 'node:path';
@@ -759,6 +760,54 @@ it('records a never-dispatched receipt when the final fence check fails after th
     errors.mockRestore();
   }
 });
+
+it.each(['resume', 'rollback'] as const)(
+  'allows %s immediately when the send mark commits but its response is lost',
+  async (recovery) => {
+    const t = await target(`lost-send-mark-${recovery}`);
+    const snapshot = await t.snapshot('source', 'First', [first]);
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+    let sendClient: RDSDataClient | undefined;
+    const receiptClients: RDSDataClient[] = [];
+    postgres.loseResponses((sql, _values, client) => {
+      if (!sendClient && sql.includes('SET put_sent_at = clock_timestamp()')) {
+        sendClient = client;
+        return true;
+      }
+      if (!sql.includes('SET put_never_dispatched = true')) return false;
+      receiptClients.push(client);
+      // Also lose the first receipt response after its UPDATE commits.
+      return receiptClients.length === 1;
+    });
+    try {
+      expect(await t.run(snapshot, ...t.backup)).toBe(2);
+      const id = t.runId();
+      const ledger = postgres.ledger();
+      expect(sendClient).toBeDefined();
+      expect(receiptClients).toHaveLength(2);
+      expect(new Set([sendClient, ...receiptClients]).size).toBe(3);
+      const attempt = must((await ledger.entries(id)).find((e) => e.putAttemptId));
+      expect(attempt).toMatchObject({ status: 'not-applied', putNeverDispatched: true });
+      expect(Date.parse(must(attempt.putSentAt))).toBe(databaseTime);
+      expect(await ledger.pendingPutRun()).toBeNull();
+      expect(t.s3.calls().some(({ command }) => command === 'PutObjectCommand')).toBe(false);
+      if (recovery === 'resume') {
+        expect(await t.run(snapshot, '--resume', id)).toBe(0);
+        expect((await ledger.entries(id)).find((e) => e.seq === attempt.seq)).toMatchObject({
+          status: 'not-applied',
+          putSettled: true,
+        });
+      } else {
+        expect(await t.undo('--run', id)).toBe(0);
+        expect(await t.store.kvGet(`posts/${first}`)).toBeNull();
+        expect(await t.store.blobGet(attempt.key)).toBeNull();
+      }
+    } finally {
+      postgres.loseResponses(() => false);
+      errors.mockRestore();
+    }
+  },
+);
 
 it('blocks an apply on an expired attempt retained by a previously completed replay', async () => {
   const t = await target('older-completed-replay');
