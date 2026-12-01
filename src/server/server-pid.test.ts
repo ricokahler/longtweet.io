@@ -6,10 +6,12 @@ import {
   readFileSync,
   readdirSync,
   rmSync,
+  utimesSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { claimServerPid, DataDirInUseError, readServerPid, SERVER_PID_FILE } from './server-pid';
@@ -33,47 +35,90 @@ function deadPid(): number {
 const MODULE = fileURLToPath(new URL('./server-pid.ts', import.meta.url));
 
 /** Starts a claimant that holds the lock until the parent closes its stdin. */
-function claimInChild(dir: string, port: number) {
+function claimInChild(dir: string, port: number, stop?: 'read' | 'unlink' | 'crash') {
   const script = `
     import { claimServerPid } from ${JSON.stringify(MODULE)};
+    import { promises as fs } from 'node:fs';
+    import { createInterface } from 'node:readline';
+    const input = createInterface({ input: process.stdin });
+    const instructions = input[Symbol.asyncIterator]();
+    const lock = ${JSON.stringify(path.join(dir, SERVER_PID_FILE))};
+    const stop = ${JSON.stringify(stop ?? null)};
+    if (stop === 'read') {
+      const open = fs.open.bind(fs);
+      let observed = false;
+      fs.open = async (file, ...args) => {
+        const handle = await open(file, ...args);
+        if (file === lock && !observed) {
+          observed = true;
+          const read = handle.readFile.bind(handle);
+          handle.readFile = async (...args) => {
+            const raw = await read(...args);
+            console.log('read ' + JSON.stringify(raw));
+            await instructions.next();
+            return raw;
+          };
+        }
+        return handle;
+      };
+    }
+    if (stop === 'unlink' || stop === 'crash') {
+      const unlink = fs.unlink.bind(fs);
+      fs.unlink = async (file) => {
+        if (file === lock) {
+          if (stop === 'crash') process.exit(73);
+          console.log('before unlink');
+          await instructions.next();
+        }
+        return unlink(file);
+      };
+    }
     try {
       const release = await claimServerPid(${JSON.stringify(dir)}, ${port}, { warn: () => {} });
       console.log('held');
-      await new Promise((resolve) => process.stdin.once('end', resolve).resume());
+      await instructions.next();
       release();
     } catch (error) {
       console.log(error.name === 'DataDirInUseError' ? 'refused' : 'error ' + error.message);
+    } finally {
+      input.close();
+      process.stdin.pause();
     }`;
   const child = spawn(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', script], {
     stdio: ['pipe', 'pipe', 'inherit'],
     timeout: 25_000,
   });
-  const closed = new Promise<void>((resolve) => child.once('close', () => resolve()));
-  const outcome = new Promise<string>((resolve, reject) => {
-    let out = '';
-    child.stdout.setEncoding('utf8').on('data', (chunk: string) => {
-      out += chunk;
-      const newline = out.indexOf('\n');
-      if (newline !== -1) resolve(out.slice(0, newline));
-    });
+  const closed = new Promise<number | null>((resolve, reject) => {
     child.once('error', reject);
-    child.once('close', (code, signal) => {
-      reject(
-        new Error(`Claimant exited before reporting an outcome (${signal ?? code ?? 'unknown'})`),
-      );
-    });
+    child.once('close', resolve);
   });
-  return { outcome, closed, release: () => child.stdin.end() };
+  const output = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
+  return {
+    pid: child.pid,
+    closed,
+    async next() {
+      const line = await output.next();
+      if (line.done)
+        throw new Error(`Claimant exited without an outcome (${(await closed) ?? 'no exit code'})`);
+      return line.value;
+    },
+    resume: () => child.stdin.write('continue\n'),
+    release: () => child.stdin.end(),
+  };
+}
+
+async function releaseClaims(...children: ReturnType<typeof claimInChild>[]) {
+  for (const child of children) child.release();
+  await Promise.all(children.map(({ closed }) => closed));
 }
 
 async function competingClaims(dir: string, ports: number[]): Promise<string[]> {
   const children = ports.map((port) => claimInChild(dir, port));
   try {
-    return await Promise.all(children.map(({ outcome }) => outcome));
+    return await Promise.all(children.map((child) => child.next()));
   } finally {
     // A winner stays live and holds the file until both attempts report.
-    for (const child of children) child.release();
-    await Promise.all(children.map(({ closed }) => closed));
+    await releaseClaims(...children);
   }
 }
 
@@ -127,13 +172,80 @@ describe('.server.pid', () => {
 
   it('of two processes finding the same stale lock, exactly one takes it over', async () => {
     const dir = dataDir();
-    writeFileSync(
-      path.join(dir, SERVER_PID_FILE),
-      JSON.stringify({ pid: deadPid(), port: 4000, startedAt: 'x' }),
-    );
-    const outcomes = await competingClaims(dir, [3000, 3001]);
-    expect(outcomes.sort()).toEqual(['held', 'refused']);
+    const lock = path.join(dir, SERVER_PID_FILE);
+    const stale = JSON.stringify({ pid: deadPid(), port: 4000, startedAt: 'x' });
+    writeFileSync(lock, stale);
+    const a = claimInChild(dir, 3000, 'read');
+    const b = claimInChild(dir, 3001, 'read');
+    try {
+      const observed = `read ${JSON.stringify(stale)}`;
+      expect(await Promise.all([a.next(), b.next()])).toEqual([observed, observed]);
+      b.resume();
+      expect(await b.next()).toBe('held');
+      const winner = readFileSync(lock, 'utf8');
+      a.resume();
+      expect(await a.next()).toBe('refused');
+      expect(readServerPid(dir)).toMatchObject({ pid: b.pid, port: 3001 });
+      expect(readFileSync(lock, 'utf8')).toBe(winner);
+    } finally {
+      await releaseClaims(a, b);
+    }
   }, 30_000);
+
+  it('keeps an old mutex while its paused owner is still alive', async () => {
+    const dir = dataDir();
+    const stale = { pid: deadPid(), port: 4000, startedAt: 'x' };
+    writeFileSync(path.join(dir, SERVER_PID_FILE), JSON.stringify(stale));
+    const paused = claimInChild(dir, 3000, 'unlink');
+    try {
+      expect(await paused.next()).toBe('before unlink');
+      const mutexes = readdirSync(dir).filter((name) =>
+        name.startsWith(`${SERVER_PID_FILE}.takeover-`),
+      );
+      expect(mutexes).toHaveLength(1);
+      for (const name of mutexes) utimesSync(path.join(dir, name), 0, 0);
+      await expect(claimServerPid(dir, 3001, { warn: () => {} })).rejects.toThrow(
+        DataDirInUseError,
+      );
+      expect(readServerPid(dir)).toEqual(stale);
+      paused.resume();
+      expect(await paused.next()).toBe('held');
+      expect(readServerPid(dir)).toMatchObject({ pid: paused.pid, port: 3000 });
+    } finally {
+      await releaseClaims(paused);
+    }
+  });
+
+  it('restarts immediately after the takeover owner crashes before unlinking', async () => {
+    const dir = dataDir();
+    const stale = { pid: deadPid(), port: 4000, startedAt: 'x' };
+    writeFileSync(path.join(dir, SERVER_PID_FILE), JSON.stringify(stale));
+    const crashed = claimInChild(dir, 3000, 'crash');
+    try {
+      expect(await crashed.closed).toBe(73);
+      expect(readServerPid(dir)).toEqual(stale);
+      const mutexes = readdirSync(dir).filter((name) =>
+        name.startsWith(`${SERVER_PID_FILE}.takeover-`),
+      );
+      expect(mutexes).toHaveLength(1);
+      for (const name of mutexes)
+        expect(JSON.parse(readFileSync(path.join(dir, name), 'utf8'))).toMatchObject({
+          pid: crashed.pid,
+          port: 3000,
+        });
+      const release = await claimServerPid(dir, 3001, { warn: () => {} });
+      try {
+        expect(readServerPid(dir)).toMatchObject({ pid: process.pid, port: 3001 });
+        expect(
+          readdirSync(dir).filter((name) => name.startsWith(`${SERVER_PID_FILE}.takeover-`)),
+        ).toEqual([]);
+      } finally {
+        release();
+      }
+    } finally {
+      await releaseClaims(crashed);
+    }
+  });
 
   it('refuses a stale takeover if another starter claims the directory during the replacement', async () => {
     const dir = dataDir();
@@ -144,7 +256,12 @@ describe('.server.pid', () => {
     let takeoverLinks = 0;
     let release: (() => void) | undefined;
     const mockLink = vi.spyOn(fs, 'link').mockImplementation(async (source, destination) => {
-      if (typeof source === 'string' && source.startsWith(takeoverClaim) && ++takeoverLinks === 2) {
+      if (
+        destination === lock &&
+        typeof source === 'string' &&
+        source.startsWith(takeoverClaim) &&
+        ++takeoverLinks === 2
+      ) {
         // The stale file has been removed. Let a different live process's
         // claim reach the real filesystem before the takeover links its file.
         expect(existsSync(lock)).toBe(false);

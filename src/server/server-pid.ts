@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { promises as fs, readFileSync, unlinkSync } from 'node:fs';
 import path from 'node:path';
 
@@ -10,8 +11,8 @@ import path from 'node:path';
 // hard-linked into place, which fails if the lock already exists, so two
 // servers starting at once cannot both hold it, and nobody ever sees a half
 // written lock. A lock whose process is gone is stale; taking it over
-// happens under a second, short-lived mutex (a directory, created
-// atomically), so two starters cannot both replace the same stale lock.
+// happens under a mutex owned by a specific process, so two starters cannot
+// both replace the same stale lock.
 // The server takes the lock before it writes anything, and releases it
 // last, after all its work has drained.
 
@@ -29,14 +30,19 @@ export function isProcessAlive(pid: number): boolean {
     return true;
   } catch (error) {
     // EPERM: it exists, it just is not ours to signal.
-    return (error as NodeJS.ErrnoException).code === 'EPERM';
+    if (errno(error) === 'EPERM') return true;
+    if (errno(error) === 'ESRCH') return false;
+    throw error;
   }
 }
 
 function parse(raw: string): ServerPidRecord | null {
   try {
     const record = JSON.parse(raw) as { pid?: unknown; port?: unknown; startedAt?: unknown };
-    return typeof record.pid === 'number' && typeof record.port === 'number'
+    return typeof record.pid === 'number' &&
+      Number.isSafeInteger(record.pid) &&
+      record.pid > 0 &&
+      typeof record.port === 'number'
       ? {
           pid: record.pid,
           port: record.port,
@@ -70,28 +76,53 @@ function errno(error: unknown): string | undefined {
   return (error as NodeJS.ErrnoException | null)?.code;
 }
 
-const TAKEOVER_STALE_MS = 10_000;
 const ATTEMPTS = 50;
 
-/** Runs `work` while holding the takeover mutex (a directory next to the lock). */
-async function underTakeoverMutex<T>(lock: string, work: () => Promise<T>): Promise<T | null> {
-  const mutex = `${lock}.takeover`;
+async function linkIfAbsent(from: string, to: string): Promise<boolean> {
   try {
-    await fs.mkdir(mutex);
+    await fs.link(from, to);
+    return true;
   } catch (error) {
     if (errno(error) !== 'EEXIST') throw error;
-    // Someone else is taking over. Unless their mutex is old (they died
-    // holding it), wait for them.
-    const stat = await fs.stat(mutex).catch(() => null);
-    if (stat && Date.now() - stat.mtimeMs > TAKEOVER_STALE_MS) {
-      await fs.rm(mutex, { recursive: true, force: true });
+    return false;
+  }
+}
+
+async function readPidFile(file: string) {
+  // Read identity and contents from the same open file, even if its name has
+  // been replaced since the open.
+  try {
+    const handle = await fs.open(file, 'r');
+    try {
+      const { dev, ino, birthtimeNs } = await handle.stat({ bigint: true });
+      const raw = await handle.readFile('utf8');
+      return {
+        identity: [dev, ino, birthtimeNs].join(':'),
+        raw,
+        record: parse(raw),
+      };
+    } finally {
+      await handle.close();
     }
+  } catch (error) {
+    if (errno(error) !== 'ENOENT') throw error;
     return null;
   }
-  try {
-    return await work();
-  } finally {
-    await fs.rm(mutex, { recursive: true, force: true });
+}
+
+/** Claim the next mutex for this exact stale file if its previous owner died. */
+async function claimTakeover(dataDir: string, prefix: string, claim: string) {
+  const deadOwners: string[] = [];
+  for (let generation = 0; ; generation++) {
+    const mutex = `${prefix}.${generation}`;
+    if (await linkIfAbsent(claim, mutex)) return { mutex, deadOwners };
+    const owner = await readPidFile(mutex);
+    if (!owner) return null;
+    if (!owner.record) throw new Error(`Invalid PID record in ${mutex}`);
+    if (isProcessAlive(owner.record.pid)) throw new DataDirInUseError(dataDir, owner.record);
+    // Keep the dead generations in place until the stale PID file is gone.
+    // Unlinking one here could let two starters claim different generations.
+    deadOwners.push(mutex);
   }
 }
 
@@ -118,6 +149,7 @@ export async function claimServerPid(
   };
   const mine = `${lock}.${pid}.${process.hrtime.bigint().toString(36)}.claim`;
   await fs.writeFile(mine, `${JSON.stringify(record)}\n`);
+  const mutexClaim = pid === process.pid ? mine : `${mine}.takeover`;
   const release = () => {
     try {
       if (readServerPid(dataDir)?.pid === pid) unlinkSync(lock);
@@ -125,43 +157,49 @@ export async function claimServerPid(
       // Already gone.
     }
   };
-  const linkIfAbsent = async () => {
-    try {
-      await fs.link(mine, lock);
-      return true;
-    } catch (error) {
-      if (errno(error) !== 'EEXIST') throw error;
-      return false;
-    }
-  };
   try {
+    if (mutexClaim !== mine)
+      await fs.writeFile(mutexClaim, `${JSON.stringify({ ...record, pid: process.pid })}\n`);
     for (let attempt = 0; attempt < ATTEMPTS; attempt++) {
-      if (await linkIfAbsent()) return release;
-      const existing = readServerPid(dataDir);
-      if (existing?.pid === pid) return release;
-      if (existing && isProcessAlive(existing.pid)) throw new DataDirInUseError(dataDir, existing);
-      // Stale (or unreadable): replace it, but only the very lock we judged.
-      const judged = await fs.readFile(lock, 'utf8').catch(() => null);
-      const took = await underTakeoverMutex(lock, async () => {
-        const now = await fs.readFile(lock, 'utf8').catch(() => null);
-        if (now === null || now !== judged) return false;
-        const stale = parse(now);
-        if (stale && isProcessAlive(stale.pid)) return false;
-        warn(
-          stale
-            ? `Replacing a stale ${SERVER_PID_FILE} (pid ${stale.pid} is not running).`
-            : `Replacing an unreadable ${SERVER_PID_FILE}.`,
-        );
-        await fs.rm(lock, { force: true });
+      if (await linkIfAbsent(mine, lock)) return release;
+      const judged = await readPidFile(lock);
+      if (!judged) continue;
+      const existing = judged.record;
+      if (!existing) throw new Error(`Invalid PID record in ${lock}`);
+      if (existing.pid === pid) return release;
+      if (isProcessAlive(existing.pid)) throw new DataDirInUseError(dataDir, existing);
+
+      const identity = createHash('sha256')
+        .update(judged.identity)
+        .update('\0')
+        .update(judged.raw)
+        .digest('hex');
+      const takeover = await claimTakeover(dataDir, `${lock}.takeover-${identity}`, mutexClaim);
+      if (!takeover) continue;
+      let removed = false;
+      try {
+        warn(`Replacing a stale ${SERVER_PID_FILE} (pid ${existing.pid} is not running).`);
+        const current = await readPidFile(lock);
+        if (!current?.record || current.identity !== judged.identity || current.raw !== judged.raw)
+          continue;
+        if (isProcessAlive(current.record.pid))
+          throw new DataDirInUseError(dataDir, current.record);
+        await fs.unlink(lock);
+        removed = true;
         // A starter taking the fast path can claim the gap. If it does,
         // leave its file in place and reread the winner on the next attempt.
-        return linkIfAbsent();
-      });
-      if (took) return release;
-      await new Promise((resolve) => setTimeout(resolve, 20));
+        if (await linkIfAbsent(mine, lock)) return release;
+      } finally {
+        // Only the starter that removed this exact stale file retires its
+        // dead mutex generations. Other starters release just their claim.
+        await fs.rm(takeover.mutex, { force: true });
+        if (removed)
+          for (const dead of takeover.deadOwners.reverse()) await fs.rm(dead, { force: true });
+      }
     }
     throw new Error(`Could not take ${lock}`);
   } finally {
     await fs.rm(mine, { force: true });
+    if (mutexClaim !== mine) await fs.rm(mutexClaim, { force: true });
   }
 }
