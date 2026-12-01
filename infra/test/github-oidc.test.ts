@@ -933,7 +933,7 @@ describe('stage stacks deployed through GitHub Actions', () => {
       template,
       'AWS::SecretsManager::Secret',
     );
-    expect(secrets).toHaveLength(6);
+    expect(secrets).toHaveLength(7);
     for (const secret of secrets) {
       expect(secret.Tags).toContainEqual({ Key: STAGE_TAG_KEY, Value: 'production' });
     }

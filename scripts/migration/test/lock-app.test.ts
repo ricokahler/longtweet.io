@@ -8,6 +8,7 @@ import {
   MIGRATION_LOCK_CACHE_MS,
   MIGRATION_LOCK_KEY,
   MIGRATION_LOCK_SKEW_MS,
+  MIGRATION_MAINTENANCE_KEY,
 } from '../../../src/server/maintenance';
 import { MemoryRateLimiter } from '../../../src/server/rate-limit';
 import type { SessionResponse } from '../../../src/shared/types';
@@ -58,6 +59,26 @@ function setup() {
 }
 
 describe('the app and a migration run on the same stack', () => {
+  it('blocks an author delete during persistent maintenance without a worker or Aurora', async () => {
+    const t = setup();
+    const signUp = await t.call('POST', '/api/auth/local/sign-up', {
+      body: { handle: 'rico', password: 'a good password' },
+    });
+    const { token } = (await signUp.json()) as SessionResponse;
+    const published = await t.publish(token);
+    assert.equal(published.status, 201);
+    const { id } = (await published.json()) as { id: string };
+    await t.storage.kv.set(MIGRATION_MAINTENANCE_KEY, { enabled: true });
+    t.clock.advance(MIGRATION_LOCK_CACHE_MS);
+    assert.equal(await t.storage.kv.get(MIGRATION_LOCK_KEY), null);
+    assert.equal((await t.call('DELETE', `/api/posts/${id}`, { token })).status, 503);
+    assert.equal((await t.publish(token)).status, 503);
+    assert.ok(await t.storage.kv.get(`posts/${id}`));
+    assert.equal((await t.call('GET', '/api/posts', { token })).status, 200);
+    await t.storage.kv.delete(MIGRATION_MAINTENANCE_KEY);
+    t.clock.advance(MIGRATION_LOCK_CACHE_MS);
+    assert.equal((await t.call('DELETE', `/api/posts/${id}`, { token })).status, 204);
+  });
   it('the app refuses to publish or delete while the run holds the lock, and works again after', async () => {
     const snap = await legacyBucketSnapshot();
     const t = setup();

@@ -802,6 +802,12 @@ export class LongTweetStack extends Stack {
     // Outputs ---------------------------------------------------------------
 
     new CfnOutput(this, 'SiteUrl', { value: this.siteUrl, description: 'Open this in a browser' });
+    new CfnOutput(this, 'OwnerMigrationClusterArn', {
+      value: this.ownerDb.migrationConnection.OWNER_CLUSTER_ARN,
+    });
+    new CfnOutput(this, 'OwnerMigrationSecretArn', {
+      value: this.ownerDb.migrationConnection.OWNER_SECRET_ARN,
+    });
     new CfnOutput(this, 'OwnerIngestQueueUrl', { value: this.ownerDb.queue.queueUrl });
     new CfnOutput(this, 'AdminEnrollmentSecretArn', { value: adminEnrollment.secretArn });
     new CfnOutput(this, 'DistributionId', { value: this.distribution.distributionId });
@@ -809,6 +815,7 @@ export class LongTweetStack extends Stack {
       value: this.distribution.distributionDomainName,
     });
     new CfnOutput(this, 'BucketName', { value: this.bucket.bucketName });
+    new CfnOutput(this, 'TableArn', { value: this.table.tableArn });
     new CfnOutput(this, 'TableName', { value: this.table.tableName });
     new CfnOutput(this, 'FunctionName', { value: this.fn.functionName });
     new CfnOutput(this, 'ApiId', { value: this.api.apiId });

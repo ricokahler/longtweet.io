@@ -4,9 +4,10 @@
 
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import { setImmediate as nextTurn } from 'node:timers/promises';
 import { mkdir, readdir, rm, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
-import { describe, it } from 'vitest';
+import { beforeAll, describe, it } from 'vitest';
 import { createMemoryStorage } from '../../../src/server/adapters';
 import type { KvTransactResult } from '../../../src/server/adapters/types';
 import { MIGRATION_LOCK_KEY, MIGRATION_LOCK_SKEW_MS } from '../../../src/server/maintenance';
@@ -17,9 +18,17 @@ import {
   SERVER_PID_FILE,
 } from '../../../src/server/server-pid';
 import { fakeDynamo, fakeS3 } from '../../../tests/aws-fakes';
+import { backupFlags, testLedgerDeps } from './ledger-db';
 import { migrateCli } from '../cli/migrate';
-import { LockLost, readJournal, RunJournal, type JournalEntry } from '../load/journal';
-import { deleteVersionChecked } from '../load/load';
+import { maintenanceCli } from '../cli/maintenance';
+import {
+  LockLost,
+  readJournal,
+  RunJournal,
+  type JournalEntry,
+  type WriteJournal,
+} from '../load/journal';
+import { applyUnits, deleteVersionChecked, fileUnit } from '../load/load';
 import { LOCK_LEASE_MS, MigrationLock } from '../load/lock';
 import { rollback } from '../load/rollback';
 import { readRunManifest } from '../load/run-manifest';
@@ -792,6 +801,11 @@ describe('the version a write replaced', () => {
 });
 
 describe('a folder dry run changes nothing', () => {
+  let ledgerDeps: Awaited<ReturnType<typeof testLedgerDeps>>;
+  beforeAll(async () => {
+    ledgerDeps = await testLedgerDeps();
+  });
+
   /** Every file and directory under `dir`, with its size and mtime. */
   async function snapshotOf(dir: string): Promise<Record<string, string>> {
     const out: Record<string, string> = {};
@@ -813,16 +827,31 @@ describe('a folder dry run changes nothing', () => {
     const real = console.error;
     console.error = (line: unknown) => void errors.push(String(line));
     try {
-      const code = await migrateCli(argv, { log: (l) => void lines.push(l), lockSettleMs: 0 });
+      const code = await migrateCli([...argv, ...backupFlags], {
+        ...ledgerDeps,
+        log: (l) => void lines.push(l),
+        lockSettleMs: 0,
+      });
       return { code, errors: errors.join('\n'), out: lines.join('\n') };
     } finally {
       console.error = real;
     }
   }
 
+  async function enableMaintenance(dir: string) {
+    assert.equal(
+      await maintenanceCli(['on', '--target', `folder:${dir}`], {
+        log: () => undefined,
+        lockSettleMs: 0,
+      }),
+      0,
+    );
+  }
+
   it('beside a running server: no lock taken, nothing touched, and the plan printed', async () => {
     const snap = await legacyBucketSnapshot();
     const dir = await tempDir('stack');
+    await enableMaintenance(dir);
     const run = await cli([
       '--snapshot',
       snap,
@@ -837,7 +866,7 @@ describe('a folder dry run changes nothing', () => {
     const before = await snapshotOf(dir);
     const dry = await cli(['--snapshot', snap, '--target', `folder:${dir}`, '--dry-run']);
     assert.equal(dry.code, 0, dry.errors);
-    assert.match(dry.out, /dry run, nothing written/);
+    assert.match(dry.out, /dry run, target unchanged/);
     assert.deepEqual(await snapshotOf(dir), before, 'names, sizes and mtimes are unchanged');
     assert.deepEqual(readServerPid(dir), server, "the server's lock is untouched");
   });
@@ -845,15 +874,6 @@ describe('a folder dry run changes nothing', () => {
   it('refuses, naming them, while a crash is left to recover', async () => {
     const snap = await legacyBucketSnapshot();
     const dir = await tempDir('stack');
-    const run = await cli([
-      '--snapshot',
-      snap,
-      '--target',
-      `folder:${dir}`,
-      '--report-dir',
-      path.join(await tempDir('run'), 'r'),
-    ]);
-    assert.equal(run.code, 0, run.errors);
     await mkdir(path.join(dir, 'kv', '@tx'), { recursive: true });
     await writeFile(path.join(dir, 'kv', '@tx', '0001.intent'), JSON.stringify({ ops: [] }));
     const before = await snapshotOf(dir);
@@ -946,7 +966,111 @@ describe('S3 requests', () => {
     }
   });
 
-  it('a PUT whose error does not prove it was refused is never sent again: its post stays publishing, reported', async () => {
+  it('a two-worker request leaves at most one old PUT in flight at takeover', async () => {
+    const clock = testClock();
+    let allowPut!: () => void;
+    const paused = new Promise<void>((resolve) => {
+      allowPut = resolve;
+    });
+    let enteredPut!: () => void;
+    const entered = new Promise<void>((resolve) => {
+      enteredPut = resolve;
+    });
+    let inFlight = 0;
+    let maxInFlight = 0;
+    const landed: string[] = [];
+    class InFlightPut extends AdapterMigrationStore {
+      override async blobCreate(...args: Parameters<AdapterMigrationStore['blobCreate']>) {
+        inFlight++;
+        maxInFlight = Math.max(maxInFlight, inFlight);
+        enteredPut();
+        await paused;
+        const written = await super.blobCreate(...args);
+        if (written) landed.push(args[0]);
+        inFlight--;
+        return written;
+      }
+    }
+    const target = new InFlightPut('memory', createMemoryStorage(clock.now));
+    const lock = await MigrationLock.acquire(target, lockOptions(clock, 'run-a'));
+    let seq = 0;
+    const journal: WriteJournal = {
+      runId: 'run-a',
+      backup: () => Promise.resolve('backup'),
+      intent: () => Promise.resolve({ seq: ++seq, writeId: `run-a:${seq}` }),
+      outcome: () => Promise.resolve(),
+    };
+    const units = ['legacy/one.png', 'legacy/two.png'].map((key) =>
+      fileUnit({ key, body: Buffer.from('example'), contentType: 'image/png' }),
+    );
+    const applying = applyUnits(units, { target, journal, lock }, 2);
+    const stopped = assert.rejects(applying, LockLost);
+    const takeover: { successor?: MigrationLock } = {};
+    try {
+      await entered;
+      // Drain the queued worker work before taking the lock. An unbounded
+      // sender would have submitted both requests to the simulated S3.
+      await nextTurn();
+      assert.equal(await target.kvDeleteIf(MIGRATION_LOCK_KEY, lock.fence.equals), true);
+      takeover.successor = await MigrationLock.acquire(target, lockOptions(clock, 'run-b'));
+      allowPut();
+      await stopped;
+      assert.equal(maxInFlight, 1);
+      assert.deepEqual(landed, ['legacy/one.png']);
+      assert.equal(await target.blobGet('legacy/two.png'), null);
+    } finally {
+      allowPut();
+      await lock.release();
+      await takeover.successor?.release();
+    }
+  });
+
+  it('records a PUT as uncertain without committing when a successor takes the fence during the PUT', async () => {
+    const snap = await legacyBucketSnapshot();
+    const key = 'posts/bNoTitle7';
+    const clock = testClock();
+    const takeover: { successor?: MigrationLock } = {};
+    class TakeoverDuringPut extends AdapterMigrationStore {
+      override async blobCreate(...args: Parameters<AdapterMigrationStore['blobCreate']>) {
+        const result = await super.blobCreate(...args);
+        if (args[0] === key) {
+          const holder = await this.kvGet(MIGRATION_LOCK_KEY);
+          assert.equal(await this.kvDeleteIf(MIGRATION_LOCK_KEY, holder), true);
+          takeover.successor = await MigrationLock.acquire(this, lockOptions(clock, 'run-b'));
+        }
+        return result;
+      }
+    }
+    const target = new TakeoverDuringPut('memory', createMemoryStorage(clock.now));
+    const lock = await MigrationLock.acquire(target, lockOptions(clock, 'run-a'));
+    const journal = await journalFor('run-a');
+    try {
+      await assert.rejects(
+        runMigration({
+          reader: new LocalSnapshot(snap),
+          target,
+          targetDescription: 'memory',
+          journal,
+          lock,
+          concurrency: 1,
+        }),
+        LockLost,
+      );
+      const { entries } = await readJournal(path.join(journal.dir, 'written.jsonl'));
+      const page = must(entries.find((entry) => entry.store === 'blob' && entry.key === key));
+      assert.equal(page.status, 'ambiguous');
+      assert.equal(page.versionId, must(await target.blobGet(key)).versionId);
+      assert.match(page.reason ?? '', /fence lost after/);
+      assert.equal(((await target.kvGet(key)) as PostRecord).state, 'publishing');
+      assert.ok(!entries.some((entry) => entry.key === key && entry.commit));
+    } finally {
+      await journal.close();
+      await lock.release();
+      await takeover.successor?.release();
+    }
+  });
+
+  it('a timeout or unknown S3 error stops all PUTs even with two workers requested', async () => {
     const snap = await legacyBucketSnapshot();
     const key = 'posts/bNoTitle7';
     const s3Error = (name: string, httpStatusCode: number) =>
@@ -959,11 +1083,11 @@ describe('S3 requests', () => {
       () => s3Error('ServiceUnavailable', 503),
       () => s3Error('SomethingNewS3Says', 400),
     ]) {
-      let attempts = 0;
+      const sent: string[] = [];
       class Unclear extends AdapterMigrationStore {
         override async blobCreate(...args: Parameters<AdapterMigrationStore['blobCreate']>) {
+          sent.push(args[0]);
           if (args[0] === key) {
-            attempts++;
             throw error();
           }
           return super.blobCreate(...args);
@@ -971,22 +1095,29 @@ describe('S3 requests', () => {
       }
       const t = new Unclear('memory', createMemoryStorage());
       const journal = await journalFor('run-a');
-      const { report } = await runMigration({
-        reader: new LocalSnapshot(snap),
-        target: t,
-        targetDescription: 'memory',
-        journal,
-      });
+      await assert.rejects(
+        runMigration({
+          reader: new LocalSnapshot(snap),
+          target: t,
+          targetDescription: 'memory',
+          journal,
+          concurrency: 2,
+        }),
+        /outcome is unknown and it may still land. Stopping all PUTs/,
+      );
       await journal.close();
-      const name = error().name;
-      assert.equal(attempts, 1, `${name}: sent once`);
-      const failure = must(report.posts.failures.find((f) => f.id === 'bNoTitle7'));
-      assert.match(failure.reason, /does not prove it was not stored; it is not sent again/, name);
-      assert.match(failure.reason, /left as it is/, name);
+      assert.equal(sent.at(-1), key, 'no PUT followed the unknown outcome');
+      assert.equal(sent.filter((k) => k === key).length, 1);
+      const page = must(
+        (await readJournal(path.join(journal.dir, 'written.jsonl'))).entries.find(
+          (e) => e.store === 'blob' && e.key === key,
+        ),
+      );
+      assert.equal(page.status, 'ambiguous');
       assert.equal((must(await t.kvGet('posts/bNoTitle7')) as PostRecord).state, 'publishing');
       assert.ok(
         await t.blobGet('content/bNoTitle7.json'),
-        `${name}: nothing of the post was undone`,
+        'the unknown PUT left the earlier content in place',
       );
     }
   });
@@ -1167,7 +1298,7 @@ describe('S3 requests', () => {
     );
   });
 
-  it('a replacement whose answer was lost, and whose lookup failed, leaves the post publishing until a later run', async () => {
+  it('a replacement whose answer was lost stops the run and leaves the post publishing until a later run', async () => {
     const snap = await legacyBucketSnapshot();
     const memory = createMemoryStorage();
     const plain = new AdapterMigrationStore('memory', memory);
@@ -1189,33 +1320,33 @@ describe('S3 requests', () => {
     const key = 'posts/bNoTitle7';
     await memory.blobs.put(key, 'replaced page', { contentType: 'text/html; charset=utf-8' });
     const live = await plain.kvGet('posts/bNoTitle7');
-    // The PUT lands, its answer is lost, and the lookup for it fails as well.
+    // The PUT lands and its answer is lost.
     class LostAnswer extends AdapterMigrationStore {
-      #lost = false;
       override async blobReplace(...args: Parameters<AdapterMigrationStore['blobReplace']>) {
         const version = await super.blobReplace(...args);
-        if (args[0] === key) {
-          this.#lost = true;
-          throw new Error('timeout');
-        }
+        if (args[0] === key) throw new Error('timeout');
         return version;
       }
-      override async blobVersions(k: string) {
-        if (k === key && this.#lost) throw new Error('timeout');
-        return super.blobVersions(k);
-      }
     }
-    const second = await run(new LostAnswer('memory', memory), 'run-two');
-    const failure = must(second.report.posts.failures.find((f) => f.id === 'bNoTitle7'));
-    assert.match(failure.reason, /outcome is unknown/);
+    const journal = await journalFor('run-two');
+    await assert.rejects(
+      runMigration({
+        reader: new LocalSnapshot(snap),
+        target: new LostAnswer('memory', memory),
+        targetDescription: 'memory',
+        journal,
+      }),
+      /outcome is unknown/,
+    );
+    await journal.close();
+    const manifest = await readRunManifest(path.join(journal.dir, 'written.jsonl'));
     const record = must(await plain.kvGet('posts/bNoTitle7')) as PostRecord;
     assert.equal(record.state, 'publishing', 'never restored to the old live record');
     assert.notDeepEqual(record, live);
     // The journal says so: the replacement was uncertain from before it was sent.
-    const page = must(second.manifest.entries.find((e) => e.store === 'blob' && e.key === key));
+    const page = must(manifest.entries.find((e) => e.store === 'blob' && e.key === key));
     assert.equal(page.status, 'ambiguous');
-    assert.equal(page.predecessorUnconfirmed, true);
-    const refused = await rollback(second.manifest, { target: plain });
+    const refused = await rollback(manifest, { target: plain });
     assert.ok(refused.refused.some((r) => r.key === key && r.store === 'blob'));
     assert.equal((must(await plain.kvGet('posts/bNoTitle7')) as PostRecord).state, 'publishing');
     // A later run reconciles it: every blob written again, the post committed.
@@ -1361,10 +1492,11 @@ describe('folder targets and the dev server', () => {
           snap,
           '--target',
           `folder:${dir}`,
+          ...backupFlags,
           '--report-dir',
           path.join(await tempDir('run'), 'r'),
         ],
-        { log: () => undefined, lockSettleMs: 0 },
+        { ...(await testLedgerDeps()), log: () => undefined, lockSettleMs: 0 },
       );
     } finally {
       console.error = real;

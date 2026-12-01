@@ -330,9 +330,9 @@ Enrollment and sign-in audit records live in the owner database for 90 days. The
 
 The owner database is an encrypted Aurora PostgreSQL Serverless v2 writer with the RDS Data API. It pauses after five idle minutes. The dashboard shows **Waking the database…** when AWS reports that the writer is resuming. Recent changes can take longer to appear if the ingest Lambda is retrying. The private Lambda functions use HTTPS and IAM outside the isolated database VPC. The public API and CloudFront continue to work during a database outage.
 
-CloudFormation applies the numbered SQL migrations in `src/server/owner-db/migrations` before enabling the owner API and ingest consumer. Add a migration file for each schema change. The schema Lambda locks and checks the migration ledger by checksum. It uses the schema credential to provision separate database logins for the owner API and the content writer. The writer can update content and rollups. The owner API handles session and audit expiry on the same daily schedule.
+CloudFormation applies the numbered SQL migrations in `src/server/owner-db/migrations` before enabling the owner API and ingest consumer. Add a migration file for each schema change. The schema Lambda takes a lock and checks applied SQL files by checksum. It provisions separate database logins for the owner API, the content writer and the legacy migration CLI. The writer can update content and rollups. The owner API handles session and audit expiry on the same daily schedule.
 
-Staging keeps seven backup days and production keeps 14. Production deletion protection stays enabled, and stack removal retains the cluster and its three database secrets. CloudFormation has a snapshot policy for replacement. Take a final snapshot before any intentional deletion of a retained cluster. Staging and development remove the cluster and database secrets on stack removal.
+Staging keeps seven backup days and production keeps 14. Production deletion protection stays enabled, and stack removal retains the cluster and its four database secrets. CloudFormation has a snapshot policy for replacement. Take a final snapshot before any intentional deletion of a retained cluster. Staging and development remove the cluster and database secrets on stack removal.
 
 The relay forwards content event metadata and stream identity to the ingest queue. If SQS cannot confirm delivery, the relay saves the projected batch in the stage's private `LongTweet-<stage>-owner-relay-fallback` DynamoDB table before acknowledging the stream batch. The replay rule runs every five minutes and removes a saved batch only after SQS accepts it. Saved events include deletions and expire 14 days after the first write. The PostgreSQL writer deduplicates replays by record key, stream sequence and event kind, so sending a batch again after an uncertain response is safe.
 
@@ -341,7 +341,7 @@ If both SQS and the fallback write fail, Lambda splits failed stream batches and
 ### Restore and replay
 
 1. Pause the owner ingest queue's event source mapping if writes could still reach the damaged database. Keep the stream relay and main queue running. Choose a snapshot or point-in-time backup and restore to a new cluster in the same stage. Use the stage's private subnet and security groups, encryption, and a Serverless v2 writer with minimum capacity zero. Enable the Data API on the restored cluster.
-2. Point the owner stack's database construct at the restored cluster and give the three owner Lambdas their corresponding Data API credential ARNs. Use the schema credential for the migration resource. Run that resource against the restored cluster to check the ledger and synchronize the two runtime logins with Secrets Manager. Before enabling admin traffic, clear restored passkeys, sessions and outstanding challenges from `owner_state` and rotate the enrollment token. Enroll a fresh owner passkey. Check that content loads and that the writer role cannot access `owner_state`.
+2. Point the owner stack's database construct at the restored cluster and give the three owner Lambdas their corresponding Data API credential ARNs. Use the schema credential for the migration resource. Run that resource against the restored cluster to check the ledger and synchronize the admin, ingest and migration logins with Secrets Manager. Before enabling admin traffic, clear restored passkeys, sessions and outstanding challenges from `owner_state` and rotate the enrollment token. Enroll a fresh owner passkey. Check that content loads and that the writer role cannot access `owner_state`.
 3. Re-enable ingest. After SQS recovers, allow the replay rule to drain the fallback table or invoke `OwnerStream` with `{"replay":true}`. Check that the table drains and redrive `LongTweet-<stage>-owner-ingest-dlq` to the main ingest queue after verifying Data API connectivity.
 4. For `LongTweet-<stage>-owner-stream-dlq`, use the message's stream ARN and shard to get a shard iterator at the first failed sequence number with `GetShardIterator`. Read pages with `GetRecords` and follow `NextShardIterator` until you reach the last failed sequence. The replay payload adds the original ARN to each record and preserves the sequence and timestamp. The relay accepts the AWS CLI v2 default ISO 8601 timestamps and the epoch seconds used by Lambda stream events. For a failure in both delivery paths, replay within DynamoDB's 24-hour stream retention to recover deletion events. If the raw stream or delivered events are gone, backfill current rows and reconcile deletions separately before relying on historical totals.
 
@@ -360,6 +360,40 @@ npm run backfill:analytics -- --table <new-stack-table> --queue <owner-ingest-qu
 ```
 
 The local server uses its file-based fixture store for the owner dashboard.
+
+## Rehearsing the legacy post migration
+
+Run all six steps on staging before repeating the backup, dry run, apply and verification steps for production. Use the target stage's account and run from a machine that stays awake. Keep exports and reports private. The production run uses a fresh final export after legacy writes stop.
+
+1. **Back up.** Use the [snapshot exporter](migration.md#snapshot) to write a complete, verified export to a private location. Preserve the manifest and its completion marker. In the same stage, create an on-demand backup of the destination DynamoDB table and a manual snapshot of the owner Aurora cluster. Take both backups after the export completes and start apply within 24 hours of their creation. Wait for both to become available. Save the export path, backup ARN and snapshot ID. Keep S3 versioning enabled so rollback can address exact versions.
+2. **Dry run.** With `stage` and `snapshot` set to the stage and export location, run the command below. It reads the destination, prints the full plan and writes one Postgres run row. Review the expected count and all failed checks in the terminal and under **Migration** on `/admin`.
+
+   ```sh
+   npm run migrate -- --target "stage:${stage}" --snapshot "$snapshot" --dry-run
+   ```
+
+3. **Apply.** Set `ddb_backup` and `aurora_snapshot` to the verified backup identifiers. Apply verifies both belong to the target stage, records them with the export hash and takes the existing fenced migration lock. Record the printed apply run ID. Use `--operator` to record an identifiable operator if the machine account is shared.
+
+   ```sh
+   npm run migrate:maintenance -- on --target "stage:${stage}"
+   npm run migrate -- --target "stage:${stage}" --snapshot "$snapshot" \
+     --dynamodb-backup "$ddb_backup" --aurora-snapshot "$aurora_snapshot"
+   ```
+
+4. **Verify.** Expect exit 0 and a completed run with matching counts. The source post count must equal imported plus skipped in Postgres, live DynamoDB posts and current S3 `posts/` objects, excluding the health fixture. Compare representative post URLs with the legacy pages. Stop the cutover on a mismatch, a failed integrity check or any uncertain writes. The migration leaves a deleted post deleted, which can make the count check fail.
+5. **Recover an interrupted run.** If the ledger is unreachable, restore Data API access using the [restore steps](#restore-and-replay). If you need to restore the database itself, choose a recovery point that includes the run and its write records. A run may still show as running if the CLI could no longer save its final status. Wait for the old lock to release or expire. Repeat the apply command with the same export, target and `--resume "$apply_run"`. Resume reuses the recorded backups. Resume checks pending intents against DynamoDB markers and exact S3 versions. It completes only the remaining steps. Writes it cannot confirm are listed for manual review and left alone. Use the ledger write IDs and S3 version history to investigate them before promotion. Never resolve doubt by overwriting or deleting an unconfirmed write.
+6. **Rehearse rollback.** Run the commands below on staging and verify that the certain post records and pages return to their earlier state. Shared legacy images are append-only. Use the same procedure if production verification fails before cutover. Roll back the newest apply first. Keep backups and preserve S3 versions through verification. An older replaced version may expire after 30 days.
+
+   ```sh
+   npm run migrate:rollback -- --target "stage:${stage}" --run "$apply_run" --dry-run
+   npm run migrate:rollback -- --target "stage:${stage}" --run "$apply_run"
+   ```
+
+   A rollback exits 3 if it leaves uncertain posts or reports conflicts. Review those entries privately. An interrupted rollback can resume with `--resume "$rollback_run"` and the same apply run ID. If an exact predecessor is gone, use the backups to inspect the earlier state in isolated resources before attempting manual recovery.
+
+   Keep maintenance enabled through verification or rollback. Use `npm run migrate:maintenance -- settle --target "stage:${stage}"` to check unresolved S3 PUTs without applying, and `npm run migrate:maintenance -- off --target "stage:${stage}"` to reopen publish and delete after settlement. The worker's lock can expire while the DynamoDB maintenance flag stays on.
+
+The stage stack outputs identify the ledger cluster and its migration secret. The operator needs `rds-data:ExecuteStatement` on that cluster and `secretsmanager:GetSecretValue` on that secret, in addition to [the migration storage permissions](migration.md#migrate). The dashboard reads the latest run summaries through the admin session. Backups, per-post details and write metadata stay in the ledger and the operator's private workspace.
 
 ## Alarms
 

@@ -40,8 +40,8 @@ const SITE_INFO = { siteUrl: 'https://longtweet.io', siteName: 'Long Tweet' };
 
 /** The memory store, counting the migration's writes, with hooks to play the app. */
 /** The app's memory storage, remembering which KV keys exist. */
-function trackedMemory() {
-  const inner = createMemoryStorage();
+function trackedMemory(now?: () => number) {
+  const inner = createMemoryStorage(now);
   const kvKeys = new Set<string>();
   const adds = new Set(['set', 'setIfAbsent', 'setIfVersion', 'setIfValue']);
   const removes = new Set(['delete', 'deleteIfValue', 'take']);
@@ -419,7 +419,7 @@ describe('migration end to end on the fixture bucket', () => {
     const result = await rollback(await manifestOf(runA.journalDir), { target: t });
     // The record is run B's now, and every key of a post follows its record:
     // the index entry too, although it still carries run A's write id.
-    assert.deepEqual(result.notThisRun.map((r) => `${r.store}:${r.key}`).sort(), [
+    assert.deepEqual(result.changedSinceRun.map((r) => `${r.store}:${r.key}`).sort(), [
       'blob:content/bNoTitle7.json',
       'blob:posts/bNoTitle7',
       'kv:posts/bNoTitle7',
@@ -453,7 +453,7 @@ describe('migration end to end on the fixture bucket', () => {
     assert.ok(await t.storage.kv.get('posts/oEmoji123'), "the later run's record is kept");
   });
 
-  it("--include-changed never recreates a deleted key and never touches someone else's write", async () => {
+  it('rollback keeps a post deletion and a later index edit', async () => {
     const snap = await legacyBucketSnapshot();
     const t = countingStorage();
     await migrate(snap, t);
@@ -467,9 +467,8 @@ describe('migration end to end on the fixture bucket', () => {
     });
     const result = await rollback(await manifestOf(repair.journalDir), {
       target: t,
-      includeChanged: true,
     });
-    assert.deepEqual(result.alreadyGone, [{ store: 'kv', key: 'posts/bNoTitle7' }]);
+    assert.ok(result.changedSinceRun.some((r) => r.store === 'kv' && r.key === 'posts/bNoTitle7'));
     assert.equal(await t.storage.kv.get('posts/bNoTitle7'), null, 'stays deleted');
     assert.deepEqual(await t.storage.kv.get('user-posts/x-9100000000000000001/bNoTitle7'), {
       createdAt: 'by the app',
@@ -517,23 +516,27 @@ describe('migration end to end on the fixture bucket', () => {
     assert.equal(t.kvKeys.size + t.blobKeys.size, 0);
     assert.equal(report.posts.written, ALL_POSTS.length, 'the plan counts what would be written');
     assert.equal(report.ok, true, formatReport(report));
-    assert.match(formatReport(report), /dry run, nothing written/);
+    assert.match(formatReport(report), /dry run, target unchanged/);
     assert.ok(posts.every((p) => p.status === 'written'));
   });
 
-  it('the dry-run CLI writes nothing to disk and refuses --report-dir', async () => {
+  it('the CLI leaves the target directory untouched when the ledger is unconfigured', async () => {
     const snap = await legacyBucketSnapshot();
     const cwd = await tempDir('cli');
     const run = promisify(execFile);
     const cli = path.join(repoRoot, 'scripts/migration/cli/migrate.ts');
-    const env = { ...process.env, INIT_CWD: cwd };
-    const { stdout } = await run(
-      process.execPath,
-      ['--import', 'tsx', cli, '--snapshot', snap, '--target', 'folder:stack', '--dry-run'],
-      { cwd: repoRoot, env },
+    const env: NodeJS.ProcessEnv = { ...process.env, INIT_CWD: cwd };
+    delete env.MIGRATION_CLUSTER_ARN;
+    delete env.MIGRATION_SECRET_ARN;
+    await assert.rejects(
+      run(
+        process.execPath,
+        ['--import', 'tsx', cli, '--snapshot', snap, '--target', 'folder:stack', '--dry-run'],
+        { cwd: repoRoot, env },
+      ),
+      (err: { code?: number; stderr?: string }) =>
+        err.code === 2 && /Migration ledger unavailable/.test(err.stderr ?? ''),
     );
-    assert.match(stdout, /Migration plan \(dry run, nothing written\)/);
-    assert.match(stdout, /All checks passed/);
     assert.deepEqual(await readdir(cwd), [], 'no target folder, no data/migration, no report');
     await assert.rejects(
       run(
@@ -901,17 +904,15 @@ describe('migration end to end on the fixture bucket', () => {
     const result = await rollback(manifest, { target: t });
     // Every key of a post follows its record: the app's post keeps its page,
     // content and index entry, and so does the edited one.
-    assert.deepEqual(names(result.notThisRun), [
-      'blob:content/qpJncGe8b.json',
-      'blob:posts/qpJncGe8b',
-      'kv:posts/qpJncGe8b',
-      `kv:user-posts/${rico}/qpJncGe8b`,
-    ]);
     assert.deepEqual(names(result.changedSinceRun), [
       'blob:content/3hiz8afxa.json',
+      'blob:content/qpJncGe8b.json',
       'blob:posts/3hiz8afxa',
+      'blob:posts/qpJncGe8b',
       'kv:posts/3hiz8afxa',
+      'kv:posts/qpJncGe8b',
       `kv:user-posts/${rico}/3hiz8afxa`,
+      `kv:user-posts/${rico}/qpJncGe8b`,
     ]);
     // Their author keeps the user record and handle.
     assert.deepEqual(names(result.stillUsed), [`kv:${handle}`, `kv:users/${rico}`]);
@@ -939,32 +940,13 @@ describe('migration end to end on the fixture bucket', () => {
       'posts/qpJncGe8b',
     ]);
 
-    // --include-changed takes the edited post too, but never the app's own.
-    const again = await rollback(manifest, { target: t, includeChanged: true });
-    assert.deepEqual(names(again.deleted), [
-      'blob:content/3hiz8afxa.json',
-      'blob:posts/3hiz8afxa',
-      'kv:posts/3hiz8afxa',
-      `kv:user-posts/${rico}/3hiz8afxa`,
-    ]);
-    // The app's post at qpJncGe8b still lists under the author: they stay.
+    const again = await rollback(manifest, { target: t });
+    assert.deepEqual(again.deleted, []);
+    assert.deepEqual(names(again.changedSinceRun), names(result.changedSinceRun));
     assert.deepEqual(names(again.stillUsed), [`kv:${handle}`, `kv:users/${rico}`]);
-    assert.deepEqual([...t.kvKeys].sort(), [
-      handle,
-      'posts/qpJncGe8b',
-      `user-posts/${rico}/qpJncGe8b`,
-      'users/local-someone',
-      `users/${rico}`,
-    ]);
-    assert.deepEqual([...t.blobKeys].sort(), [
-      'app/index.html',
-      'content/qpJncGe8b.json',
-      ...legacy.sort(),
-      'posts/qpJncGe8b',
-    ]);
   });
 
-  it('rollback deletes only its own blob version: an identical later write by the app survives', async () => {
+  it('rollback keeps the entire post after an identical later S3 write', async () => {
     const snap = await legacyBucketSnapshot();
     const t = countingStorage();
     const { journalDir } = await migrate(snap, t);
@@ -976,7 +958,7 @@ describe('migration end to end on the fixture bucket', () => {
     const theirs = must(await t.blobGet('posts/bNoTitle7'));
     assert.notEqual(theirs.versionId, ours.versionId);
     const result = await rollback(await manifestOf(journalDir), { target: t });
-    assert.ok(result.notThisRun.some((r) => r.key === 'posts/bNoTitle7'));
+    assert.ok(result.changedSinceRun.some((r) => r.key === 'posts/bNoTitle7'));
     const after = must(await t.blobGet('posts/bNoTitle7'));
     assert.equal(after.versionId, theirs.versionId, "the app's version is still current");
   });
@@ -1110,18 +1092,18 @@ describe('migration end to end on the fixture bucket', () => {
     );
   });
 
-  it('a write that threw but landed is found by its write id and counted as applied', async () => {
+  it('a PUT that lands despite an unknown response stops the run with an uncertain outcome', async () => {
     const snap = await legacyBucketSnapshot();
-    const t = countingStorage({ throwAfterBlobCreate: (key) => key === 'posts/oEmoji123' });
-    const { report, journalDir } = await migrate(snap, t);
-    assert.equal(report.ok, true, formatReport(report));
-    const entries = (await manifestOf(journalDir)).entries.filter((e) => e.unit === 'oEmoji123');
-    assert.deepEqual(
-      entries.map((e) => e.status),
-      ['done', 'done', 'done', 'done', 'done'],
-    );
-    const page = must(entries.find((e) => e.store === 'blob' && e.key === 'posts/oEmoji123'));
-    assert.equal(page.versionId, must(await t.blobGet('posts/oEmoji123')).versionId);
+    const key = 'posts/oEmoji123';
+    const t = countingStorage({ throwAfterBlobCreate: (written) => written === key });
+    const journal = await newJournal();
+    await assert.rejects(migrate(snap, t, { journal }), /outcome is unknown/);
+    const entries = (await manifestOf(journal.dir)).entries.filter((e) => e.unit === 'oEmoji123');
+    const page = must(entries.find((e) => e.store === 'blob' && e.key === key));
+    assert.equal(page.status, 'ambiguous');
+    assert.ok(await t.blobGet(key));
+    assert.equal((must(await t.kvGet(key)) as PostRecord).state, 'publishing');
+    assert.ok(!entries.some((e) => e.commit));
   });
 
   it('a 412 after a write that landed (an SDK retry) is journaled as applied, and rollback undoes it', async () => {
@@ -1459,8 +1441,11 @@ describe('migration end to end on the fixture bucket', () => {
 
   it('holds the migration lock: a second run is refused, and a run past half its lease stops itself', async () => {
     const snap = await legacyBucketSnapshot();
-    const t = countingStorage();
     let now = Date.parse('2026-12-01T00:00:00Z');
+    const t = new TestStore(
+      {},
+      trackedMemory(() => now),
+    );
     let mono = 0;
     const advance = (ms: number) => {
       now += ms;

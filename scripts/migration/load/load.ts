@@ -33,24 +33,36 @@
 import type { BlobPutOptions } from '../../../src/server/adapters/types';
 import { mapPool, sha256 } from '../util/common';
 import {
+  contentKey,
   handleKey,
   LEGACY_SOURCE,
+  pageKey,
   postRecordKey,
   userKey,
   type HandleRecord,
   type UserRecord,
 } from '../target/model';
 import type { PlannedOp } from '../transform/transform';
-import { LockLost, StopRun, type PreviousValue, type RunJournal } from './journal';
-import type { RunLock } from './lock';
 import {
-  findVersionByWriteId,
+  LedgerUnavailable,
+  LockLost,
+  StopRun,
+  type JournalEntry,
+  type PreviousValue,
+  type WriteJournal,
+} from './journal';
+import type { RunLock } from './lock';
+import { checkBlobHistory, isRunBlob } from './blob-proof';
+import { readForSettlement, S3_REQUEST_TIMEOUT_MS } from './s3-deadline';
+import {
+  blobRunId,
   isAddressableVersion,
   kvContentHash,
   kvWriteId,
   MissingVersionId,
   withMarker,
   type BlobVersion,
+  type BlobWriteOptions,
   type Fence,
   type MigrationStore,
   type StoredBlob,
@@ -88,7 +100,11 @@ export interface Unit {
 export interface LoadContext {
   target: MigrationStore;
   /** Null for a dry run: nothing is written. */
-  journal: RunJournal | null;
+  journal: WriteJournal | null;
+  blocked?(unit: Unit): boolean;
+  resumePosts?: Map<string, Map<string, JournalEntry>>;
+  replayBlobs?: Map<string, JournalEntry>;
+  recordedPostRun?(post: string, writeId: string): Promise<string | null>;
   /** The migration lock: checked before every write, and every KV write is fenced on it. */
   lock?: RunLock;
 }
@@ -144,7 +160,7 @@ function keepExisting(u: Unit, op: PlannedOp, current: NonNullable<Current>): st
 }
 
 /** Applies one unit. Throws StopRun (a journal failure, a lost lock, a write without a version id), which stops the run. */
-export async function applyUnit(u: Unit, ctx: LoadContext): Promise<UnitOutcome> {
+async function applyUnit(u: Unit, ctx: LoadContext): Promise<UnitOutcome> {
   // One read per key; everything below decides from, and writes against, these.
   const current = await Promise.all(u.ops.map((op) => readCurrent(ctx.target, op)));
 
@@ -180,6 +196,36 @@ export async function applyUnit(u: Unit, ctx: LoadContext): Promise<UnitOutcome>
     }
   }
 
+  const history = ctx.resumePosts?.get(u.unit);
+  const recordOp = u.ops[recordIndex];
+  const record = current[recordIndex];
+  let resumedClaim: { writeId: string; written: unknown } | null = null;
+  if (history && recordOp?.store === 'kv' && record?.store === 'kv') {
+    for (const entry of history.values()) {
+      const index = u.ops.findIndex((op) => op.store === entry.store && op.key === entry.key);
+      const value = current[index];
+      const op = u.ops[index];
+      if (
+        !value ||
+        contentHash(value) !== entry.sha256 ||
+        (value.store === 'blob'
+          ? !op || hashOp(op) !== entry.sha256 || blobRunId(value) !== ctx.journal?.runId
+          : writeIdOf(value) !== entry.writeId)
+      ) {
+        return failed(u.unit, u.kind, `confirmed write for ${entry.key} changed since the run`);
+      }
+    }
+    const checkpoint = history.get(`kv:${recordOp.key}`);
+    const publishing = { ...(recordOp.value as Record<string, unknown>), state: 'publishing' };
+    if (checkpoint?.sha256 === kvContentHash(publishing)) {
+      resumedClaim = { writeId: checkpoint.writeId, written: record.value };
+    } else if (checkpoint?.sha256 !== hashOp(recordOp)) {
+      return failed(u.unit, u.kind, 'the recorded post does not match the resume plan');
+    }
+  } else if (history) {
+    return failed(u.unit, u.kind, 'the recorded post is no longer present');
+  }
+
   const notes: string[] = [];
   const plan: UnitOutcome['plan'] = [];
   let todo: number[] = [];
@@ -194,6 +240,7 @@ export async function applyUnit(u: Unit, ctx: LoadContext): Promise<UnitOutcome>
     }
     if (contentHash(cur) === hashOp(op)) {
       plan.push({ store: op.store, key: op.key, action: 'unchanged' });
+      if (op.store === 'blob' && ctx.replayBlobs?.has(op.key)) todo.push(i);
       return;
     }
     if (u.kind === 'file') {
@@ -212,27 +259,54 @@ export async function applyUnit(u: Unit, ctx: LoadContext): Promise<UnitOutcome>
     plan.push({ store: op.store, key: op.key, action: 'update' });
     todo.push(i);
   });
+  if (history && !resumedClaim && todo.length > 0)
+    return failed(u.unit, u.kind, 'a committed post component no longer matches the resume plan');
   if (keptUser) {
     // The user exists on the new stack: leave their handle to the app too.
     return { unit: u.unit, kind: u.kind, status: 'kept-existing', notes, plan };
   }
   if (fileTaken) return { ...failed(u.unit, u.kind, fileTaken), plan };
-  if (todo.length === 0) return { unit: u.unit, kind: u.kind, status: 'skipped', notes, plan };
+  if (u.kind === 'post' && !history && ctx.recordedPostRun) {
+    const writeId = record ? writeIdOf(record) : null;
+    const run = writeId ? await ctx.recordedPostRun(u.unit, writeId) : null;
+    if (run) {
+      const matchesRun = (key: string) => {
+        const blob = current[u.ops.findIndex((op) => op.store === 'blob' && op.key === key)];
+        return blob?.store === 'blob' && blobRunId(blob) === run;
+      };
+      if (todo.length > 0 || !matchesRun(pageKey(u.unit)) || !matchesRun(contentKey(u.unit))) {
+        return failed(u.unit, u.kind, 'the post changed after its confirmed import');
+      }
+      return { unit: u.unit, kind: u.kind, status: 'skipped', notes, plan };
+    }
+  } else if (todo.length === 0 && !resumedClaim) {
+    return { unit: u.unit, kind: u.kind, status: 'skipped', notes, plan };
+  }
   if (u.kind === 'post') {
-    // Anything to write for this post: claim the record first, in this run,
-    // even when its content is unchanged. Blobs are only written for ids
-    // whose record carries this run's write id.
-    const claim = plan[recordIndex];
-    if (claim?.action === 'unchanged') claim.action = 'claim';
-    // And every blob of it is written again, as this run's own version.
+    // A fresh ledger claim adopts each post component. A resumed claim keeps the
+    // confirmed steps and writes only the rest, including the final commit.
+    const claimEntry = plan[recordIndex];
+    if (!resumedClaim && claimEntry?.action === 'unchanged') claimEntry.action = 'claim';
     u.ops.forEach((op, i) => {
       const entry = plan[i];
-      if (op.store === 'blob' && entry?.action === 'unchanged') {
+      if (
+        i !== recordIndex &&
+        (op.store === 'blob' || ctx.recordedPostRun) &&
+        entry?.action === 'unchanged' &&
+        !ctx.replayBlobs?.has(op.key) &&
+        !(resumedClaim && history?.has(`${op.store}:${op.key}`))
+      ) {
         entry.action = 'rewrite';
         todo.push(i);
       }
     });
-    todo = [recordIndex, ...todo.filter((i) => i !== recordIndex).sort((a, b) => a - b)];
+    todo = todo
+      .filter((i) => {
+        const op = u.ops[i];
+        return i !== recordIndex && !(resumedClaim && op && history?.has(`${op.store}:${op.key}`));
+      })
+      .sort((a, b) => a - b);
+    if (!resumedClaim) todo.unshift(recordIndex);
   }
   if (!ctx.journal) return { unit: u.unit, kind: u.kind, status: 'written', notes, plan };
 
@@ -245,15 +319,16 @@ export async function applyUnit(u: Unit, ctx: LoadContext): Promise<UnitOutcome>
   }));
   // A post with blobs to write: claim the record as "publishing", write the
   // blobs, then commit the record as planned.
-  const commits = recordKey !== null && steps.some((step) => step.op.store === 'blob');
-  if (commits) {
+  const commits =
+    resumedClaim !== null || (recordKey !== null && steps.some((step) => step.op.store === 'blob'));
+  if (commits && !resumedClaim) {
     const [record] = steps as [Step, ...Step[]];
     const final = (record.op as KvOp).value as Record<string, unknown>;
     steps[0] = { ...record, value: { ...final, state: 'publishing' } };
-    steps.push({ i: recordIndex, op: record.op, cur: null, commit: true });
   }
+  if (commits && recordOp) steps.push({ i: recordIndex, op: recordOp, cur: null, commit: true });
   const applied: Applied[] = [];
-  let claim: { writeId: string; written: unknown } | null = null;
+  let claim = resumedClaim;
   // False while this post has blob versions its record does not commit yet.
   let committed = !commits;
   try {
@@ -272,43 +347,70 @@ export async function applyUnit(u: Unit, ctx: LoadContext): Promise<UnitOutcome>
       let cur: Current = step.commit
         ? { store: 'kv', value: (claim as { written: unknown }).written }
         : step.cur;
+      const replay = op.store === 'blob' ? ctx.replayBlobs?.get(op.key) : undefined;
+      const hash = op.store === 'blob' ? sha256(op.body) : kvContentHash(step.value ?? op.value);
+      let alreadyLanded: BlobVersion | undefined;
       if (op.store === 'blob') {
         // Read the key again right before the PUT: the version current now is
         // the one this write replaces, and what the journal records.
-        const now = await ctx.target.blobGet(op.key);
-        const was = cur?.store === 'blob' ? cur.etag : null;
-        if ((now?.etag ?? null) !== was) {
+        await ctx.lock?.verify();
+        const now = await readForSettlement(op.key, (signal) =>
+          ctx.target.blobGet(op.key, undefined, signal),
+        );
+        const was = cur?.store === 'blob' ? cur : null;
+        if (replay) {
+          if (hash !== replay.sha256)
+            throw new StopRun(`${op.key}: the replay plan has different bytes from the armed PUT`);
+          if (now && isRunBlob(now, journal.runId, hash)) {
+            alreadyLanded = addressable(op.key, now.versionId);
+          } else if (
+            now?.versionId !== replay.previous?.versionId ||
+            (now && sha256(now.body) !== replay.previous?.sha256)
+          ) {
+            throw new StopRun(
+              `${op.key}: the target changed since the expired PUT. Review it before retrying`,
+            );
+          }
+        } else if (now?.etag !== was?.etag || now?.versionId !== was?.versionId) {
           throw new ConcurrentChange(`${op.key} changed while migrating; not overwritten`);
         }
+        if (now && !now.etag) throw new StopRun(`S3 returned no ETag for ${op.key}`);
         cur = now ? { store: 'blob', ...now } : null;
       }
       const value = op.store === 'kv' ? (step.value ?? op.value) : undefined;
       // KV values are saved for rollback; blobs need no copy, the bucket keeps
       // every version and rollback only ever deletes the version written here.
-      const previous: PreviousValue | null = cur
-        ? {
-            sha256: contentHash(cur),
-            ...(cur.store === 'kv'
-              ? { backup: await journal.backup(storedBytes(cur)) }
-              : { versionId: cur.versionId }),
-            writeId: writeIdOf(cur),
-          }
-        : null;
-      const { seq, writeId } = await journal.intent({
-        store: op.store,
-        key: op.key,
-        unit: u.unit,
-        unitKind: u.kind,
-        sha256: op.store === 'kv' ? kvContentHash(value) : sha256(op.body),
-        previous,
-        ...(op.store === 'blob' && op.options ? { options: op.options } : {}),
-        // A replacement is uncertain from before it is sent until its outcome
-        // confirms the version it replaced.
-        ...(op.store === 'blob' && cur !== null ? { uncertain: true as const } : {}),
-      });
+      const previous: PreviousValue | null = replay
+        ? replay.previous
+        : cur
+          ? {
+              sha256: contentHash(cur),
+              ...(cur.store === 'kv'
+                ? { backup: await journal.backup(storedBytes(cur)) }
+                : { versionId: cur.versionId, etag: cur.etag }),
+              writeId: writeIdOf(cur),
+            }
+          : null;
+      ctx.lock?.assertHeld();
+      const { seq, writeId } =
+        replay ??
+        (await journal.intent({
+          store: op.store,
+          key: op.key,
+          unit: u.unit,
+          unitKind: u.kind,
+          ...(step.commit ? { commit: true as const } : {}),
+          sha256: hash,
+          previous,
+          ...(op.store === 'blob' && op.options ? { options: op.options } : {}),
+          // A replacement is uncertain from before it is sent until its outcome
+          // confirms the version it replaced.
+          ...(op.store === 'blob' && cur !== null ? { uncertain: true as const } : {}),
+        }));
       // From here until the outcome is journaled the write is ambiguous: an
       // error may hide a write that landed. Both helpers look for this
       // write's id in the target before they report "not applied".
+      journal.assertAvailable?.();
       if (op.store === 'kv') {
         const written = withMarker(value, { runId: journal.runId, writeId });
         let landed: boolean;
@@ -341,41 +443,59 @@ export async function applyUnit(u: Unit, ctx: LoadContext): Promise<UnitOutcome>
         applied.push(written);
         const notWritten = () => applied.splice(applied.indexOf(written), 1);
         let version: BlobVersion | null;
+        const attempt = { journal, seq, sha256: hash, replay: Boolean(replay) };
         try {
-          version = await writeBlob(ctx.target, op, cur, writeId, ctx.lock);
+          version =
+            alreadyLanded ?? (await writeBlob(ctx.target, op, cur, writeId, ctx.lock, attempt));
         } catch (err) {
           if (err instanceof UncertainWrite || err instanceof StopRun) throw err;
+          if (replay)
+            throw new StopRun(`${op.key}: the replay was refused. Retry with --resume`, {
+              cause: err,
+            });
           // S3 itself refused it, every time: nothing was written.
           notWritten();
           await journal.outcome(seq, 'not-applied', { reason: (err as Error).message });
           throw err;
         }
         if (!version) {
+          if (replay)
+            throw new StopRun(`${op.key}: the replay precondition failed. Retry with --resume`);
           notWritten();
           await journal.outcome(seq, 'not-applied', { reason: 'the key changed while migrating' });
           throw new ConcurrentChange(`${op.key} changed while migrating; not overwritten`);
         }
         written.written = version.versionId;
-        // A replacement stays unconfirmed until the listing below says otherwise.
-        written.unconfirmed = cur !== null;
-        // The version right below ours must be exactly the one read before the
-        // PUT. If it is not (something removed or slipped in a version
-        // meanwhile), this write cannot be undone exactly: not by the undo of
-        // a failed post, nor by rollback, which refuses the post.
-        const below = cur ? await versionBelow(ctx.target, op.key, version.versionId) : undefined;
-        const confirmed = cur === null || (below !== undefined && below === previous?.versionId);
-        written.unconfirmed = !confirmed;
+        const checkHistory = Boolean(previous || replay);
+        if (checkHistory) {
+          const listed = await readForSettlement(op.key, (signal) =>
+            ctx.target.blobVersions(op.key, signal),
+          );
+          const history = await checkBlobHistory(
+            ctx.target,
+            { key: op.key, previous, sha256: hash },
+            journal.runId,
+            listed,
+          );
+          written.unconfirmed = history.status !== 'confirmed' || !history.versions.length;
+        } else written.unconfirmed = false;
+        const confirmed = !written.unconfirmed;
+        await verifyPutFence(ctx.lock, attempt, version);
+        // A replay may have older requests still in flight. Only explicit rollback
+        // checks their receipts and removes every identical version.
+        written.unconfirmed = !confirmed || Boolean(replay);
         await journal.outcome(seq, 'done', {
           versionId: version.versionId,
-          ...(cur && confirmed && below ? { predecessorVersionId: below } : {}),
+          ...(confirmed && previous?.versionId ? { predecessorVersionId: previous.versionId } : {}),
           ...(confirmed ? {} : { predecessorUnconfirmed: true }),
         });
+        if (replay) ctx.replayBlobs?.delete(op.key);
       }
     }
   } catch (err) {
     // A replaced blob whose predecessor is not confirmed cannot be undone
     // exactly: deleting it could expose older bytes. The post is left as it
-    // is, claimed as "publishing", for a later run to write again.
+    // is, claimed as "publishing", for resume to reconcile.
     const unconfirmed = applied.filter((a) => a.unconfirmed).map((a) => a.op.key);
     if (err instanceof UncertainWrite && !unconfirmed.includes(err.key)) unconfirmed.push(err.key);
     const uncertain = err instanceof UncertainWrite ? ` (${err.message})` : '';
@@ -384,7 +504,11 @@ export async function applyUnit(u: Unit, ctx: LoadContext): Promise<UnitOutcome>
       // every blob request checks the lease first). A failed journal with the
       // lock still held: blob versions of this post not committed yet are
       // deleted now, by version id.
-      if (!committed && !(err instanceof LockLost) && unconfirmed.length === 0) {
+      if (
+        !committed &&
+        !(err instanceof LockLost || err instanceof LedgerUnavailable) &&
+        unconfirmed.length === 0
+      ) {
         await dropBlobs(ctx.target, journal, applied, ctx.lock);
       }
       throw err;
@@ -403,10 +527,13 @@ export async function applyUnit(u: Unit, ctx: LoadContext): Promise<UnitOutcome>
     }
     // Undo this unit's writes so the post is either fully there or not at all.
     // A write that threw and could not be found stays ambiguous in the
-    // journal; rollback searches for it again.
+    // journal for resume to reconcile.
     for (const a of [...applied].reverse()) {
       try {
-        if (await revert(ctx.target, a.op, a.cur, a.written, fence, ctx.lock))
+        journal.assertAvailable?.();
+        if (
+          await revert(ctx.target, a.op, a.cur, a.written, fence, ctx.lock, journal.assertAvailable)
+        )
           await journal.outcome(a.seq, 'reverted');
       } catch (revertErr) {
         // A lost lock stops the undo: what is left is in the journal, for rollback.
@@ -446,17 +573,6 @@ interface Applied {
   unconfirmed?: boolean;
 }
 
-/** The version listed right below `versionId` (older), if any. */
-async function versionBelow(
-  target: MigrationStore,
-  key: string,
-  versionId: string,
-): Promise<string | undefined> {
-  const versions = await target.blobVersions(key);
-  const at = versions.findIndex((v) => v.versionId === versionId);
-  return at === -1 ? undefined : versions[at + 1]?.versionId;
-}
-
 /**
  * Deletes the blob versions a post wrote and never committed, newest first,
  * when the run stops for a reason other than its lock (the journal failed).
@@ -465,7 +581,7 @@ async function versionBelow(
  */
 async function dropBlobs(
   target: MigrationStore,
-  journal: RunJournal,
+  journal: WriteJournal,
   applied: readonly Applied[],
   lock: RunLock | undefined,
 ): Promise<void> {
@@ -600,44 +716,82 @@ const errorName = (err: unknown) => {
 
 /** True only for an S3 error answer that proves nothing was written. */
 function refusedByS3(err: unknown): boolean {
-  const e = err as { name?: unknown; Code?: unknown; $metadata?: { httpStatusCode?: unknown } };
-  const status = e.$metadata?.httpStatusCode;
+  const e = err as {
+    name?: unknown;
+    Code?: unknown;
+    $metadata?: { httpStatusCode?: unknown };
+  } | null;
+  const status = e?.$metadata?.httpStatusCode;
+  if (status === 412) return true;
   if (typeof status !== 'number') return false;
-  return [e.name, e.Code].some(
+  return [e?.name, e?.Code].some(
     (code) => typeof code === 'string' && REFUSED_BEFORE_STORING.has(code),
   );
 }
 
-/** The version carrying this write's id, if any; an error here leaves the write uncertain. */
-async function lookUp(
+/** A refusal can only confirm the write if this run's planned bytes are current. */
+async function lookUpCurrent(
   target: MigrationStore,
-  key: string,
-  writeId: string,
-  why: string,
+  op: Extract<PlannedOp, { store: 'blob' }>,
+  runId: string,
+  hash: string,
 ): Promise<BlobVersion | null> {
-  let found;
+  let current;
   try {
-    found = await findVersionByWriteId(target, key, writeId);
+    current = await readForSettlement(op.key, (signal) =>
+      target.blobGet(op.key, undefined, signal),
+    );
   } catch (err) {
-    throw new UncertainWrite(
-      key,
-      `${key}: ${why}, and looking for it failed too (${(err as Error).message}); its outcome is unknown`,
+    if (err instanceof StopRun) throw err;
+    throw new StopRun(
+      `${op.key}: Could not read the current S3 version after the PUT was refused. Retry with --resume`,
       { cause: err },
     );
   }
-  return found ? addressable(key, found.versionId) : null;
+  if (!current || blobRunId(current) !== runId) return null;
+  if (!isRunBlob(current, runId, hash)) {
+    throw new StopRun(`${op.key}: Current S3 version belongs to this run but has different bytes`);
+  }
+  return addressable(op.key, current.versionId);
+}
+
+interface BlobAttempt {
+  journal: WriteJournal;
+  seq: number;
+  sha256: string;
+  replay: boolean;
+}
+
+async function verifyPutFence(
+  lock: RunLock | undefined,
+  attempt: BlobAttempt,
+  submitted?: Partial<BlobVersion>,
+) {
+  if (!lock) return;
+  try {
+    await lock.verify();
+  } catch (cause) {
+    const lost =
+      cause instanceof LockLost
+        ? cause
+        : new LockLost('Could not verify the migration fence; stopping', { cause });
+    await attempt.journal.outcome(
+      attempt.seq,
+      submitted || attempt.replay ? 'ambiguous' : 'not-applied',
+      {
+        ...submitted,
+        reason: submitted
+          ? 'Migration fence lost after the S3 PUT'
+          : 'Migration fence lost before the S3 PUT',
+      },
+    );
+    throw lost;
+  }
 }
 
 /**
- * A conditional blob write. Returns the version it created, or null when it
- * was not applied. On a failed condition (412) or an error, the key's
- * versions are searched for this write's id first: a PUT can succeed and its
- * retry then fail the condition, and a write that landed can be hidden under
- * a later one. If found, it counts as applied, with that version id.
- *
- * Only a PUT that S3 refused with an error answer is sent again (after a
- * fresh lease check). After a lost connection or a timeout the PUT may still
- * land, so it is never sent again: UncertainWrite.
+ * Retry only a definite refusal. A PUT whose response leaves its outcome
+ * unknown stops the run before any other PUT can start.
  */
 async function writeBlob(
   target: MigrationStore,
@@ -645,43 +799,85 @@ async function writeBlob(
   cur: Current,
   writeId: string,
   lock: RunLock | undefined,
+  checkpoint: BlobAttempt,
 ): Promise<BlobVersion | null> {
-  const options = { ...op.options, writeId };
-  let version: BlobVersion | null;
   // The SDK does not retry S3 writes (store.ts): a retry would skip the lease
   // check and could create a second version.
   for (let attempt = 1; ; attempt++) {
-    // The lease, checked immediately before the PUT: S3 cannot be fenced.
-    lock?.assertHeld();
+    const runId = checkpoint.journal.runId;
+    const precondition =
+      cur?.store === 'blob' ? { etag: cur.etag, versionId: cur.versionId } : null;
+    const put = checkpoint.journal.preparePut?.(checkpoint.seq, checkpoint.sha256, precondition);
+    let body: Uint8Array;
+    let options: BlobWriteOptions;
+    try {
+      if (put) await put.arm();
+      body = new Uint8Array(op.body);
+      if (sha256(body) !== checkpoint.sha256) {
+        throw new StopRun(`${op.key}: the planned bytes changed before the S3 PUT`);
+      }
+      options = {
+        ...op.options,
+        writeId,
+        runId,
+        ...(put ? { attemptId: put.id, preserveS3Error: true } : {}),
+        abortSignal: AbortSignal.timeout(S3_REQUEST_TIMEOUT_MS),
+      };
+      // Reread the fence after the send mark and before entering the SDK.
+      await verifyPutFence(lock, checkpoint);
+      if (put) {
+        await put.sent();
+        await lock?.verify();
+      }
+      checkpoint.journal.assertAvailable?.();
+      lock?.assertHeld();
+      options.abortSignal?.throwIfAborted();
+    } catch (cause) {
+      await put?.neverDispatched();
+      if (cause instanceof StopRun) throw cause;
+      throw new LockLost('Could not prepare to dispatch the S3 PUT', { cause });
+    }
+    let version: BlobVersion | null;
     try {
       version =
-        cur === null
-          ? await target.blobCreate(op.key, op.body, options)
-          : await target.blobReplace(
-              op.key,
-              cur.store === 'blob' ? cur.etag : '',
-              op.body,
-              options,
-            );
-      break;
+        precondition === null
+          ? await target.blobCreate(op.key, body, options)
+          : await target.blobReplace(op.key, precondition.etag, body, options);
     } catch (err) {
+      const error = err as {
+        name?: string;
+        Code?: string;
+        $metadata?: { httpStatusCode?: number };
+      } | null;
+      const failedCondition = error?.$metadata?.httpStatusCode === 412;
+      const refused = failedCondition || (!put && refusedByS3(err));
+      if (failedCondition) await put?.refused();
+      await verifyPutFence(lock, checkpoint, {});
       // No version id at all cannot be undone exactly: a hard stop.
       if (err instanceof MissingVersionId) throw new StopRun(err.message, { cause: err });
       const message = (err as Error).message;
-      const found = await lookUp(target, op.key, writeId, `the PUT failed (${message})`);
-      if (found) return found;
-      if (!refusedByS3(err)) {
-        throw new UncertainWrite(
-          op.key,
-          `${op.key}: the PUT failed with ${errorName(err)} (${message}), which does not prove it was not stored; it is not sent again`,
-          { cause: err },
-        );
+      if (!refused) {
+        const reason = `${op.key}: the PUT failed with ${errorName(err)} (${message}); its outcome is unknown and it may still land. Stopping all PUTs`;
+        await checkpoint.journal.outcome(checkpoint.seq, 'ambiguous', { reason });
+        throw new StopRun(reason, { cause: err });
       }
+      const found = await lookUpCurrent(target, op, runId, checkpoint.sha256);
+      if (
+        found ||
+        failedCondition ||
+        error?.name === 'PreconditionFailed' ||
+        error?.Code === 'PreconditionFailed'
+      )
+        return found;
       if (attempt >= BLOB_REQUEST_ATTEMPTS) throw err;
+      continue;
     }
+    if (!version) await put?.refused();
+    await verifyPutFence(lock, checkpoint, version ?? {});
+    return version
+      ? addressable(op.key, version.versionId)
+      : lookUpCurrent(target, op, runId, checkpoint.sha256);
   }
-  if (version === null) return lookUp(target, op.key, writeId, 'the PUT was refused (412)');
-  return addressable(op.key, version.versionId);
 }
 
 /** How often the run sends one S3 PUT or DELETE before it gives up on it. */
@@ -698,8 +894,10 @@ export async function deleteVersionChecked(
   key: string,
   versionId: string,
   lock: RunLock | undefined,
+  beforeWrite?: () => Promise<void> | void,
 ): Promise<void> {
   for (let attempt = 1; ; attempt++) {
+    await beforeWrite?.();
     await lock?.verify();
     // Again, synchronously: the DELETE starts in the same continuation as its final check.
     lock?.assertHeld();
@@ -741,36 +939,43 @@ async function revert(
   written: unknown,
   fence: Fence | undefined,
   lock: RunLock | undefined,
+  assertAvailable?: () => void,
 ): Promise<boolean> {
   if (op.store === 'kv') {
     return cur === null
       ? target.kvDeleteIf(op.key, written, { fence })
       : target.kvReplace(op.key, written, cur.store === 'kv' ? cur.value : null, { fence });
   }
-  await deleteVersionChecked(target, op.key, written as string, lock);
+  await deleteVersionChecked(target, op.key, written as string, lock, assertAvailable);
   return true;
 }
 
-/** Runs units with bounded concurrency; a journal failure stops everything not yet started. */
+/** Serializes live writes across all units. Dry runs only read and can check in parallel. */
 export async function applyUnits(
   units: readonly Unit[],
   ctx: LoadContext,
   concurrency: number,
 ): Promise<UnitOutcome[]> {
   const state: { stopped: StopRun | null } = { stopped: null };
-  const outcomes = await mapPool(units, concurrency, async (u): Promise<UnitOutcome> => {
-    if (state.stopped) return failed(u.unit, u.kind, `not attempted: ${state.stopped.message}`);
-    try {
-      ctx.lock?.assertHeld();
-      return await applyUnit(u, ctx);
-    } catch (err) {
-      if (err instanceof StopRun) {
-        state.stopped = err;
-        return failed(u.unit, u.kind, err.message);
+  const outcomes = await mapPool(
+    units,
+    ctx.journal ? 1 : concurrency,
+    async (u): Promise<UnitOutcome> => {
+      if (state.stopped) return failed(u.unit, u.kind, `not attempted: ${state.stopped.message}`);
+      try {
+        ctx.lock?.assertHeld();
+        if (ctx.blocked?.(u))
+          return failed(u.unit, u.kind, 'uncertain ledger write; needs manual review');
+        return await applyUnit(u, ctx);
+      } catch (err) {
+        if (err instanceof StopRun) {
+          state.stopped = err;
+          return failed(u.unit, u.kind, err.message);
+        }
+        return failed(u.unit, u.kind, `write failed: ${(err as Error).message}`);
       }
-      return failed(u.unit, u.kind, `write failed: ${(err as Error).message}`);
-    }
-  });
+    },
+  );
   if (state.stopped) throw state.stopped;
   return outcomes;
 }

@@ -9,8 +9,8 @@
 // tokens only ever go up. Every KV write of the run is fenced on the lock
 // holding exactly this run's value (store.ts), so once a successor holds the
 // lock, nothing the old run sends can land in the KV, however long it was
-// paused. Its blob requests are preceded by a lease check, and each post
-// ends with a fenced commit (load.ts).
+// paused. It rereads the fence and checks the lease before each blob
+// mutation. Each post ends with a fenced commit (load.ts).
 //
 // Lease. The key's stored expiry is the last heartbeat plus the lease plus
 // MIGRATION_LOCK_SKEW_MS, so the app and any successor, judging by their own

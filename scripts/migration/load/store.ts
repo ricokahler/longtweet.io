@@ -16,14 +16,13 @@
 // blobs. See "Residual risk" in docs/migration.md.
 
 import { randomUUID } from 'node:crypto';
-import { mkdir, open, readFile, rm } from 'node:fs/promises';
+import { mkdir, open, readdir, readFile, rm } from 'node:fs/promises';
 import path from 'node:path';
 import { DynamoDBClient } from '@aws-sdk/client-dynamodb';
-import { GetBucketVersioningCommand, S3Client } from '@aws-sdk/client-s3';
+import { GetBucketVersioningCommand, paginateListObjectsV2, S3Client } from '@aws-sdk/client-s3';
 import { createFsStorage, DynamoKeyValueStore, S3BlobStore } from '../../../src/server/adapters';
 import { fsRecoveryPending } from '../../../src/server/adapters/fs';
 import type {
-  BlobPutOptions,
   BlobStore,
   BlobWriteOptions as AdapterWriteOptions,
   KvCondition,
@@ -31,11 +30,14 @@ import type {
   KvTransactResult,
   Storage,
 } from '../../../src/server/adapters/types';
+import { POSTS_PREFIX } from '../../../src/shared/constants';
 import { claimServerPid, DataDirInUseError } from '../../../src/server/server-pid';
 import { canonicalJson, sha256 } from '../util/common';
 import { LockLost } from './journal';
 
 export const WRITE_ID_METADATA = 'lt-write-id';
+export const RUN_ID_METADATA = 'lt-run-id';
+export const ATTEMPT_ID_METADATA = 'lt-put-attempt';
 export const MARKER_FIELD = '_migration';
 
 export interface WriteMarker {
@@ -47,6 +49,8 @@ export interface StoredBlob {
   body: Uint8Array;
   etag: string;
   writeId: string | null;
+  runId?: string;
+  attemptId?: string;
   /** The current version's id. */
   versionId: string;
 }
@@ -61,6 +65,8 @@ export interface BlobVersionInfo {
   /** True for the version a plain read returns. */
   current: boolean;
   writeId: string | null;
+  runId?: string;
+  attemptId?: string;
 }
 
 /** A key that must hold exactly this value for a write to happen (the run's lock). */
@@ -87,14 +93,20 @@ export function isAddressableVersion(versionId: string | undefined | null): bool
   return typeof versionId === 'string' && versionId !== '' && versionId !== NULL_VERSION_ID;
 }
 
-export interface BlobWriteOptions extends Omit<BlobPutOptions, 'metadata'> {
+export interface BlobWriteOptions extends Omit<
+  AdapterWriteOptions,
+  'metadata' | 'ifMatch' | 'ifNoneMatch'
+> {
   writeId?: string;
+  runId?: string;
+  attemptId?: string;
 }
 
 export interface MigrationStore {
   readonly kind: 'memory' | 'folder' | 'aws';
   kvGet(key: string): Promise<unknown>;
   kvList(prefix: string): Promise<string[]>;
+  postPageCount(): Promise<number>;
   /**
    * Checks, before anything is written, that the target can be migrated
    * into and rolled back exactly. Throws PreflightError when it cannot.
@@ -117,7 +129,7 @@ export interface MigrationStore {
   ): Promise<boolean>;
   /** All or nothing: see KeyValueStore.transact. */
   kvTransact(ops: KvTransactOp[], conditions?: KvCondition[]): Promise<KvTransactResult>;
-  blobGet(key: string): Promise<StoredBlob | null>;
+  blobGet(key: string, versionId?: string, abortSignal?: AbortSignal): Promise<StoredBlob | null>;
   /** Writes a new version only if the blob is absent; null when it is not. */
   blobCreate(key: string, body: Uint8Array, options: BlobWriteOptions): Promise<BlobVersion | null>;
   /** Writes a new version only if the blob's ETag is still `etag`; null otherwise. */
@@ -135,7 +147,7 @@ export interface MigrationStore {
    */
   blobDeleteVersion(key: string, versionId: string): Promise<void>;
   /** Every stored version of a blob, newest first; [] when there is none. */
-  blobVersions(key: string): Promise<BlobVersionInfo[]>;
+  blobVersions(key: string, abortSignal?: AbortSignal): Promise<BlobVersionInfo[]>;
   /** Releases anything held (the folder lock). */
   close(): Promise<void>;
 }
@@ -145,15 +157,6 @@ export class MissingVersionId extends Error {}
 
 /** The target is not fit to migrate into; nothing has been written. */
 export class PreflightError extends Error {}
-
-/** The version of `key` that carries `writeId`, if any: current or under later writes. */
-export async function findVersionByWriteId(
-  store: MigrationStore,
-  key: string,
-  writeId: string,
-): Promise<BlobVersionInfo | null> {
-  return (await store.blobVersions(key)).find((v) => v.writeId === writeId) ?? null;
-}
 
 /** The write id inside a KV value, if the migration wrote it. */
 export function kvWriteId(value: unknown): string | null {
@@ -195,10 +198,17 @@ export class AdapterMigrationStore implements MigrationStore {
     readonly storage: Storage,
     private readonly onClose: () => Promise<void> = () => Promise.resolve(),
     private readonly onPreflight: () => Promise<void> = () => Promise.resolve(),
+    private readonly countPages: () => Promise<number> = () => {
+      throw new Error('This target cannot count its post pages');
+    },
   ) {}
 
   preflight() {
     return this.onPreflight();
+  }
+
+  postPageCount() {
+    return this.countPages();
   }
 
   kvGet(key: string) {
@@ -238,13 +248,18 @@ export class AdapterMigrationStore implements MigrationStore {
     }
     return false;
   }
-  async blobGet(key: string): Promise<StoredBlob | null> {
-    const b = await this.storage.blobs.read(key);
+  async blobGet(
+    key: string,
+    versionId?: string,
+    abortSignal?: AbortSignal,
+  ): Promise<StoredBlob | null> {
+    const b = await this.storage.blobs.read(key, versionId, abortSignal);
     return b
       ? {
           body: b.body,
           etag: b.etag,
           writeId: b.metadata[WRITE_ID_METADATA] ?? null,
+          ...blobPutMetadata(b.metadata),
           // Empty only when the bucket is not versioned.
           versionId: b.versionId ?? '',
         }
@@ -281,12 +296,13 @@ export class AdapterMigrationStore implements MigrationStore {
     }
     return this.storage.blobs.deleteVersion(key, versionId);
   }
-  async blobVersions(key: string): Promise<BlobVersionInfo[]> {
-    const versions = await this.storage.blobs.listVersions(key);
+  async blobVersions(key: string, abortSignal?: AbortSignal): Promise<BlobVersionInfo[]> {
+    const versions = await this.storage.blobs.listVersions(key, abortSignal, true);
     return versions.map((v) => ({
       versionId: v.versionId,
       current: v.current,
       writeId: v.metadata[WRITE_ID_METADATA] ?? null,
+      ...blobPutMetadata(v.metadata),
     }));
   }
   close() {
@@ -294,8 +310,29 @@ export class AdapterMigrationStore implements MigrationStore {
   }
 }
 
-function putOptions({ writeId, ...rest }: BlobWriteOptions): BlobPutOptions {
-  return { ...rest, ...(writeId ? { metadata: { [WRITE_ID_METADATA]: writeId } } : {}) };
+function blobPutMetadata(metadata: Record<string, string>) {
+  const runId = metadata[RUN_ID_METADATA];
+  const attemptId = metadata[ATTEMPT_ID_METADATA];
+  return { ...(runId ? { runId } : {}), ...(attemptId ? { attemptId } : {}) };
+}
+
+export function runIdOfWrite(writeId: string | null): string | undefined {
+  return writeId?.match(/^(.+):\d+$/u)?.[1];
+}
+
+export function blobRunId(blob: Pick<StoredBlob, 'runId' | 'writeId'>): string | undefined {
+  return blob.runId ?? runIdOfWrite(blob.writeId);
+}
+
+function putOptions({ writeId, runId, attemptId, ...rest }: BlobWriteOptions): AdapterWriteOptions {
+  return {
+    ...rest,
+    metadata: {
+      ...(writeId ? { [WRITE_ID_METADATA]: writeId } : {}),
+      ...(runId ? { [RUN_ID_METADATA]: runId } : {}),
+      ...(attemptId ? { [ATTEMPT_ID_METADATA]: attemptId } : {}),
+    },
+  };
 }
 
 /** A read-only view, for dry runs: every write is refused. */
@@ -305,8 +342,9 @@ export function readOnly(store: MigrationStore): MigrationStore {
     kind: store.kind,
     kvGet: (k) => store.kvGet(k),
     kvList: (p) => store.kvList(p),
-    blobGet: (k) => store.blobGet(k),
-    blobVersions: (k) => store.blobVersions(k),
+    postPageCount: () => store.postPageCount(),
+    blobGet: (key, versionId, signal) => store.blobGet(key, versionId, signal),
+    blobVersions: (key, signal) => store.blobVersions(key, signal),
     preflight: () => store.preflight(),
     kvCreate: refuse,
     kvReplace: refuse,
@@ -426,7 +464,22 @@ export async function openFolderStore(
     if (now === mine) await rm(lock, { force: true });
     await done();
   };
-  return new AdapterMigrationStore('folder', storage(), unlock);
+  return new AdapterMigrationStore('folder', storage(), unlock, undefined, async () => {
+    const files = await readdir(path.join(dir, 'blobs', POSTS_PREFIX), {
+      withFileTypes: true,
+      recursive: true,
+    }).catch((error: unknown) => {
+      if (error instanceof Error && 'code' in error && error.code === 'ENOENT') return [];
+      throw error;
+    });
+    const root = path.join(dir, 'blobs', POSTS_PREFIX);
+    return files.filter(
+      (f) =>
+        f.isFile() &&
+        f.name.endsWith('.blob') &&
+        (f.name !== 'healthchk.blob' || f.parentPath !== root),
+    ).length;
+  });
 }
 
 /** The new stack on AWS: its DynamoDB table and site bucket. */
@@ -456,8 +509,8 @@ export function s3ClientsFor(
 function splitBlobStore(reads: BlobStore, writes: BlobStore): BlobStore {
   return {
     get: (key) => reads.get(key),
-    read: (key) => reads.read(key),
-    listVersions: (key) => reads.listVersions(key),
+    read: (key, versionId, signal) => reads.read(key, versionId, signal),
+    listVersions: (key, signal, markers) => reads.listVersions(key, signal, markers),
     put: (key, body, options) => writes.put(key, body, options),
     delete: (key) => writes.delete(key),
     write: (key, body, options) => writes.write(key, body, options),
@@ -568,5 +621,17 @@ export function awsStore(
     storage,
     () => Promise.resolve(),
     () => awsPreflight(s3.reads, bucket, table, storage),
+    async () => {
+      let count = 0;
+      for await (const page of paginateListObjectsV2(
+        { client: s3.reads },
+        { Bucket: bucket, Prefix: POSTS_PREFIX },
+      )) {
+        count += (page.Contents ?? []).filter(
+          ({ Key }) => Key && Key !== POSTS_PREFIX && Key !== `${POSTS_PREFIX}healthchk`,
+        ).length;
+      }
+      return count;
+    },
   );
 }

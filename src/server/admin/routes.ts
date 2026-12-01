@@ -10,6 +10,7 @@ import { ApiError } from '../errors';
 import { newSecret, sha256Hex } from '../ids';
 import type { RateLimiter } from '../rate-limit';
 import { databaseResuming, DB_QUERY_TIMEOUT_MS, dbRequestDeadline } from '../owner-db/data';
+import type { MigrationRunSummary } from '../owner-db/migration-runs';
 import type { ContentStats } from './content';
 import type { AdminMetrics } from './metrics';
 import {
@@ -41,6 +42,7 @@ export interface AdminConfig {
   origin: string;
   enrollmentToken: () => Promise<string>;
   readContent: (now: number) => Promise<ContentStats>;
+  readMigrationRuns?: () => Promise<MigrationRunSummary[]>;
   metrics?: () => Promise<AdminMetrics>;
 }
 
@@ -396,6 +398,7 @@ export function createAdminApp({ kv, config, rateLimiter, ip, now, originSecret 
     const owner = await finishRegistration(await json(c), 'add', c.get('admin'));
     return c.json({ count: owner.keys.length });
   });
+  app.get('/api/admin/migration', async (c) => c.json((await config.readMigrationRuns?.()) ?? []));
   app.get('/api/admin/content', async (c) => c.json(await config.readContent(now())));
   app.get('/api/admin/traffic/:range', async (c) => {
     const range = c.req.param('range');

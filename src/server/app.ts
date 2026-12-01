@@ -315,7 +315,7 @@ export function createApp(deps: AppDeps): Hono<AppEnv> {
     }
   }
 
-  // While a migration holds its lock, routes that write posts answer 503.
+  // Migration maintenance and active migration locks close the write routes.
   const migrationRunning = createMigrationGate(kv, now);
   const noMigration: MiddlewareHandler<AppEnv> = async (_c, next) => {
     if (await migrationRunning()) {

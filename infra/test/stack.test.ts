@@ -311,7 +311,7 @@ describe('effective IAM grants', () => {
     );
     expect(can('logs:CreateLogGroup', '*')).toBe(false);
     const secrets = Object.keys(resourcesOfType(template, 'AWS::SecretsManager::Secret'));
-    expect(secrets).toHaveLength(6);
+    expect(secrets).toHaveLength(7);
     for (const secretId of secrets) {
       expect(can('secretsmanager:GetSecretValue', `{${secretId}}`), secretId).toBe(
         /^(OriginSecret|StateSecret)/.test(secretId),
@@ -791,14 +791,14 @@ describe('CloudFront', () => {
 
   it('uses stage names for the owner secrets and tags every secret', () => {
     const secrets = Object.values(resourcesOfType(template, 'AWS::SecretsManager::Secret'));
-    expect(secrets).toHaveLength(6);
+    expect(secrets).toHaveLength(7);
     for (const secret of secrets) {
       if (String(secret.Properties.Description).includes('owner passkey')) {
         expect(secret.Properties.Name).toBe('LongTweet-staging-admin-enrollment');
         expect(secret.Properties.GenerateSecretString).toMatchObject({ PasswordLength: 48 });
       } else if (secret.Properties.Name !== undefined) {
         expect(secret.Properties.Name).toMatch(
-          /^LongTweet-staging-owner-(database|admin-db|ingest-db)$/,
+          /^LongTweet-staging-owner-(database|admin-db|ingest-db|migration-db)$/,
         );
       }
       expect(secret.Properties.Tags).toContainEqual({ Key: 'longtweet:stage', Value: 'staging' });
@@ -1033,7 +1033,7 @@ describe('owner database isolation', () => {
       UpdateReplacePolicy: 'Delete',
       Properties: { DBClusterIdentifier: 'longtweet-staging-owner' },
     });
-    for (const suffix of ['database', 'admin-db', 'ingest-db']) {
+    for (const suffix of ['database', 'admin-db', 'ingest-db', 'migration-db']) {
       template.hasResource('AWS::SecretsManager::Secret', {
         DeletionPolicy: 'Delete',
         Properties: { Name: `LongTweet-staging-owner-${suffix}` },
@@ -1064,7 +1064,7 @@ describe('owner database isolation', () => {
           String(item.Properties.Name).startsWith('LongTweet-staging-owner-'),
       )
       .map(([id]) => id);
-    expect(secretIds).toHaveLength(3);
+    expect(secretIds).toHaveLength(4);
     const fallbackId = Object.entries(resources).find(
       ([, item]) =>
         item.Type === 'AWS::DynamoDB::Table' &&

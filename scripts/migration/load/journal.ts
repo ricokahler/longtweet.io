@@ -36,6 +36,8 @@ export interface PreviousValue {
   backup?: string;
   /** Blobs: the version that was current before this write. */
   versionId?: string;
+  /** S3 precondition on the object observed before a replacement. */
+  etag?: string;
   /** Write id the previous value carried (an earlier run's), or null. */
   writeId: string | null;
 }
@@ -52,6 +54,7 @@ export interface IntentLine {
   writeId: string;
   /** Content hash of the new value (KV: without the migration marker). */
   sha256: string;
+  commit?: true;
   /** What the key held before, or null when the write creates it. */
   previous: PreviousValue | null;
   /** Put options to restore a previous blob with. */
@@ -69,7 +72,7 @@ export type EntryStatus = 'done' | 'not-applied' | 'reverted' | 'ambiguous';
 export interface OutcomeLine {
   type: 'outcome';
   seq: number;
-  status: Exclude<EntryStatus, 'ambiguous'>;
+  status: EntryStatus;
   reason?: string;
   /** Blobs: the version the write created (S3 VersionId). */
   versionId?: string;
@@ -89,6 +92,14 @@ export interface OutcomeLine {
 
 export interface JournalEntry extends Omit<IntentLine, 'type'> {
   status: EntryStatus;
+  putSentAt?: string;
+  putAttemptId?: string;
+  putSettled?: boolean;
+  putRefused?: boolean;
+  putNeverDispatched?: boolean;
+  putReplayReady?: boolean;
+  expiredPuts?: string[];
+  legacyRecheckAt?: string;
   reason?: string;
   versionId?: string;
   predecessorVersionId?: string;
@@ -99,6 +110,24 @@ export interface JournalEntry extends Omit<IntentLine, 'type'> {
 export class StopRun extends Error {}
 
 export class JournalError extends StopRun {}
+
+export class LedgerUnavailable extends StopRun {}
+
+export type WriteJournal = Pick<RunJournal, 'runId' | 'intent' | 'outcome' | 'backup'> & {
+  assertAvailable?: () => void;
+  /** Prepare a receipt handle before trying to arm the PUT against the observed version. */
+  preparePut?: (
+    seq: number,
+    sha256: string,
+    previous: { etag: string; versionId: string } | null,
+  ) => {
+    id: string;
+    arm(): Promise<void>;
+    sent(): Promise<void>;
+    refused(): Promise<void>;
+    neverDispatched(): Promise<void>;
+  };
+};
 
 /** The run's lock is no longer its own (expired, or a successor took it): stop at once. */
 export class LockLost extends StopRun {}
@@ -206,7 +235,7 @@ export async function readJournal(
     } catch {
       // A line cut short by a crash. An intent cut short was never written
       // (the write starts only after the intent is synced); an outcome cut
-      // short leaves its entry ambiguous, which rollback resolves.
+      // short leaves its entry ambiguous for reconciliation.
       continue;
     }
     if (line.type === 'header') header = line;
@@ -220,6 +249,7 @@ export async function readJournal(
         writeId: line.writeId,
         sha256: line.sha256,
         previous: line.previous,
+        ...(line.commit ? { commit: true as const } : {}),
         ...(line.options ? { options: line.options } : {}),
         ...(line.uncertain ? { predecessorUnconfirmed: true } : {}),
         status: 'ambiguous',

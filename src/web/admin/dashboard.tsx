@@ -1,5 +1,6 @@
 import type { ComponentChildren } from 'preact';
 import { useEffect, useState } from 'preact/hooks';
+import type { MigrationRunSummary } from '../../server/owner-db/migration-runs';
 import type { ContentStats } from '../../server/admin/content';
 import type { Alarm, Cost, Traffic, TrafficRange } from '../../server/admin/metrics';
 import { request, type ClientSession } from './api';
@@ -112,7 +113,8 @@ function useData<T>(path: string, session: ClientSession, revision: number) {
     let active = true;
     setData({ state: 'loading' });
     void request<T>(path, session, undefined, () => {
-      if (active && path === 'admin/content') setData({ state: 'waking' });
+      if (active && (path === 'admin/content' || path === 'admin/migration'))
+        setData({ state: 'waking' });
     }).then(
       (value) => {
         if (active) setData({ state: 'loaded', value });
@@ -384,10 +386,76 @@ function Health({ alarms }: { alarms: Alarm[] | null }) {
   );
 }
 
+function MigrationRuns({ runs }: { runs: MigrationRunSummary[] }) {
+  if (!runs.length) return <p class="admin-note">No migration runs recorded.</p>;
+  return (
+    <ul class="admin-migration-runs">
+      {runs.map((run) => (
+        <li key={run.id}>
+          <details class="admin-details">
+            <summary>
+              {run.mode} · {run.status}
+              {run.mismatch ? ' · Count mismatch' : ''} ·{' '}
+              <time dateTime={run.startedAt}>{new Date(run.startedAt).toLocaleString()}</time>
+            </summary>
+            <p>
+              {run.id} · {run.operator}
+            </p>
+            {(run.status === 'running' || run.status === 'interrupted') && (
+              <p class="admin-note">Last finalized counts. Writes in progress may be missing.</p>
+            )}
+            <dl class="admin-list">
+              <dt>Expected</dt>
+              <dd>{run.expected}</dd>
+              <dt>
+                {run.mode === 'rollback'
+                  ? 'Restored'
+                  : run.mode === 'dry-run'
+                    ? 'Planned changes'
+                    : 'Imported'}
+              </dt>
+              <dd>{run.imported}</dd>
+              <dt>Skipped</dt>
+              <dd>{run.skipped}</dd>
+              <dt>Failed</dt>
+              <dd>{run.failed}</dd>
+              <dt>Uncertain</dt>
+              <dd>{run.uncertain}</dd>
+              {run.dynamodb !== null && (
+                <>
+                  <dt>DynamoDB posts</dt>
+                  <dd>{run.dynamodb}</dd>
+                </>
+              )}
+              {run.s3 !== null && (
+                <>
+                  <dt>S3 post pages</dt>
+                  <dd>{run.s3}</dd>
+                </>
+              )}
+              {run.finishedAt && (
+                <>
+                  <dt>Finished</dt>
+                  <dd>
+                    <time dateTime={run.finishedAt}>
+                      {new Date(run.finishedAt).toLocaleString()}
+                    </time>
+                  </dd>
+                </>
+              )}
+            </dl>
+          </details>
+        </li>
+      ))}
+    </ul>
+  );
+}
+
 export function Dashboard({ session }: { session: ClientSession }) {
   const [range, setRange] = useState<TrafficRange>('24h');
   const [revision, refresh] = useState(0);
   const content = useData<ContentStats>('admin/content', session, revision);
+  const migration = useData<MigrationRunSummary[]>('admin/migration', session, revision);
   const traffic = useData<Traffic | null>(`admin/traffic/${range}`, session, revision);
   const cost = useData<Cost | null>('admin/cost', session, revision);
   const health = useData<Alarm[] | null>('admin/health', session, revision);
@@ -431,6 +499,9 @@ export function Dashboard({ session }: { session: ClientSession }) {
       </section>
       <Panel heading="Cost" data={cost}>
         {(value) => <CostDetails cost={value} />}
+      </Panel>
+      <Panel heading="Migration" data={migration}>
+        {(runs) => <MigrationRuns runs={runs} />}
       </Panel>
       <Panel heading="Health" data={health}>
         {(alarms) => <Health alarms={alarms} />}

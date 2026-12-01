@@ -1,3 +1,4 @@
+import { addAbortSignal, Readable } from 'node:stream';
 import {
   DeleteObjectCommand,
   GetObjectCommand,
@@ -88,17 +89,18 @@ export class S3BlobStore implements BlobStore {
    * Whether the key exists right now, by listing exactly that key. Keys that
    * merely start with it sort after it, so the first result is enough.
    */
-  async #exists(key: string): Promise<boolean> {
+  async #exists(key: string, abortSignal?: AbortSignal): Promise<boolean> {
     const page = await this.#client.send(
       new ListObjectsV2Command({ Bucket: this.#bucket, Prefix: key, MaxKeys: 1 }),
+      abortSignal ? { abortSignal } : undefined,
     );
     return page.Contents?.[0]?.Key === key;
   }
 
   /** True when `error` means the key is missing: a 404, or a 403 for a key that is not there. */
-  async #isMissingKey(key: string, error: unknown): Promise<boolean> {
+  async #isMissingKey(key: string, error: unknown, abortSignal?: AbortSignal): Promise<boolean> {
     if (isMissing(error)) return true;
-    return isDenied(error) && !(await this.#exists(key));
+    return isDenied(error) && !(await this.#exists(key, abortSignal));
   }
 
   #putCommand(
@@ -130,11 +132,19 @@ export class S3BlobStore implements BlobStore {
     options: BlobWriteOptions,
   ): Promise<PutObjectCommandOutput | null> {
     try {
-      return await this.#client.send(this.#putCommand(key, body, options));
+      return await this.#client.send(
+        this.#putCommand(key, body, options),
+        options.abortSignal ? { abortSignal: options.abortSignal } : undefined,
+      );
     } catch (error) {
+      if (options.preserveS3Error) throw error;
       // If-Match on a missing object answers 404 (or 403): also "not your version".
       if (isConditionFailure(error)) return null;
-      if (options.ifMatch !== undefined && (await this.#isMissingKey(key, error))) return null;
+      if (
+        options.ifMatch !== undefined &&
+        (await this.#isMissingKey(key, error, options.abortSignal))
+      )
+        return null;
       throw error;
     }
   }
@@ -174,12 +184,22 @@ export class S3BlobStore implements BlobStore {
     return this.write(key, body, { ...options, ifNoneMatch: '*' });
   }
 
-  async read(key: string): Promise<BlobObject | null> {
+  async read(
+    key: string,
+    versionId?: string,
+    abortSignal?: AbortSignal,
+  ): Promise<BlobObject | null> {
     assertValidKey(key);
     try {
       const result = await this.#client.send(
-        new GetObjectCommand({ Bucket: this.#bucket, Key: key }),
+        new GetObjectCommand({
+          Bucket: this.#bucket,
+          Key: key,
+          ...(versionId === undefined ? {} : { VersionId: versionId }),
+        }),
+        abortSignal ? { abortSignal } : undefined,
       );
+      if (abortSignal && result.Body instanceof Readable) addAbortSignal(abortSignal, result.Body);
       const body = result.Body ? await result.Body.transformToByteArray() : new Uint8Array();
       return {
         body,
@@ -190,7 +210,12 @@ export class S3BlobStore implements BlobStore {
         ...(result.CacheControl ? { cacheControl: result.CacheControl } : {}),
       };
     } catch (error) {
-      if (await this.#isMissingKey(key, error)) return null;
+      if (
+        versionId === undefined
+          ? await this.#isMissingKey(key, error, abortSignal)
+          : isMissing(error)
+      )
+        return null;
       throw error;
     }
   }
@@ -217,9 +242,13 @@ export class S3BlobStore implements BlobStore {
     }
   }
 
-  async listVersions(key: string): Promise<BlobVersionInfo[]> {
+  async listVersions(
+    key: string,
+    abortSignal?: AbortSignal,
+    includeDeleteMarkers = false,
+  ): Promise<BlobVersionInfo[]> {
     assertValidKey(key);
-    const found: Array<{ versionId: string; current: boolean }> = [];
+    const found: Array<{ versionId: string; current: boolean; at: number; marker?: true }> = [];
     let keyMarker: string | undefined;
     let versionIdMarker: string | undefined;
     for (;;) {
@@ -230,11 +259,28 @@ export class S3BlobStore implements BlobStore {
           KeyMarker: keyMarker,
           VersionIdMarker: versionIdMarker,
         }),
+        abortSignal ? { abortSignal } : undefined,
       );
       // Prefix also matches longer keys (posts/abc and posts/abcd): keep this key only.
       for (const version of page.Versions ?? []) {
         if (version.Key === key && version.VersionId !== undefined) {
-          found.push({ versionId: version.VersionId, current: version.IsLatest === true });
+          found.push({
+            versionId: version.VersionId,
+            current: version.IsLatest === true,
+            at: version.LastModified?.getTime() ?? 0,
+          });
+        }
+      }
+      if (includeDeleteMarkers) {
+        for (const marker of page.DeleteMarkers ?? []) {
+          if (marker.Key === key && marker.VersionId !== undefined) {
+            found.push({
+              versionId: marker.VersionId,
+              current: marker.IsLatest === true,
+              marker: true,
+              at: marker.LastModified?.getTime() ?? Number.MAX_SAFE_INTEGER,
+            });
+          }
         }
       }
       // Keys come in order and this key sorts before every longer one, so
@@ -247,10 +293,20 @@ export class S3BlobStore implements BlobStore {
       versionIdMarker = page.NextVersionIdMarker;
     }
     const versions: BlobVersionInfo[] = [];
-    for (const { versionId, current } of found) {
+    if (found.some((version) => version.marker)) {
+      // S3 returns markers and object versions in separate arrays. With tied
+      // times, put markers first so rollback treats the order conservatively.
+      found.sort((a, b) => b.at - a.at || Number(Boolean(b.marker)) - Number(Boolean(a.marker)));
+    }
+    for (const { versionId, current, marker } of found) {
+      if (marker) {
+        versions.push({ versionId, current, metadata: {} });
+        continue;
+      }
       try {
         const head = await this.#client.send(
           new HeadObjectCommand({ Bucket: this.#bucket, Key: key, VersionId: versionId }),
+          abortSignal ? { abortSignal } : undefined,
         );
         versions.push({ versionId, current, metadata: { ...head.Metadata } });
       } catch (error) {

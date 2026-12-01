@@ -32,6 +32,7 @@
     "migrate:snapshot": "tsx scripts/migration/cli/snapshot.ts",
     "migrate": "tsx scripts/migration/cli/migrate.ts",
     "migrate:rollback": "tsx scripts/migration/cli/rollback.ts",
+    "migrate:maintenance": "tsx scripts/migration/cli/maintenance.ts",
     "stats": "tsx scripts/migration/cli/stats.ts",
     "backfill:analytics": "tsx scripts/backfill-analytics.ts"
   },
@@ -40,6 +41,7 @@
     "@aws-sdk/client-cloudwatch": "^3.1180.0",
     "@aws-sdk/client-cost-explorer": "^3.1180.0",
     "@aws-sdk/client-dynamodb": "^3.1179.0",
+    "@aws-sdk/client-rds": "^3.1181.0",
     "@aws-sdk/client-rds-data": "^3.1180.0",
     "@aws-sdk/client-s3": "^3.1179.0",
     "@aws-sdk/client-secrets-manager": "^3.1179.0",

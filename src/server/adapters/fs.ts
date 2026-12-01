@@ -723,9 +723,17 @@ export class FsBlobStore implements BlobStore {
     return this.#queue.run(() => this.#versions(key));
   }
 
-  async read(key: string): Promise<BlobObject | null> {
+  async read(key: string, versionId?: string): Promise<BlobObject | null> {
     const earlier = await this.#earlierLayoutObject(key);
-    if (earlier) return earlier;
+    if (earlier) return versionId === undefined || versionId === earlier.versionId ? earlier : null;
+    if (versionId !== undefined) {
+      if (
+        !BLOB_VERSION_ID_PATTERN.test(versionId) ||
+        !(await this.#versionsForRead(key)).includes(versionId)
+      )
+        return null;
+      return this.#readVersion(key, versionId);
+    }
     // No lock: if a writer removes the version between our two reads, the
     // pointer has already moved on, so read it again.
     for (let attempt = 0; attempt < 5; attempt++) {

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { writeFile } from 'node:fs/promises';
+import { rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { describe, it } from 'vitest';
 import { mockClient } from 'aws-sdk-client-mock';
@@ -14,27 +14,43 @@ import {
 } from '../load/target';
 import { fakeDynamo, fakeS3 } from '../../../tests/aws-fakes';
 import { migrateCli } from '../cli/migrate';
+import { maintenanceCli } from '../cli/maintenance';
 import { rollbackCli } from '../cli/rollback';
 import { MIGRATION_LOCK_TOKEN_KEY } from '../../../src/server/maintenance';
 import { MigrationLock } from '../load/lock';
 import { awsStore, WRITE_ID_METADATA } from '../load/store';
 import { must } from '../util/common';
-import { legacyBucketSnapshot, tempDir } from './helpers';
+import { addObjects, legacyBucketSnapshot, tempDir } from './helpers';
 
-const cfn = new CloudFormationClient({ region: 'us-east-1' });
+import { backupFlags, testLedgerDeps } from './ledger-db';
+import { LocalSnapshot, publishSnapshot } from '../snapshot/store';
+import { legacyPostHtml } from './fixtures/legacy-template';
+
+const region = 'us-east-1';
+const account = '123456789012';
+const ledger = {
+  cluster: `arn:aws:rds:${region}:${account}:cluster:staging-fixture`,
+  secret: `arn:aws:secretsmanager:${region}:${account}:secret:staging-fixture`,
+};
+const tableArn = (table: string) => `arn:aws:dynamodb:${region}:${account}:table/${table}`;
+const cfn = new CloudFormationClient({ region });
 const cfnMock = mockClient(cfn);
 
-function outputs(table: string, bucket: string) {
+function outputs(table: string, bucket: string, cluster = ledger.cluster) {
   cfnMock.reset();
   cfnMock.on(DescribeStacksCommand, { StackName: 'LongTweet-staging' }).resolves({
     Stacks: [
       {
         StackName: 'LongTweet-staging',
+        StackId: `arn:aws:cloudformation:${region}:${account}:stack/LongTweet-staging/fixture`,
         CreationTime: new Date(),
         StackStatus: 'UPDATE_COMPLETE',
         Outputs: [
           { OutputKey: 'TableName', OutputValue: table },
           { OutputKey: 'BucketName', OutputValue: bucket },
+          { OutputKey: 'TableArn', OutputValue: tableArn(table) },
+          { OutputKey: 'OwnerMigrationClusterArn', OutputValue: cluster },
+          { OutputKey: 'OwnerMigrationSecretArn', OutputValue: ledger.secret },
         ],
       },
     ],
@@ -52,6 +68,8 @@ describe('target allowlist', () => {
       from: 'stack-outputs',
       stage: 'staging',
       table: 'LongTweet-staging-Table123',
+      tableArn: tableArn('LongTweet-staging-Table123'),
+      ledger,
       bucket: 'longtweet-staging-sitebucket-abc123',
       region: 'us-east-1',
     });
@@ -84,23 +102,28 @@ describe('target allowlist', () => {
     await assert.rejects(resolveTarget('stage:staging', deps), /alias/);
   });
 
-  it('accepts an explicit config, checked the same way', async () => {
-    const dir = await tempDir('cfg');
-    const file = path.join(dir, 'target.json');
+  it('resolves config from one stage and rejects mixed resources before contacting AWS', async () => {
+    const file = path.join(await tempDir('cfg'), 'target.json');
+    outputs('staging-table', 'staging-bucket');
+    await writeFile(file, JSON.stringify({ stage: 'staging', region }));
+    assert.deepEqual(
+      await resolveTarget(`config:${file}`, deps),
+      await resolveTarget('stage:staging', deps),
+    );
+    cfnMock.resetHistory();
     await writeFile(
       file,
-      JSON.stringify({ table: 'NewTable', bucket: 'new-site-bucket', region: 'us-west-2' }),
+      JSON.stringify({
+        stage: 'staging',
+        table: 'production-table',
+        bucket: 'production-bucket',
+        ledger,
+      }),
     );
-    const spec = await resolveTarget(`config:${file}`);
-    assert.deepEqual(spec, {
-      kind: 'aws',
-      from: 'config',
-      table: 'NewTable',
-      bucket: 'new-site-bucket',
-      region: 'us-west-2',
-    });
-    await writeFile(file, JSON.stringify({ table: 'NewTable', bucket: 'longtweet.io' }));
-    await assert.rejects(resolveTarget(`config:${file}`), /legacy stack/);
+    await assert.rejects(resolveTarget(`config:${file}`, deps), /accepts only a stage/);
+    assert.equal(cfnMock.calls().length, 0);
+    outputs('staging-table', 'staging-bucket', `arn:aws:rds:${region}:999999999999:cluster:other`);
+    await assert.rejects(resolveTarget('stage:staging', deps), /outside its account/);
   });
 
   it('refuses any other kind of target', async () => {
@@ -145,11 +168,12 @@ describe('target allowlist', () => {
     outputs('LongTweet-staging-Table123', 'longtweet-staging-sitebucket-abc123');
     const cli = {
       ...deps,
+      ...(await testLedgerDeps()),
       aws: { dynamo: () => dynamo.client, s3: () => s3.client },
       log: () => undefined,
       lockSettleMs: 0,
     };
-    const target = ['--snapshot', snap, '--target', 'stage:staging'];
+    const target = ['--snapshot', snap, '--target', 'stage:staging', ...backupFlags];
 
     assert.equal(await migrateCli([...target, '--dry-run'], cli), 0);
     assert.equal(dynamo.items.size + s3.objects.size, 0, 'the dry run wrote nothing');
@@ -182,6 +206,7 @@ describe('target allowlist', () => {
     assert.equal(items(), 0, 'the lock is gone again');
 
     const run1 = path.join(await tempDir('run'), 'r');
+    assert.equal(await maintenanceCli(['on', '--target', 'stage:staging'], cli), 0);
     assert.equal(await migrateCli([...target, '--report-dir', run1], cli), 0);
     const page = s3.objects.get('posts/qpJncGe8b');
     assert.ok(page?.metadata[WRITE_ID_METADATA]?.startsWith('run-'), 'pages carry their write id');
@@ -204,7 +229,7 @@ describe('target allowlist', () => {
     );
     assert.deepEqual({ items: dynamo.items.size, objects: s3.objects.size }, before);
     assert.equal(await rollbackCli(['--manifest', path.join(run1, 'run-manifest.json')], cli), 0);
-    assert.equal(items(), 0, 'rollback removed exactly what run 1 wrote');
+    assert.equal(items(), 1, 'only the maintenance flag remains after rollback');
     assert.ok(
       s3.objects.size > 0 && [...s3.objects.keys()].every((k) => k.startsWith('legacy/')),
       'except the legacy site files, which are append-only',
@@ -218,13 +243,17 @@ describe('target allowlist', () => {
     outputs('LongTweet-staging-Table123', 'longtweet-staging-sitebucket-abc123');
     const cli = {
       ...deps,
+      ...(await testLedgerDeps()),
       aws: { dynamo: () => dynamo.client, s3: () => s3.client },
       log: () => undefined,
       lockSettleMs: 0,
     };
     const dir = path.join(await tempDir('run'), 'r');
     const run = await quietly(() =>
-      migrateCli(['--snapshot', snap, '--target', 'stage:staging', '--report-dir', dir], cli),
+      migrateCli(
+        ['--snapshot', snap, '--target', 'stage:staging', ...backupFlags, '--report-dir', dir],
+        cli,
+      ),
     );
     assert.equal(run.code, 2);
     assert.match(run.errors, /does not have versioning enabled/);
@@ -245,13 +274,17 @@ describe('target allowlist', () => {
     outputs('LongTweet-staging-Table123', 'longtweet-staging-sitebucket-abc123');
     const cli = {
       ...deps,
+      ...(await testLedgerDeps()),
       aws: { dynamo: () => dynamo.client, s3: () => s3.client },
       log: () => undefined,
       lockSettleMs: 0,
     };
     const dir = path.join(await tempDir('run'), 'r');
     const run = await quietly(() =>
-      migrateCli(['--snapshot', snap, '--target', 'stage:staging', '--report-dir', dir], cli),
+      migrateCli(
+        ['--snapshot', snap, '--target', 'stage:staging', ...backupFlags, '--report-dir', dir],
+        cli,
+      ),
     );
     assert.equal(run.code, 2);
     assert.match(run.errors, /s3:ListBucket/);
@@ -267,11 +300,13 @@ describe('target allowlist', () => {
     outputs('LongTweet-staging-Table123', bucket);
     const cli = {
       ...deps,
+      ...(await testLedgerDeps()),
       aws: { dynamo: () => dynamo.client, s3: () => s3.client },
       log: () => undefined,
       lockSettleMs: 0,
     };
-    const target = ['--snapshot', snap, '--target', 'stage:staging'];
+    const target = ['--snapshot', snap, '--target', 'stage:staging', ...backupFlags];
+    assert.equal(await maintenanceCli(['on', '--target', 'stage:staging'], cli), 0);
     assert.equal(await migrateCli([...target, '--report-dir', path.join(tmp, 'one')], cli), 0);
     // Someone replaces a page; a repair run puts the rebuilt one back.
     const store = awsStore('LongTweet-staging-Table123', bucket, 'us-east-1', cli.aws);
@@ -279,6 +314,28 @@ describe('target allowlist', () => {
     assert.ok(
       await store.blobReplace('posts/bNoTitle7', stale.etag, new TextEncoder().encode('older'), {}),
     );
+    const source = new LocalSnapshot(snap);
+    const manifest = await source.readManifest();
+    const old = must(manifest.keys.find((entry) => entry.key === 'bNoTitle7'));
+    await rm(path.join(snap, old.file));
+    manifest.keys = manifest.keys.filter((entry) => entry.key !== 'bNoTitle7');
+    manifest.objectCount = manifest.keys.length;
+    await publishSnapshot(source, manifest);
+    await addObjects(snap, [
+      {
+        key: 'bNoTitle7',
+        bytes: Buffer.from(
+          legacyPostHtml({
+            id: 'bNoTitle7',
+            user: '135792468',
+            handle: 'fixture_writer',
+            title: 'A revised synthetic post',
+            text: 'This is a made-up revision.',
+            createdDate: '2020-07-20T00:00:00.000Z',
+          }),
+        ),
+      },
+    ]);
     assert.equal(await migrateCli([...target, '--report-dir', path.join(tmp, 'two')], cli), 0);
     const ours = must(await store.blobGet('posts/bNoTitle7'));
     // Thirty days later the older versions have expired.

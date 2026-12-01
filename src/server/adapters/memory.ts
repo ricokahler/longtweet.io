@@ -261,10 +261,13 @@ export class MemoryBlobStore implements BlobStore {
     });
   }
 
-  read(key: string): Promise<BlobObject | null> {
+  read(key: string, versionId?: string): Promise<BlobObject | null> {
     return attempt(() => {
       assertValidKey(key);
-      const item = this.#current(key);
+      const item =
+        versionId === undefined
+          ? this.#current(key)
+          : this.#items.get(key)?.find((v) => v.versionId === versionId);
       return item ? { ...item, body: item.body.slice(), metadata: { ...item.metadata } } : null;
     });
   }

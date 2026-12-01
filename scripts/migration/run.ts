@@ -14,7 +14,9 @@ import { routeRequest } from '../../src/shared/routing';
 import { parseDocument } from './legacy/html';
 import { type ObjectKind } from './legacy/parse';
 import { readEntry, scanSnapshot, type UnreadableObject } from './legacy/scan';
-import type { RunJournal } from './load/journal';
+import { isRunBlob } from './load/blob-proof';
+import { StopRun, type WriteJournal } from './load/journal';
+import { isUncertain, unitKey, type MigrationLedger, type SourcePost } from './load/ledger';
 import type { RunLock } from './load/lock';
 import {
   applyUnits,
@@ -25,10 +27,18 @@ import {
   type Unit,
   type UnitOutcome,
 } from './load/load';
-import { kvContentHash, type MigrationStore } from './load/store';
+import { confirmedPosts, reconcilePending } from './load/resume';
+import { kvContentHash, kvWriteId, runIdOfWrite, type MigrationStore } from './load/store';
 import type { SnapshotEntry } from './snapshot/layout';
 import type { SnapshotReader } from './snapshot/store';
-import { LEGACY_FILES, LEGACY_SOURCE, legacyFileKey, pageKey, postRecordKey } from './target/model';
+import {
+  contentKey,
+  LEGACY_FILES,
+  LEGACY_SOURCE,
+  legacyFileKey,
+  pageKey,
+  postRecordKey,
+} from './target/model';
 import { classifyImage, linksAndImages } from './transform/content';
 import {
   buildUsers,
@@ -55,7 +65,14 @@ export interface RunOptions {
   target: MigrationStore;
   targetDescription: string;
   /** Required for a real run; null or absent means a dry run. */
-  journal: RunJournal | null;
+  journal: WriteJournal | null;
+  ledger?: {
+    db: MigrationLedger;
+    runId: string;
+    snapshotHash: string;
+    fence: number;
+    resume?: boolean;
+  };
   /** The migration lock the run holds: checked before every write, and every KV write is fenced on it. */
   lock?: RunLock;
   site?: SiteInfo;
@@ -158,6 +175,7 @@ export interface RunResult {
   posts: PostResult[];
   users: UnitOutcome[];
   files: UnitOutcome[];
+  targetPostCount: number;
 }
 
 const count = (outcomes: { status: string }[], status: string) =>
@@ -174,9 +192,42 @@ export async function runMigration(opts: RunOptions): Promise<RunResult> {
   const concurrency = opts.concurrency ?? 8;
   const batchSize = opts.batchSize ?? 50;
   const startedAt = new Date().toISOString();
+  const ledger = opts.ledger;
+  const resumed =
+    ledger?.resume && opts.journal && opts.lock
+      ? await reconcilePending(
+          await ledger.db.entries(ledger.runId),
+          opts.target,
+          opts.journal,
+          opts.lock,
+          ledger,
+        )
+      : null;
+  if (opts.journal) await ledger?.db.requireSettledPuts();
+  const blocked = await ledger?.db.uncertainUnits(
+    opts.targetDescription,
+    resumed ? ledger.runId : undefined,
+  );
+  const replayBlobs = new Map<string, NonNullable<typeof resumed>[number]>();
+  for (const entry of resumed ?? []) {
+    if (entry.putReplayReady && entry.putSettled) replayBlobs.set(entry.key, entry);
+    else if (isUncertain(entry)) blocked?.add(unitKey(entry.unitKind, entry.unit));
+  }
+  const sources = new Map<string, SourcePost>();
   const ctx: LoadContext = {
     target: opts.target,
     journal: opts.journal,
+    ...(resumed ? { resumePosts: confirmedPosts(resumed), replayBlobs } : {}),
+    ...(ledger
+      ? {
+          recordedPostRun: (id: string, writeId: string) => {
+            const post = sources.get(id);
+            if (!post) throw new Error(`No source hash for ${id}`);
+            return ledger.db.recordedPostRun(opts.targetDescription, post, writeId);
+          },
+        }
+      : {}),
+    ...(blocked ? { blocked: (u: Unit) => blocked.has(unitKey(u.kind, u.unit)) } : {}),
     ...(opts.lock ? { lock: opts.lock } : {}),
   };
 
@@ -207,11 +258,40 @@ export async function runMigration(opts: RunOptions): Promise<RunResult> {
   const malformed = scan.objects.filter((o) => o.kind === 'malformed-post');
   log(`${scan.objects.length} objects read: ${metas.length} posts, ${malformed.length} malformed`);
 
+  const snapshotHash = scan.manifestHash;
+  if (ledger && snapshotHash !== ledger.snapshotHash)
+    throw new Error('The snapshot manifest changed since the migration run was opened');
+  const byKey = new Map(scan.manifest.keys.map((e) => [e.key, e]));
+  const sourcePost = (m: PostMeta): SourcePost => ({
+    id: m.id,
+    hash: m.entry.sha256,
+    author: m.authorXUserId,
+    created: m.createdAt,
+  });
+  for (const meta of metas) {
+    if (sources.has(meta.id)) throw new Error('The snapshot contains duplicate post IDs');
+    sources.set(meta.id, sourcePost(meta));
+  }
+  if (ledger && !dryRun) {
+    const posts = [
+      ...sources.values(),
+      ...malformed.map(({ key }) => {
+        const entry = byKey.get(key);
+        if (!entry) throw new Error(`Missing manifest entry for ${key}`);
+        return { id: key, hash: entry.sha256 };
+      }),
+    ];
+    if (posts.length !== new Set(posts.map((p) => p.id)).size)
+      throw new Error('The snapshot contains duplicate post IDs');
+    await ledger.db.prepare(ledger.runId, posts, ledger.fence);
+    for (const o of malformed)
+      await ledger.db.recordPost(ledger.runId, o.key, { status: 'failed' }, ledger.fence);
+  }
+
   // 2. Legacy site files that posts embed.
   const referenced = new Map<string, string[]>();
   for (const m of metas)
     for (const p of m.sitePaths) referenced.set(p, [...(referenced.get(p) ?? []), m.id]);
-  const byKey = new Map(scan.manifest.keys.map((e) => [e.key, e]));
   const fileUnits: Unit[] = [];
   const missingFromSnapshot: string[] = [];
   for (const p of [...new Set([...LEGACY_FILES, ...referenced.keys()])].sort()) {
@@ -242,6 +322,10 @@ export async function runMigration(opts: RunOptions): Promise<RunResult> {
 
   // 3. Posts, in batches.
   const results: PostResult[] = [];
+  async function postFailed(id: string) {
+    if (ledger && !dryRun)
+      await ledger.db.recordPost(ledger.runId, id, { status: 'failed' }, ledger.fence);
+  }
   const unservedImages: { id: string; paths: string[] }[] = [];
   for (let start = 0; start < metas.length; start += batchSize) {
     const batch = metas.slice(start, start + batchSize);
@@ -255,6 +339,7 @@ export async function runMigration(opts: RunOptions): Promise<RunResult> {
         meta: PostMeta;
         recordHash: string;
         pageHash: string;
+        bodyHash: string;
         authorId: string;
         createdAt: string;
       }
@@ -263,6 +348,7 @@ export async function runMigration(opts: RunOptions): Promise<RunResult> {
       const read = await readEntry(opts.reader, meta.entry);
       const post = 'object' in read ? read.object.post : undefined;
       if (!post) {
+        await postFailed(meta.id);
         results.push({
           id: meta.id,
           status: 'failed',
@@ -286,6 +372,7 @@ export async function runMigration(opts: RunOptions): Promise<RunResult> {
       }
       const externalImages = t.images.filter((i) => i.kind === 'external').map((i) => i.src);
       if (t.blockers.length > 0) {
+        await postFailed(meta.id);
         results.push({
           id: t.id,
           status: 'failed',
@@ -300,14 +387,16 @@ export async function runMigration(opts: RunOptions): Promise<RunResult> {
       }
       const recordOp = t.ops.find((op) => op.key === postRecordKey(t.id) && op.store === 'kv');
       const pageOp = t.ops.find((op) => op.key === pageKey(t.id) && op.store === 'blob');
-      if (!recordOp || !pageOp)
-        throw new Error(`publishPost did not write ${t.id}'s record and page`);
+      const bodyOp = t.ops.find((op) => op.key === contentKey(t.id) && op.store === 'blob');
+      if (!recordOp || !pageOp || !bodyOp)
+        throw new Error(`publishPost did not write ${t.id}'s record, page and body`);
       pending.set(t.id, {
         checks: t.checks,
         externalImages,
         meta,
         recordHash: hashOp(recordOp),
         pageHash: hashOp(pageOp),
+        bodyHash: hashOp(bodyOp),
         authorId: t.record.authorId,
         createdAt: t.record.createdAt,
       });
@@ -318,6 +407,7 @@ export async function runMigration(opts: RunOptions): Promise<RunResult> {
       const p = pending.get(o.unit);
       if (!p) continue;
       if (o.status === 'deleted') {
+        await postFailed(o.unit);
         // The author deleted it on the new stack: left deleted, not a failure.
         results.push({
           id: o.unit,
@@ -330,26 +420,62 @@ export async function runMigration(opts: RunOptions): Promise<RunResult> {
       }
       let verified = false;
       let reason = o.reason;
+      let versionId: string | undefined;
+      let writeId: string | undefined;
       if (!dryRun && o.status !== 'failed') {
-        // Read back: the record and the page in the target are the ones rebuilt here.
-        const record = await opts.target.kvGet(postRecordKey(o.unit));
-        const page = await opts.target.blobGet(pageKey(o.unit));
+        const [record, page, body] = await Promise.all([
+          opts.target.kvGet(postRecordKey(o.unit)),
+          opts.target.blobGet(pageKey(o.unit)),
+          opts.target.blobGet(contentKey(o.unit)),
+        ]);
+        writeId = kvWriteId(record) ?? undefined;
+        const owner = o.status === 'written' ? opts.journal?.runId : runIdOfWrite(writeId ?? null);
+        const sameRun = (blob: typeof page, hash: string) =>
+          owner
+            ? isRunBlob(blob, owner, hash)
+            : !ledger && blob !== null && sha256(blob.body) === hash;
         const recordOk = record !== null && kvContentHash(record) === p.recordHash;
         const pageOk =
           page !== null &&
-          sha256(page.body) === p.pageHash &&
+          sameRun(page, p.pageHash) &&
           hasNoindex(parseDocument(new TextDecoder().decode(page.body)));
-        verified = recordOk && pageOk;
+        const bodyOk = sameRun(body, p.bodyHash);
+        verified =
+          recordOk && pageOk && bodyOk && (!ledger || runIdOfWrite(writeId ?? null) === owner);
+        versionId = page?.versionId;
         if (!verified) {
-          const bad = [recordOk ? null : 'record', pageOk ? null : 'page']
+          const bad = [
+            recordOk && (!ledger || runIdOfWrite(writeId ?? null) === owner) ? null : 'record',
+            pageOk ? null : 'page',
+            bodyOk ? null : 'body',
+          ]
             .filter(Boolean)
             .join(' and ');
           reason = `read back from the target: the ${bad} does not match what was rebuilt`;
         }
       }
+      const status = !dryRun && o.status !== 'failed' && !verified ? 'failed' : o.status;
+      if (ledger && !dryRun) {
+        await ledger.db.recordPost(
+          ledger.runId,
+          o.unit,
+          {
+            status: blocked?.has(unitKey('post', o.unit))
+              ? 'uncertain'
+              : status === 'written'
+                ? 'imported'
+                : status === 'skipped'
+                  ? 'skipped'
+                  : 'failed',
+            ...(versionId ? { versionId } : {}),
+            ...(writeId ? { writeId } : {}),
+          },
+          ledger.fence,
+        );
+      }
       results.push({
         id: o.unit,
-        status: !dryRun && o.status !== 'failed' && !verified ? 'failed' : o.status,
+        status,
         ...(reason ? { reason } : {}),
         authorId: p.authorId,
         createdAt: p.createdAt,
@@ -375,9 +501,15 @@ export async function runMigration(opts: RunOptions): Promise<RunResult> {
   const sourceIds = new Set([...metas.map((m) => m.id), ...malformed.map((o) => o.key)]);
   const targetLegacyIds = new Set<string>();
   const stalePosts: string[] = [];
+  let targetPostCount = 0;
   for (const key of await opts.target.kvList('posts/')) {
     const id = key.slice('posts/'.length);
-    const record = (await opts.target.kvGet(key)) as { source?: string } | null;
+    const record = (await opts.target.kvGet(key)) as {
+      source?: string;
+      deleted?: boolean;
+      state?: string;
+    } | null;
+    if (record && !record.deleted && record.state !== 'publishing') targetPostCount++;
     if (record?.source !== LEGACY_SOURCE) continue;
     targetLegacyIds.add(id);
     if (!sourceIds.has(id)) stalePosts.push(id);
@@ -386,7 +518,13 @@ export async function runMigration(opts: RunOptions): Promise<RunResult> {
     ? []
     : [...sourceIds].filter((id) => !targetLegacyIds.has(id) && !deletedIds.has(id)).sort();
 
-  return { report: buildReport(), posts: results, users: userOutcomes, files };
+  if (replayBlobs.size) {
+    const key = replayBlobs.keys().next().value;
+    throw new StopRun(
+      `The resumed plan did not confirm the expired PUT for ${String(key)}. Review its journal`,
+    );
+  }
+  return { report: buildReport(), posts: results, users: userOutcomes, files, targetPostCount };
 
   function buildReport(): MigrationReport {
     const failures = [
@@ -488,7 +626,7 @@ export async function runMigration(opts: RunOptions): Promise<RunResult> {
         takenAt: scan.manifest.takenAt,
         manifestObjectCount: scan.manifest.objectCount,
         manifestKeys: scan.manifest.keys.length,
-        manifestSha256: sha256(JSON.stringify(scan.manifest)),
+        manifestSha256: snapshotHash,
         unreadable: scan.unreadable,
       },
       objects: {
@@ -564,7 +702,7 @@ export async function runMigration(opts: RunOptions): Promise<RunResult> {
 /** The printed summary. Counts stay in the local report and terminal, never in git. */
 export function formatReport(r: MigrationReport): string {
   const lines: string[] = [];
-  lines.push(r.dryRun ? 'Migration plan (dry run, nothing written)' : 'Migration run');
+  lines.push(r.dryRun ? 'Migration plan (dry run, target unchanged)' : 'Migration run');
   lines.push(`  snapshot ${r.snapshot.location} (taken ${r.snapshot.takenAt})`);
   lines.push(`  target   ${r.target}`);
   lines.push('');

@@ -21,8 +21,8 @@ export interface BlobStore {
   get(key: string): Promise<Uint8Array | null>;
   /** Deleting a missing key is not an error. */
   delete(key: string): Promise<void>;
-  /** The body with its ETag and metadata (S3: GetObject ETag and x-amz-meta-*). */
-  read(key: string): Promise<BlobObject | null>;
+  /** The body with its ETag and metadata. If specified, reads exactly this version. */
+  read(key: string, versionId?: string, abortSignal?: AbortSignal): Promise<BlobObject | null>;
   /**
    * A conditional put. With ifNoneMatch '*' it writes only if the key does
    * not exist; with ifMatch only if the object still has that ETag
@@ -59,7 +59,11 @@ export interface BlobStore {
    * (S3: a delete marker is the latest). S3: ListObjectVersions, then a
    * HeadObject per version for its metadata.
    */
-  listVersions(key: string): Promise<BlobVersionInfo[]>;
+  listVersions(
+    key: string,
+    abortSignal?: AbortSignal,
+    includeDeleteMarkers?: boolean,
+  ): Promise<BlobVersionInfo[]>;
 }
 
 export interface BlobVersionInfo {
@@ -97,6 +101,9 @@ export interface BlobPutOptions {
 }
 
 export interface BlobWriteOptions extends BlobPutOptions {
+  abortSignal?: AbortSignal;
+  /** Keep the S3 status code available to a caller recording a receipt. */
+  preserveS3Error?: boolean;
   ifNoneMatch?: '*';
   ifMatch?: string;
 }
