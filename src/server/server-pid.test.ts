@@ -1,9 +1,17 @@
 import { spawn, spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  mkdtempSync,
+  promises as fs,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { claimServerPid, DataDirInUseError, readServerPid, SERVER_PID_FILE } from './server-pid';
 
 const dirs: string[] = [];
@@ -24,36 +32,49 @@ function deadPid(): number {
 
 const MODULE = fileURLToPath(new URL('./server-pid.ts', import.meta.url));
 
-/**
- * Starts a separate Node process that claims the lock, says "held" or
- * "refused", and (when it holds it) keeps it for a moment before releasing.
- */
-function claimInChild(dir: string, port: number, startAt: number): Promise<string> {
-  // Both children claim at the same moment, whatever their start-up time.
+/** Starts a claimant that holds the lock until the parent closes its stdin. */
+function claimInChild(dir: string, port: number) {
   const script = `
     import { claimServerPid } from ${JSON.stringify(MODULE)};
-    await new Promise((resolve) => setTimeout(resolve, Math.max(0, ${startAt} - Date.now())));
     try {
       const release = await claimServerPid(${JSON.stringify(dir)}, ${port}, { warn: () => {} });
-      process.stdout.write('held');
-      await new Promise((resolve) => setTimeout(resolve, 700));
+      console.log('held');
+      await new Promise((resolve) => process.stdin.once('end', resolve).resume());
       release();
     } catch (error) {
-      process.stdout.write(error.name === 'DataDirInUseError' ? 'refused' : 'error ' + error.message);
+      console.log(error.name === 'DataDirInUseError' ? 'refused' : 'error ' + error.message);
     }`;
-  return new Promise((resolve, reject) => {
-    const child = spawn(
-      process.execPath,
-      ['--import', 'tsx', '--input-type=module', '-e', script],
-      {
-        stdio: ['ignore', 'pipe', 'inherit'],
-      },
-    );
-    let out = '';
-    child.stdout.on('data', (chunk: Buffer) => (out += chunk.toString()));
-    child.on('error', reject);
-    child.on('exit', () => resolve(out));
+  const child = spawn(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', script], {
+    stdio: ['pipe', 'pipe', 'inherit'],
+    timeout: 25_000,
   });
+  const closed = new Promise<void>((resolve) => child.once('close', () => resolve()));
+  const outcome = new Promise<string>((resolve, reject) => {
+    let out = '';
+    child.stdout.setEncoding('utf8').on('data', (chunk: string) => {
+      out += chunk;
+      const newline = out.indexOf('\n');
+      if (newline !== -1) resolve(out.slice(0, newline));
+    });
+    child.once('error', reject);
+    child.once('close', (code, signal) => {
+      reject(
+        new Error(`Claimant exited before reporting an outcome (${signal ?? code ?? 'unknown'})`),
+      );
+    });
+  });
+  return { outcome, closed, release: () => child.stdin.end() };
+}
+
+async function competingClaims(dir: string, ports: number[]): Promise<string[]> {
+  const children = ports.map((port) => claimInChild(dir, port));
+  try {
+    return await Promise.all(children.map(({ outcome }) => outcome));
+  } finally {
+    // A winner stays live and holds the file until both attempts report.
+    for (const child of children) child.release();
+    await Promise.all(children.map(({ closed }) => closed));
+  }
 }
 
 describe('.server.pid', () => {
@@ -98,11 +119,7 @@ describe('.server.pid', () => {
 
   it('of two processes starting at once, exactly one holds the lock', async () => {
     const dir = dataDir();
-    const startAt = Date.now() + 2500;
-    const outcomes = await Promise.all([
-      claimInChild(dir, 3000, startAt),
-      claimInChild(dir, 4000, startAt),
-    ]);
+    const outcomes = await competingClaims(dir, [3000, 4000]);
     expect(outcomes.sort()).toEqual(['held', 'refused']);
     // The holder released it when it finished.
     expect(existsSync(path.join(dir, SERVER_PID_FILE))).toBe(false);
@@ -114,13 +131,38 @@ describe('.server.pid', () => {
       path.join(dir, SERVER_PID_FILE),
       JSON.stringify({ pid: deadPid(), port: 4000, startedAt: 'x' }),
     );
-    const startAt = Date.now() + 2500;
-    const outcomes = await Promise.all([
-      claimInChild(dir, 3000, startAt),
-      claimInChild(dir, 3001, startAt),
-    ]);
+    const outcomes = await competingClaims(dir, [3000, 3001]);
     expect(outcomes.sort()).toEqual(['held', 'refused']);
   }, 30_000);
+
+  it('refuses a stale takeover if another starter claims the directory during the replacement', async () => {
+    const dir = dataDir();
+    const lock = path.join(dir, SERVER_PID_FILE);
+    writeFileSync(lock, JSON.stringify({ pid: deadPid(), port: 4000, startedAt: 'x' }));
+    const link = fs.link.bind(fs);
+    const takeoverClaim = `${lock}.${process.pid}.`;
+    let takeoverLinks = 0;
+    let release: (() => void) | undefined;
+    const mockLink = vi.spyOn(fs, 'link').mockImplementation(async (source, destination) => {
+      if (typeof source === 'string' && source.startsWith(takeoverClaim) && ++takeoverLinks === 2) {
+        // The stale file has been removed. Let a different live process's
+        // claim reach the real filesystem before the takeover links its file.
+        expect(existsSync(lock)).toBe(false);
+        release = await claimServerPid(dir, 3001, { pid: process.ppid });
+      }
+      await link(source, destination);
+    });
+    try {
+      await expect(claimServerPid(dir, 3000, { warn: () => {} })).rejects.toThrow(
+        DataDirInUseError,
+      );
+      expect(readServerPid(dir)).toMatchObject({ pid: process.ppid, port: 3001 });
+      expect(readdirSync(dir)).toEqual([SERVER_PID_FILE]);
+    } finally {
+      mockLink.mockRestore();
+      release?.();
+    }
+  });
 
   it('takes over a stale lock whose process is gone, with a warning', async () => {
     const dir = dataDir();

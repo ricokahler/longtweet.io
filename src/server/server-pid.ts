@@ -125,15 +125,18 @@ export async function claimServerPid(
       // Already gone.
     }
   };
+  const linkIfAbsent = async () => {
+    try {
+      await fs.link(mine, lock);
+      return true;
+    } catch (error) {
+      if (errno(error) !== 'EEXIST') throw error;
+      return false;
+    }
+  };
   try {
     for (let attempt = 0; attempt < ATTEMPTS; attempt++) {
-      try {
-        // Atomic and exclusive: fails if the lock exists.
-        await fs.link(mine, lock);
-        return release;
-      } catch (error) {
-        if (errno(error) !== 'EEXIST') throw error;
-      }
+      if (await linkIfAbsent()) return release;
       const existing = readServerPid(dataDir);
       if (existing?.pid === pid) return release;
       if (existing && isProcessAlive(existing.pid)) throw new DataDirInUseError(dataDir, existing);
@@ -150,8 +153,9 @@ export async function claimServerPid(
             : `Replacing an unreadable ${SERVER_PID_FILE}.`,
         );
         await fs.rm(lock, { force: true });
-        await fs.link(mine, lock);
-        return true;
+        // A starter taking the fast path can claim the gap. If it does,
+        // leave its file in place and reread the winner on the next attempt.
+        return linkIfAbsent();
       });
       if (took) return release;
       await new Promise((resolve) => setTimeout(resolve, 20));
