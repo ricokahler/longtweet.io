@@ -8,6 +8,7 @@ import { PreflightError } from '../load/store';
 import { checkTarget, describeTarget, openTarget, resolveTarget } from '../load/target';
 import { newSnapshotId } from '../snapshot/layout';
 import type { CliDeps } from './migrate';
+import { requireMaintenance } from './maintenance';
 import { args, fail, isMain, runCli, userPath } from './shared';
 
 const USAGE = `Usage: npm run migrate:rollback -- --run <apply-run-id> [--target <target>] [options]
@@ -71,7 +72,11 @@ async function main(argv: string[], deps: CliDeps): Promise<number> {
         settleMs: deps.lockSettleMs ?? settleMsFor(original.targetSpec.kind),
         log,
       });
+      await requireMaintenance(opened.store);
+      await lock.verify();
+      await db.claimTarget(opened.description, lock.token);
     }
+    await db.requireSettledPuts();
     if (a.resume) {
       const previous = await db.run(runId);
       if (
@@ -150,7 +155,11 @@ async function main(argv: string[], deps: CliDeps): Promise<number> {
     const ok =
       r.changedSinceRun.length + r.conflicts.length + r.refused.length + uncertain.size === 0;
     const counts = dryRun ? summary : await db.counts(runId);
-    await db.finish(runId, { ...counts, status: ok ? 'completed' : 'failed' });
+    await lock?.verify();
+    if (!(await db.finish(runId, { ...counts, status: ok ? 'completed' : 'failed' }))) {
+      await db.requireSettledPuts();
+      throw new StopRun('The rollback could not be completed');
+    }
     started = false;
     const verb = dryRun ? 'Would' : 'Did';
     log(

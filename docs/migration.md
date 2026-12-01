@@ -27,13 +27,13 @@ bucket is the snapshot exporter, run by hand with a narrow read-only role
     record carries that claim, and then commits the record (`live`). An id
     the app holds is never touched; an id the migration holds cannot be
     published over.
-  - **The migration lock.** A run or a rollback holds the key
-    `locks/migration` from before its first write until it ends. While it
-    exists, the app's write routes (publish, delete a post, delete an
-    account) answer 503 with `Retry-After`, and the scheduled account
-    deletion sweep stands down and leaves its jobs for later; reading,
-    signing in and exporting stay open. The run waits after taking the lock until every app
-    instance has seen it and writes in flight have finished.
+  - **Maintenance and the migration lock.** Enable maintenance before an
+    apply, resume or rollback. The DynamoDB maintenance flag persists if
+    a worker exits or its lock expires. The app reads the flag and lock
+    from DynamoDB. Publish, post and account deletion answer 503 with
+    `Retry-After`, and the account deletion sweep stands down. Reading,
+    signing in and exporting stay open. Each writer also holds
+    `locks/migration` and waits for app caches and writes in flight.
     Every write is also conditional on exactly what was read (create only if
     absent, compare-and-set on the value or the blob ETag otherwise).
   - **The lock is a fencing token.** Each lock takes the next number from
@@ -112,14 +112,13 @@ bucket is the snapshot exporter, run by hand with a narrow read-only role
    API that only Rico makes). From here on the old bucket does not change.
 3. Take the final snapshot with the snapshot-copy role, then delete the
    role.
-4. Dry run against production, then the real run. The real run holds the
-   migration lock for its whole length, so nothing can be published or
-   deleted on the new stack while it writes (the new stack answers 503 to
-   those requests; nobody is using it yet at this point). The count check
+4. Dry run against production, enable maintenance, then apply. The new
+   stack answers 503 to publish and delete requests while maintenance is on. The count check
    must pass. Verify the recorded backups and check the run in the private dashboard.
 5. Open rebuilt pages on the production stack's own CloudFront address and
    compare them with the old pages.
-6. Rico points `longtweet.io` at the new distribution.
+6. Lift maintenance after verification and settlement. Rico points
+   `longtweet.io` at the new distribution.
 7. Leave the old bucket, tables and distribution untouched for as long as
    rollback should stay possible.
 
@@ -214,9 +213,11 @@ The tool sends one S3 PUT at a time and rereads the DynamoDB fence immediately b
 
 The source hash fixes the run's plan. Every PUT for a key in that run must send byte-identical content, which the tool checks against the ledger hash before sending. S3 refuses an old precondition when the current ETag differs. If both attempts land because the bytes have the same ETag, the displaced PUT can only create a byte-identical extra version of the run's planned content. Resume, verification and rollback identify those versions by run ID and SHA-256.
 
-The ledger records an attempt as armed before the request is built, then records the send time on the database clock. An armed attempt with no send can be cleared immediately. After an unknown send, resume waits up to 15 minutes from that time for evidence of the attempt. If no version appears, the ledger records it as expired for replay. The new runner rereads the predecessor under its fence before sending a fresh conditional PUT with the original bytes. Every settlement read has a 60-second deadline, including version-list pagination and metadata reads. A read timeout releases the lock and preserves the pending record.
+**Threat model.** Assume S3 commits or rejects a PUT within `T_settle = 30 minutes` of dispatch, measured from the ledger's database-clock send mark. That window far exceeds the CLI's one-minute request deadline and its retry budget, and allows for S3's own request timeout. AWS describes `RequestTimeout` as a socket inactivity error and publishes no PUT commit deadline there. Under this operating assumption, a final version listing started after `T_settle` that contains no version for the attempt means the PUT was not applied. A PUT that commits later remains a residual risk, as does the gap between the last fence check and dispatch described in [PR #44](https://github.com/ricokahler/longtweet.io/pull/44). [AWS S3 RequestTimeout](https://docs.aws.amazon.com/AmazonS3/latest/developerguide/ErrorResponses.html)
 
-Before restoring an older ETag, rollback checks that expired attempts either landed or received a definitive refusal. It leaves the entire post alone if a PUT could still land after rollback.
+The ledger records an attempt as armed before building the request and records the send mark before the final fence check. An attempt that never reached the send mark can be cleared immediately. If the final check stops the runner before the SDK call, it records a never-dispatched receipt for that attempt. A visible version, an S3 412, a never-dispatched receipt or the final listing settles the attempt. All runs share the guard. A new apply, replay, rollback, completion or maintenance lift waits for unresolved attempts. Resume can settle its own pending attempts before taking any write step. It rereads the predecessor under the current fence before replaying with the same bytes. Settlement reads have a 60-second deadline. A read timeout releases the worker lock and preserves maintenance and the pending record.
+
+Use `npm run migrate:maintenance -- on --target stage:staging` before changing the target. If a worker stops, resume it or run `npm run migrate:maintenance -- settle --target stage:staging` to check pending attempts without writing S3 objects. Then run `npm run migrate:maintenance -- off --target stage:staging` once verification is finished. The last command refuses while a PUT is unresolved, even after 30 minutes if the final listing has yet to run. Attempts carried over from older ledger versions without a trustworthy dispatch timestamp get a full window from the schema upgrade.
 
 If the runner loses its fence after a PUT, it stops before committing the post. The ledger uses the runner’s fence to preserve outcomes already confirmed by a successor.
 

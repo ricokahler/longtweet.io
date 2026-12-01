@@ -203,6 +203,7 @@ export async function runMigration(opts: RunOptions): Promise<RunResult> {
           ledger,
         )
       : null;
+  if (opts.journal) await ledger?.db.requireSettledPuts();
   const blocked = await ledger?.db.uncertainUnits(
     opts.targetDescription,
     resumed ? ledger.runId : undefined,

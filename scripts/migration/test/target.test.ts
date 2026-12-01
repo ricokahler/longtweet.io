@@ -14,6 +14,7 @@ import {
 } from '../load/target';
 import { fakeDynamo, fakeS3 } from '../../../tests/aws-fakes';
 import { migrateCli } from '../cli/migrate';
+import { maintenanceCli } from '../cli/maintenance';
 import { rollbackCli } from '../cli/rollback';
 import { MIGRATION_LOCK_TOKEN_KEY } from '../../../src/server/maintenance';
 import { MigrationLock } from '../load/lock';
@@ -205,6 +206,7 @@ describe('target allowlist', () => {
     assert.equal(items(), 0, 'the lock is gone again');
 
     const run1 = path.join(await tempDir('run'), 'r');
+    assert.equal(await maintenanceCli(['on', '--target', 'stage:staging'], cli), 0);
     assert.equal(await migrateCli([...target, '--report-dir', run1], cli), 0);
     const page = s3.objects.get('posts/qpJncGe8b');
     assert.ok(page?.metadata[WRITE_ID_METADATA]?.startsWith('run-'), 'pages carry their write id');
@@ -227,7 +229,7 @@ describe('target allowlist', () => {
     );
     assert.deepEqual({ items: dynamo.items.size, objects: s3.objects.size }, before);
     assert.equal(await rollbackCli(['--manifest', path.join(run1, 'run-manifest.json')], cli), 0);
-    assert.equal(items(), 0, 'rollback removed exactly what run 1 wrote');
+    assert.equal(items(), 1, 'only the maintenance flag remains after rollback');
     assert.ok(
       s3.objects.size > 0 && [...s3.objects.keys()].every((k) => k.startsWith('legacy/')),
       'except the legacy site files, which are append-only',
@@ -304,6 +306,7 @@ describe('target allowlist', () => {
       lockSettleMs: 0,
     };
     const target = ['--snapshot', snap, '--target', 'stage:staging', ...backupFlags];
+    assert.equal(await maintenanceCli(['on', '--target', 'stage:staging'], cli), 0);
     assert.equal(await migrateCli([...target, '--report-dir', path.join(tmp, 'one')], cli), 0);
     // Someone replaces a page; a repair run puts the rebuilt one back.
     const store = awsStore('LongTweet-staging-Table123', bucket, 'us-east-1', cli.aws);

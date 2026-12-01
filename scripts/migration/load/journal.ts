@@ -96,8 +96,10 @@ export interface JournalEntry extends Omit<IntentLine, 'type'> {
   putAttemptId?: string;
   putSettled?: boolean;
   putRefused?: boolean;
+  putNeverDispatched?: boolean;
   putReplayReady?: boolean;
   expiredPuts?: string[];
+  legacyRecheckAt?: string;
   reason?: string;
   versionId?: string;
   predecessorVersionId?: string;
@@ -118,7 +120,12 @@ export type WriteJournal = Pick<RunJournal, 'runId' | 'intent' | 'outcome' | 'ba
     seq: number,
     sha256: string,
     previous: { etag: string; versionId: string } | null,
-  ) => Promise<{ id: string; sent(): Promise<void>; refused(): Promise<void> }>;
+  ) => Promise<{
+    id: string;
+    sent(): Promise<void>;
+    refused(): Promise<void>;
+    neverDispatched(): Promise<void>;
+  }>;
 };
 
 /** The run's lock is no longer its own (expired, or a successor took it): stop at once. */

@@ -137,6 +137,7 @@ export class S3BlobStore implements BlobStore {
         options.abortSignal ? { abortSignal: options.abortSignal } : undefined,
       );
     } catch (error) {
+      if (options.preserveS3Error) throw error;
       // If-Match on a missing object answers 404 (or 403): also "not your version".
       if (isConditionFailure(error)) return null;
       if (

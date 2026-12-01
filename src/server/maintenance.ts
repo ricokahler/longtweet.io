@@ -1,18 +1,18 @@
 import type { KeyValueStore } from './adapters/types';
 
-// The migration of the 2020 posts (scripts/migration) holds this key while
-// it writes. Until the key is gone (or has expired), the API's write routes
-// answer 503 with Retry-After and the deletion sweeper stands down, so the
-// app and the migration never write the same post at the same time.
-// Reading, signing in and exporting stay open.
+// The persistent maintenance flag and worker lock are stored in KV.
+// While either is present, the API's write routes answer 503 with
+// Retry-After and the deletion sweeper stands down. Reading, signing in
+// and exporting stay open.
 //
 // Clocks. The migration stores the key with an expiry of its last heartbeat
 // plus its lease plus MIGRATION_LOCK_SKEW_MS, and stops itself once half its
-// lease has passed without a heartbeat. So the gate here stays closed until
-// the lock is deleted or until the end of the holder's lease plus a
-// 2-minute margin for clocks that disagree.
+// lease has passed without a heartbeat. The lease margin covers clock skew.
+// Only the maintenance CLI lifts the persistent flag, after settlement.
 
 export const MIGRATION_LOCK_KEY = 'locks/migration';
+/** Persists across operator sessions and worker lease expiry. */
+export const MIGRATION_MAINTENANCE_KEY = 'locks/migration-maintenance';
 
 /** The last fencing token handed out; each lock takes one more (see scripts/migration/load/lock.ts). */
 export const MIGRATION_LOCK_TOKEN_KEY = 'locks/migration-token';
@@ -37,6 +37,13 @@ export interface MigrationLockRecord {
   leaseMs: number;
 }
 
+export async function isMigrationGated(kv: Pick<KeyValueStore, 'get'>): Promise<boolean> {
+  return (
+    (await kv.get<MigrationLockRecord>(MIGRATION_LOCK_KEY)) !== null ||
+    (await kv.get(MIGRATION_MAINTENANCE_KEY)) !== null
+  );
+}
+
 /**
  * Returns a check for "is a migration running?", looked up at most once
  * every MIGRATION_LOCK_CACHE_MS per instance. The migration waits longer
@@ -50,7 +57,7 @@ export function createMigrationGate(
   return async () => {
     const at = now();
     if (cached && at - cached.at < MIGRATION_LOCK_CACHE_MS) return cached.locked;
-    const locked = (await kv.get<MigrationLockRecord>(MIGRATION_LOCK_KEY)) !== null;
+    const locked = await isMigrationGated(kv);
     cached = { locked, at };
     return locked;
   };

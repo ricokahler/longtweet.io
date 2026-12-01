@@ -375,6 +375,7 @@ Run all six steps on staging before repeating the backup, dry run, apply and ver
 3. **Apply.** Set `ddb_backup` and `aurora_snapshot` to the verified backup identifiers. Apply verifies both belong to the target stage, records them with the export hash and takes the existing fenced migration lock. Record the printed apply run ID. Use `--operator` to record an identifiable operator if the machine account is shared.
 
    ```sh
+   npm run migrate:maintenance -- on --target "stage:${stage}"
    npm run migrate -- --target "stage:${stage}" --snapshot "$snapshot" \
      --dynamodb-backup "$ddb_backup" --aurora-snapshot "$aurora_snapshot"
    ```
@@ -389,6 +390,8 @@ Run all six steps on staging before repeating the backup, dry run, apply and ver
    ```
 
    A rollback exits 3 if it leaves uncertain posts or reports conflicts. Review those entries privately. An interrupted rollback can resume with `--resume "$rollback_run"` and the same apply run ID. If an exact predecessor is gone, use the backups to inspect the earlier state in isolated resources before attempting manual recovery.
+
+   Keep maintenance enabled through verification or rollback. Use `npm run migrate:maintenance -- settle --target "stage:${stage}"` to check unresolved S3 PUTs without applying, and `npm run migrate:maintenance -- off --target "stage:${stage}"` to reopen publish and delete after settlement. The worker's lock can expire while the DynamoDB maintenance flag stays on.
 
 The stage stack outputs identify the ledger cluster and its migration secret. The operator needs `rds-data:ExecuteStatement` on that cluster and `secretsmanager:GetSecretValue` on that secret, in addition to [the migration storage permissions](migration.md#migrate). The dashboard reads the latest run summaries through the admin session. Backups, per-post details and write metadata stay in the ledger and the operator's private workspace.
 

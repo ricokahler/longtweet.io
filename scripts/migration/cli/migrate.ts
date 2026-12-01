@@ -16,6 +16,7 @@ import {
 import { newSnapshotId } from '../snapshot/layout';
 import { DEFAULT_SITE, formatReport, runMigration } from '../run';
 import { canonicalJson } from '../util/common';
+import { requireMaintenance } from './maintenance';
 import { args, fail, int, isMain, openSnapshot, runCli, userPath } from './shared';
 
 const USAGE = `Usage: npm run migrate -- --snapshot <folder | s3://bucket/snapshots/<id>/> --target <target> [options]
@@ -147,6 +148,10 @@ async function main(argv: string[], deps: CliDeps): Promise<number> {
         settleMs: deps.lockSettleMs ?? settleMsFor(spec.kind),
         log,
       });
+      await requireMaintenance(opened.store);
+      await lock.verify();
+      await db.claimTarget(opened.description, lock.token);
+      await db.requireSettledPuts(a.resume);
     }
     const fence = lock?.token ?? 0;
     if (a.resume) {
@@ -203,6 +208,10 @@ async function main(argv: string[], deps: CliDeps): Promise<number> {
       });
       comparison = { mismatch, dynamodb, s3 };
       ok &&= !mismatch && uncertain === 0;
+    }
+    if (ok) {
+      await lock?.verify();
+      await db.requireSettledPuts();
     }
     if (
       !(await db.finish(

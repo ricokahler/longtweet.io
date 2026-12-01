@@ -24,12 +24,19 @@ export async function reconcilePending(
   const reconciled: JournalEntry[] = [];
   for (const entry of entries) {
     lock.assertHeld();
-    if (entry.status !== 'ambiguous') {
-      reconciled.push(entry);
+    if (entry.store === 'blob') {
+      if (entry.expiredPuts?.length) await settleLegacyAttempts(entry, target, lock, run);
+      if (
+        entry.status === 'ambiguous' ||
+        entry.putReplayReady ||
+        (entry.putAttemptId && !entry.putSettled)
+      ) {
+        reconciled.push(await reconcileBlob(entry, target, journal, lock, run));
+      } else reconciled.push(entry);
       continue;
     }
-    if (entry.store === 'blob') {
-      reconciled.push(await reconcileBlob(entry, target, journal, lock, run));
+    if (entry.status !== 'ambiguous') {
+      reconciled.push(entry);
       continue;
     }
     const value = await target.kvGet(entry.key);
@@ -46,6 +53,37 @@ export async function reconcilePending(
   return reconciled;
 }
 
+// Prior releases recorded expired attempts without timestamps or a final
+// settlement. The schema upgrade starts a conservative new window for them.
+async function settleLegacyAttempts(
+  entry: JournalEntry,
+  target: MigrationStore,
+  lock: RunLock,
+  run: Resume,
+) {
+  const attempts = entry.expiredPuts ?? [];
+  const checkedAt = Date.parse(await run.db.databaseNow());
+  const listed = await readForSettlement(entry.key, (signal) =>
+    target.blobVersions(entry.key, signal),
+  );
+  const visible = new Set(
+    listed
+      .filter((version) => blobRunId(version) === run.runId)
+      .map((version) => attemptOf(version, entry)),
+  );
+  const retryAt = Date.parse(entry.legacyRecheckAt ?? '') + PUT_SETTLE_MS;
+  if (!Number.isFinite(retryAt))
+    throw new StopRun(`Missing settlement time for the expired PUTs on ${entry.key}`);
+  const elapsed = checkedAt >= retryAt;
+  const settled = elapsed ? attempts : attempts.filter((attempt) => visible.has(attempt));
+  await lock.verify();
+  if (settled.length) await run.db.confirmExpiredPuts(run.runId, entry.seq, settled);
+  if (settled.length < attempts.length)
+    throw new StopRun(
+      `Run ${run.runId} has an unresolved S3 PUT for ${entry.key}. Retry settlement at or after ${new Date(retryAt).toISOString()} (database time)`,
+    );
+}
+
 async function reconcileBlob(
   entry: JournalEntry,
   target: MigrationStore,
@@ -54,7 +92,8 @@ async function reconcileBlob(
   run: Resume,
 ): Promise<JournalEntry> {
   const pending = !entry.putSettled;
-  if (pending && !entry.putSentAt && !entry.putReplayReady) {
+  const unsent = !entry.putSentAt || entry.putNeverDispatched;
+  if (pending && unsent) {
     await lock.verify();
     await run.db.settlePut(run.runId, entry.seq, run.fence, 'unstarted');
     return { ...entry, putSettled: true, status: entry.versionId ? 'ambiguous' : 'not-applied' };
@@ -90,22 +129,14 @@ async function reconcileBlob(
     isAddressableVersion(current?.versionId) && isRunBlob(current, run.runId, entry.sha256);
   let replay = entry.putReplayReady;
   if (pending) {
-    const settlement = sentVisible
-      ? 'visible'
-      : entry.putRefused
-        ? 'refused'
-        : !entry.putSentAt
-          ? 'unstarted'
-          : 'expired-replayed';
-    if (settlement === 'expired-replayed' && entry.versionId) {
-      throw new StopRun(
-        `The S3 version recorded for ${entry.key} is missing. Review its history before retrying with --resume`,
-      );
-    }
+    const settlement = sentVisible ? 'visible' : entry.putRefused ? 'refused' : 'expired-replayed';
     // A timed-out read above must leave the gate in place.
     await lock.verify();
     await run.db.settlePut(run.runId, entry.seq, run.fence, settlement);
-    replay = settlement === 'visible' ? false : replay || settlement === 'expired-replayed';
+    replay =
+      settlement === 'visible'
+        ? false
+        : replay || (settlement === 'expired-replayed' && !entry.versionId);
     if (!replay && !own.length && !entry.versionId) {
       return { ...entry, putSettled: true, status: 'not-applied' };
     }
@@ -119,7 +150,12 @@ async function reconcileBlob(
     await journal.outcome(entry.seq, 'done', outcome);
     return { ...entry, ...outcome, putSettled: true, putReplayReady: false, status: 'done' };
   }
-  return { ...entry, putSettled: true, putReplayReady: replay && own.length === 0 };
+  return {
+    ...entry,
+    putSettled: true,
+    putReplayReady: replay && own.length === 0,
+    status: replay && !own.length ? 'not-applied' : entry.status,
+  };
 }
 
 export function confirmedPosts(entries: JournalEntry[]) {

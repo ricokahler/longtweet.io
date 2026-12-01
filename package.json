@@ -32,6 +32,7 @@
     "migrate:snapshot": "tsx scripts/migration/cli/snapshot.ts",
     "migrate": "tsx scripts/migration/cli/migrate.ts",
     "migrate:rollback": "tsx scripts/migration/cli/rollback.ts",
+    "migrate:maintenance": "tsx scripts/migration/cli/maintenance.ts",
     "stats": "tsx scripts/migration/cli/stats.ts",
     "backfill:analytics": "tsx scripts/backfill-analytics.ts"
   },

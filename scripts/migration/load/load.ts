@@ -819,17 +819,21 @@ async function writeBlob(
       ...op.options,
       writeId,
       runId,
-      ...(armed ? { attemptId: armed.id } : {}),
+      ...(armed ? { attemptId: armed.id, preserveS3Error: true } : {}),
       abortSignal: AbortSignal.timeout(S3_REQUEST_TIMEOUT_MS),
     };
     // The fence read and lease check precede each PUT, including retries.
     await verifyPutFence(lock, checkpoint);
-    if (armed) {
-      await armed.sent();
-      await verifyPutFence(lock, checkpoint);
+    await armed?.sent();
+    try {
+      if (armed) await lock?.verify();
+      checkpoint.journal.assertAvailable?.();
+      lock?.assertHeld();
+    } catch (cause) {
+      await armed?.neverDispatched();
+      if (cause instanceof StopRun) throw cause;
+      throw new LockLost('Could not verify the fence before dispatching the S3 PUT', { cause });
     }
-    checkpoint.journal.assertAvailable?.();
-    lock?.assertHeld();
     let version: BlobVersion | null;
     try {
       version =
@@ -837,8 +841,14 @@ async function writeBlob(
           ? await target.blobCreate(op.key, body, options)
           : await target.blobReplace(op.key, precondition.etag, body, options);
     } catch (err) {
-      const refused = refusedByS3(err);
-      if (refused) await armed?.refused();
+      const error = err as {
+        name?: string;
+        Code?: string;
+        $metadata?: { httpStatusCode?: number };
+      } | null;
+      const failedCondition = error?.$metadata?.httpStatusCode === 412;
+      const refused = failedCondition || (!armed && refusedByS3(err));
+      if (failedCondition) await armed?.refused();
       await verifyPutFence(lock, checkpoint, {});
       // No version id at all cannot be undone exactly: a hard stop.
       if (err instanceof MissingVersionId) throw new StopRun(err.message, { cause: err });
@@ -849,16 +859,11 @@ async function writeBlob(
         throw new StopRun(reason, { cause: err });
       }
       const found = await lookUpCurrent(target, op, runId, checkpoint.sha256);
-      const error = err as {
-        name?: string;
-        Code?: string;
-        $metadata?: { httpStatusCode?: number };
-      };
       if (
         found ||
-        error.name === 'PreconditionFailed' ||
-        error.Code === 'PreconditionFailed' ||
-        error.$metadata?.httpStatusCode === 412
+        failedCondition ||
+        error?.name === 'PreconditionFailed' ||
+        error?.Code === 'PreconditionFailed'
       )
         return found;
       if (attempt >= BLOB_REQUEST_ATTEMPTS) throw err;

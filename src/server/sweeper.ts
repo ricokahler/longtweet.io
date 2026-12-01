@@ -6,7 +6,7 @@ import {
   type SweepResult,
 } from './accounts';
 import type { Logger } from './logger';
-import { MIGRATION_LOCK_KEY } from './maintenance';
+import { isMigrationGated } from './maintenance';
 import { withdrawStalePublishes, type StalePublishResult } from './posts/store';
 
 // The scheduled job that finishes account deletions (see accounts.ts) and
@@ -52,8 +52,7 @@ export async function runDeletionSweep(
     // one. The lock is only looked up when there is work, so an idle sweep
     // costs the same as before.
     let migrating: Promise<boolean> | undefined;
-    const standDown = () =>
-      (migrating ??= stores.kv.get(MIGRATION_LOCK_KEY).then((lock) => lock !== null));
+    const standDown = () => (migrating ??= isMigrationGated(stores.kv));
     const deletions = await sweepDeletions(stores, now, { standDown, ...options });
     const stalePublishes = await withdrawStalePublishes(stores, now, {
       limit: STALE_PUBLISH_SCAN,

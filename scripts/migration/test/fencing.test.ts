@@ -20,6 +20,7 @@ import {
 import { fakeDynamo, fakeS3 } from '../../../tests/aws-fakes';
 import { backupFlags, testLedgerDeps } from './ledger-db';
 import { migrateCli } from '../cli/migrate';
+import { maintenanceCli } from '../cli/maintenance';
 import {
   LockLost,
   readJournal,
@@ -835,6 +836,13 @@ describe('a folder dry run changes nothing', () => {
   it('beside a running server: no lock taken, nothing touched, and the plan printed', async () => {
     const snap = await legacyBucketSnapshot();
     const dir = await tempDir('stack');
+    assert.equal(
+      await maintenanceCli(['on', '--target', `folder:${dir}`], {
+        log: () => undefined,
+        lockSettleMs: 0,
+      }),
+      0,
+    );
     const run = await cli([
       '--snapshot',
       snap,

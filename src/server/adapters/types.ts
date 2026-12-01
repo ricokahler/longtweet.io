@@ -102,6 +102,8 @@ export interface BlobPutOptions {
 
 export interface BlobWriteOptions extends BlobPutOptions {
   abortSignal?: AbortSignal;
+  /** Keep the S3 status code available to a caller recording a receipt. */
+  preserveS3Error?: boolean;
   ifNoneMatch?: '*';
   ifMatch?: string;
 }

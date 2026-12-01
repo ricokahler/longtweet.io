@@ -12,12 +12,17 @@ import {
 import { DynamoDBClient, DescribeBackupCommand } from '@aws-sdk/client-dynamodb';
 import { RDSClient, DescribeDBClusterSnapshotsCommand } from '@aws-sdk/client-rds';
 import { mockClient } from 'aws-sdk-client-mock';
-import { beforeAll, expect, it, vi } from 'vitest';
+import { beforeAll, beforeEach, expect, it, vi } from 'vitest';
 import path from 'node:path';
-import { MIGRATION_LOCK_KEY, MIGRATION_LOCK_TOKEN_KEY } from '../../../src/server/maintenance';
+import {
+  MIGRATION_LOCK_KEY,
+  MIGRATION_LOCK_TOKEN_KEY,
+  MIGRATION_MAINTENANCE_KEY,
+} from '../../../src/server/maintenance';
 import { readMigrationRuns } from '../../../src/server/owner-db/migration-runs';
 import { fakeDynamo, fakeS3 } from '../../../tests/aws-fakes';
 import { migrateCli } from '../cli/migrate';
+import { maintenanceCli } from '../cli/maintenance';
 import { rollbackCli } from '../cli/rollback';
 import { verifyBackups, type ApplyWindow } from '../load/backups';
 import { PUT_SETTLE_MS } from '../load/ledger';
@@ -46,8 +51,11 @@ let databaseTime = applyAt;
 beforeAll(async () => {
   postgres = await ledgerDb(() => databaseTime);
 }, 30_000);
+beforeEach(async () => {
+  await postgres.pg.exec('TRUNCATE migration_runs, migration_target_fences CASCADE');
+});
 
-async function target(label: string) {
+async function target(label: string, maintenance = true) {
   const table = `fixture-${label}-table`;
   const bucket = `fixture-${label}-bucket`;
   const dir = await tempDir('migration-ledger');
@@ -165,6 +173,8 @@ async function target(label: string) {
   const run = async (snapshot: string, ...opts: string[]) =>
     migrateCli([...targetArgs, '--snapshot', snapshot, '--concurrency', '1', ...opts], deps);
   const backup = ['--dynamodb-backup', proof.dynamodb, '--aurora-snapshot', proof.aurora];
+  const store = awsStore(table, bucket, region, aws);
+  if (maintenance) await store.kvCreate(MIGRATION_MAINTENANCE_KEY, { enabled: true });
   return {
     bucket,
     dynamo,
@@ -181,13 +191,14 @@ async function target(label: string) {
     runId,
     lines,
     targetArgs,
-    store: awsStore(table, bucket, region, aws),
+    store,
+    maintenance: (action: 'on' | 'off' | 'settle') => maintenanceCli([action, ...targetArgs], deps),
     undo: (...opts: string[]) => rollbackCli([...targetArgs, ...opts], deps),
   };
 }
 
 it('records a dry-run plan in a single ledger row with no target writes', async () => {
-  const t = await target('dry');
+  const t = await target('dry', false);
   const snapshot = await t.snapshot('source');
   expect(await t.run(snapshot, '--dry-run', '--operator', 'staging-operator')).toBe(0);
   const id = t.runId();
@@ -217,7 +228,7 @@ it('records a dry-run plan in a single ledger row with no target writes', async 
 });
 
 it('refuses missing or unusable backups and refuses to begin when the ledger is down', async () => {
-  const t = await target('backup');
+  const t = await target('backup', false);
   const snapshot = await t.snapshot('source');
   const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
   try {
@@ -241,7 +252,7 @@ it('refuses missing or unusable backups and refuses to begin when the ledger is 
 });
 
 it('refuses stale and future timestamps for both required backups', async () => {
-  const t = await target('backup-window');
+  const t = await target('backup-window', false);
   const snapshot = await t.snapshot('source');
   const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
   try {
@@ -273,7 +284,7 @@ it.each([
 ])(
   'checks both backup timestamps with a $clock workstation clock',
   async ({ clock, offset, backupOffset }) => {
-    const t = await target(`backup-clock-${clock}`);
+    const t = await target(`backup-clock-${clock}`, false);
     const snapshot = await t.snapshot('source', 'First', [first]);
     const reader = new LocalSnapshot(snapshot);
     const exportManifest = await reader.readManifest();
@@ -611,12 +622,10 @@ it('replays an absent PUT a day later using the recorded plan', async () => {
   const t = await target('pending-put-expiry');
   const snapshot = await t.snapshot('source', 'First', [first]);
   const submitted: string[] = [];
-  let delayed: PutObjectCommand | undefined;
-  const client = probePuts(t.s3.client, (key, signal, put) => {
+  const client = probePuts(t.s3.client, (key, signal) => {
     submitted.push(key);
     expect(signal).toBeInstanceOf(AbortSignal);
     if (submitted.length === 1) {
-      delayed = put;
       return Promise.reject(Object.assign(new Error('PUT timed out'), { name: 'TimeoutError' }));
     }
     return Promise.resolve();
@@ -642,10 +651,9 @@ it('replays an absent PUT a day later using the recorded plan', async () => {
     databaseTime = applyAt + 24 * 60 * 60_000;
     const before = t.s3.calls().length;
     expect(await t.run(snapshot, '--resume', id)).toBe(0);
-    expect((await ledger.entries(id)).find((e) => e.seq === entry.seq)).toMatchObject({
-      status: 'done',
-      expiredPuts: [must(delayed).input.Metadata?.[ATTEMPT_ID_METADATA]],
-    });
+    const replayed = (await ledger.entries(id)).find((e) => e.seq === entry.seq);
+    expect(replayed?.status).toBe('done');
+    expect(replayed?.expiredPuts).toBeUndefined();
     const calls = t.s3.calls().slice(before);
     const check = calls.findIndex(
       ({ command, input }) =>
@@ -655,8 +663,125 @@ it('replays an absent PUT a day later using the recorded plan', async () => {
     expect(submitted.filter((submittedKey) => submittedKey === key)).toEqual([key, key]);
     expect(await t.store.blobVersions(key)).toHaveLength(1);
     expect(await t.store.kvGet(MIGRATION_LOCK_KEY)).toBeNull();
-    expect(await t.undo('--run', id, '--dry-run')).toBe(3);
-    expect(t.lines.join('\n')).toContain('an expired PUT may still land after rollback');
+    expect(await t.undo('--run', id, '--dry-run')).toBe(0);
+  } finally {
+    databaseTime = applyAt;
+    errors.mockRestore();
+  }
+});
+
+it('blocks every writer and maintenance off while another run has an expired but unlisted PUT', async () => {
+  const t = await target('other-run-expired', false);
+  const snapshot = await t.snapshot('source', 'First', [first]);
+  const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+  try {
+    expect(await t.run(snapshot, ...t.backup)).toBe(2);
+    expect(errors).toHaveBeenLastCalledWith(expect.stringContaining('Enable maintenance'));
+    postgres.failQueries(() => true);
+    expect(await t.maintenance('on')).toBe(0);
+    postgres.failQueries(() => false);
+    let firstPut = true;
+    t.deps.aws.s3 = () =>
+      probePuts(t.s3.client, () => {
+        if (!firstPut) return Promise.resolve();
+        firstPut = false;
+        return Promise.reject(Object.assign(new Error('PUT timed out'), { name: 'TimeoutError' }));
+      });
+    expect(await t.run(snapshot, ...t.backup)).toBe(2);
+    const id = t.runId();
+    const ledger = postgres.ledger();
+    const entry = must((await ledger.entries(id)).find((e) => e.putSentAt));
+    const fence = must(await ledger.run(id)).writeFence;
+    databaseTime += PUT_SETTLE_MS;
+
+    const before = t.s3.calls().filter(({ command }) => command === 'PutObjectCommand');
+    expect(await t.run(snapshot, ...t.backup)).toBe(2);
+    expect(errors).toHaveBeenLastCalledWith(
+      expect.stringContaining(`Run ${id} still has an unresolved S3 PUT`),
+    );
+    expect(await t.undo('--run', id)).toBe(2);
+    expect(await t.maintenance('off')).toBe(2);
+    expect(await t.store.kvGet(MIGRATION_MAINTENANCE_KEY)).toEqual({ enabled: true });
+    expect(
+      await ledger.finish(id, { ...(await ledger.counts(id)), status: 'completed' }, fence),
+    ).toBe(false);
+    expect(t.s3.calls().filter(({ command }) => command === 'PutObjectCommand')).toEqual(before);
+
+    expect(await t.maintenance('settle')).toBe(0);
+    expect((await ledger.entries(id)).find((e) => e.seq === entry.seq)).toMatchObject({
+      status: 'not-applied',
+      putSettled: true,
+      putReplayReady: true,
+    });
+    expect(await t.maintenance('off')).toBe(0);
+    expect(await t.store.kvGet(MIGRATION_MAINTENANCE_KEY)).toBeNull();
+    expect(await t.run(snapshot, '--resume', id)).toBe(2);
+    expect(await t.maintenance('on')).toBe(0);
+    expect(await t.run(snapshot, '--resume', id)).toBe(0);
+  } finally {
+    postgres.failQueries(() => false);
+    databaseTime = applyAt;
+    errors.mockRestore();
+  }
+});
+
+it('records a never-dispatched receipt when the final fence check fails after the send mark', async () => {
+  const t = await target('sent-mark-before-fence-loss');
+  const snapshot = await t.snapshot('source', 'First', [first]);
+  const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+  let cut = false;
+  postgres.failQueries(async (sql) => {
+    if (!cut && sql.includes('SET put_sent_at = clock_timestamp()')) {
+      cut = true;
+      const oldLock = await t.store.kvGet(MIGRATION_LOCK_KEY);
+      expect(await t.store.kvDeleteIf(MIGRATION_LOCK_KEY, oldLock)).toBe(true);
+    }
+    return false;
+  });
+  try {
+    expect(await t.run(snapshot, ...t.backup)).toBe(2);
+    const id = t.runId();
+    const ledger = postgres.ledger();
+    const attempt = must((await ledger.entries(id)).find((e) => e.putAttemptId));
+    expect(attempt).toMatchObject({ status: 'not-applied', putNeverDispatched: true });
+    expect(Date.parse(must(attempt.putSentAt))).toBe(applyAt);
+    expect(await ledger.pendingPutRun()).toBeNull();
+    expect(t.s3.calls().some(({ command }) => command === 'PutObjectCommand')).toBe(false);
+    expect(await t.undo('--run', id, '--dry-run')).toBe(0);
+    expect(await t.run(snapshot, '--resume', id)).toBe(0);
+    expect((await ledger.entries(id)).find((e) => e.seq === attempt.seq)).toMatchObject({
+      status: 'not-applied',
+      putSettled: true,
+    });
+  } finally {
+    postgres.failQueries(() => false);
+    errors.mockRestore();
+  }
+});
+
+it('blocks an apply on an expired attempt retained by a previously completed replay', async () => {
+  const t = await target('older-completed-replay');
+  const snapshot = await t.snapshot('source', 'First', [first]);
+  expect(await t.run(snapshot, ...t.backup)).toBe(0);
+  const earlier = t.runId();
+  const old = must((await postgres.ledger().entries(earlier)).find((e) => e.store === 'blob'));
+  // Older builds recorded a replay without settling the displaced attempt.
+  await postgres.pg.query(
+    "UPDATE migration_writes SET put_expired_attempts = ARRAY['older-attempt'], put_legacy_recheck_at = $3 WHERE run_id = $1 AND seq = $2",
+    [earlier, old.seq, new Date(applyAt).toISOString()],
+  );
+  const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+  try {
+    databaseTime += PUT_SETTLE_MS;
+    const previous = await t.store.blobVersions(old.key);
+    expect(await t.run(snapshot, ...t.backup)).toBe(2);
+    expect(errors).toHaveBeenLastCalledWith(
+      expect.stringContaining(`Run ${earlier} still has an unresolved S3 PUT`),
+    );
+    expect(await t.store.blobVersions(old.key)).toEqual(previous);
+    expect(await t.maintenance('settle')).toBe(0);
+    expect(await t.run(snapshot, ...t.backup)).toBe(0);
+    expect(await t.store.blobVersions(old.key)).toEqual(previous);
   } finally {
     databaseTime = applyAt;
     errors.mockRestore();
