@@ -824,7 +824,7 @@ async function writeBlob(
     };
     // The fence read and lease check precede each PUT, including retries.
     await verifyPutFence(lock, checkpoint);
-    await armed?.sent();
+    if (armed) await armed.sent();
     try {
       if (armed) await lock?.verify();
       checkpoint.journal.assertAvailable?.();

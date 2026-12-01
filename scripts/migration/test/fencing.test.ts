@@ -833,9 +833,7 @@ describe('a folder dry run changes nothing', () => {
     }
   }
 
-  it('beside a running server: no lock taken, nothing touched, and the plan printed', async () => {
-    const snap = await legacyBucketSnapshot();
-    const dir = await tempDir('stack');
+  async function enableMaintenance(dir: string) {
     assert.equal(
       await maintenanceCli(['on', '--target', `folder:${dir}`], {
         log: () => undefined,
@@ -843,6 +841,12 @@ describe('a folder dry run changes nothing', () => {
       }),
       0,
     );
+  }
+
+  it('beside a running server: no lock taken, nothing touched, and the plan printed', async () => {
+    const snap = await legacyBucketSnapshot();
+    const dir = await tempDir('stack');
+    await enableMaintenance(dir);
     const run = await cli([
       '--snapshot',
       snap,
@@ -865,6 +869,7 @@ describe('a folder dry run changes nothing', () => {
   it('refuses, naming them, while a crash is left to recover', async () => {
     const snap = await legacyBucketSnapshot();
     const dir = await tempDir('stack');
+    await enableMaintenance(dir);
     const run = await cli([
       '--snapshot',
       snap,

@@ -312,6 +312,7 @@ it.each([
       expect(t.s3.calls()).toEqual([]);
 
       t.stubAurora();
+      expect(await t.maintenance('on')).toBe(0);
       expect(await t.run(snapshot, ...t.backup)).toBe(0);
       const run = must(await postgres.ledger().run(t.runId()));
       expect(Date.parse(run.startedAt)).toBe(applyAt);

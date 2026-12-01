@@ -40,8 +40,8 @@ const SITE_INFO = { siteUrl: 'https://longtweet.io', siteName: 'Long Tweet' };
 
 /** The memory store, counting the migration's writes, with hooks to play the app. */
 /** The app's memory storage, remembering which KV keys exist. */
-function trackedMemory() {
-  const inner = createMemoryStorage();
+function trackedMemory(now?: () => number) {
+  const inner = createMemoryStorage(now);
   const kvKeys = new Set<string>();
   const adds = new Set(['set', 'setIfAbsent', 'setIfVersion', 'setIfValue']);
   const removes = new Set(['delete', 'deleteIfValue', 'take']);
@@ -1441,8 +1441,11 @@ describe('migration end to end on the fixture bucket', () => {
 
   it('holds the migration lock: a second run is refused, and a run past half its lease stops itself', async () => {
     const snap = await legacyBucketSnapshot();
-    const t = countingStorage();
     let now = Date.parse('2026-12-01T00:00:00Z');
+    const t = new TestStore(
+      {},
+      trackedMemory(() => now),
+    );
     let mono = 0;
     const advance = (ms: number) => {
       now += ms;
